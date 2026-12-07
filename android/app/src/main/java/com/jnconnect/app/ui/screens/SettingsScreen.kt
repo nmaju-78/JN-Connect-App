@@ -1,0 +1,540 @@
+package com.jnconnect.app.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Pin
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.google.firebase.auth.FirebaseUser
+import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.model.BlockedUser
+import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.model.UserAccount
+import com.jnconnect.app.model.UserSettings
+import com.jnconnect.app.ui.components.JnCard
+import com.jnconnect.app.ui.components.JnPrimaryButton
+import com.jnconnect.app.ui.components.UserAvatar
+import com.jnconnect.app.ui.theme.Emerald50
+import com.jnconnect.app.ui.theme.Emerald700
+import com.jnconnect.app.ui.theme.Rose50
+import com.jnconnect.app.ui.theme.Rose600
+import com.jnconnect.app.ui.theme.Slate200
+import com.jnconnect.app.ui.theme.Slate500
+import com.jnconnect.app.ui.theme.Slate700
+import com.jnconnect.app.ui.theme.Slate900
+import com.jnconnect.app.ui.theme.SurfaceBg
+import com.jnconnect.app.util.Validation
+import kotlinx.coroutines.launch
+
+enum class SettingsSection(val title: String) {
+    MENU("Settings"),
+    ACCOUNT("Account Information"),
+    PASSWORD("Change Password"),
+    PRIVACY("Privacy Settings"),
+    NOTIFICATIONS("Notification Settings"),
+    SECURITY("Security Settings"),
+    WALLET_PIN("Wallet PIN Settings"),
+    BLOCKED("Blocked Users"),
+    HELP("Help & Support"),
+    ABOUT("About JN CONNECT")
+}
+
+@Composable
+fun SettingsScreen(
+    firebaseUser: FirebaseUser,
+    profile: PublicProfile,
+    account: UserAccount?,
+    settings: UserSettings,
+    blockedUsers: List<BlockedUser>,
+    repository: JnRepository,
+    initialSection: SettingsSection = SettingsSection.MENU,
+    onBackToProfile: () -> Unit,
+    onOpenEditProfile: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var section by remember(initialSection) { mutableStateOf(initialSection) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    var phoneInput by remember(account) { mutableStateOf(account?.phone ?: "") }
+    var currentPw by remember { mutableStateOf("") }
+    var newPw by remember { mutableStateOf("") }
+    var confirmPw by remember { mutableStateOf("") }
+    var curPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var confPin by remember { mutableStateOf("") }
+    var supportCat by remember { mutableStateOf("Wallet & Payments") }
+    var supportSub by remember { mutableStateOf("") }
+    var supportMsg by remember { mutableStateOf("") }
+
+    val acctNum = profile.accountNumber.ifBlank { Validation.deriveAccountNumber(profile.uid) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SurfaceBg)
+            .imePadding()
+    ) {
+        Surface(color = Color.White, shadowElevation = 1.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = {
+                    statusMsg = null; errorMsg = null
+                    if (section == SettingsSection.MENU) onBackToProfile() else section = SettingsSection.MENU
+                }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Text(section.title, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Slate900)
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (!statusMsg.isNullOrBlank()) {
+                item {
+                    Surface(shape = RoundedCornerShape(14.dp), color = Emerald50, modifier = Modifier.fillMaxWidth()) {
+                        Text(statusMsg!!, color = Emerald700, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
+                    }
+                }
+            }
+            if (!errorMsg.isNullOrBlank()) {
+                item {
+                    Surface(shape = RoundedCornerShape(14.dp), color = Rose50, modifier = Modifier.fillMaxWidth()) {
+                        Text(errorMsg!!, color = Rose600, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
+                    }
+                }
+            }
+
+            when (section) {
+                SettingsSection.MENU -> {
+                    item {
+                        JnCard {
+                            SettingsNavRow(Icons.Default.Person, "Edit Profile", "Name, username, bio, work, school, photos", onOpenEditProfile)
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Info, "Account Information", "@${profile.handle} · Acct $acctNum") { section = SettingsSection.ACCOUNT }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Key, "Change Password", "Update or link email password") { section = SettingsSection.PASSWORD }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Lock, "Privacy Settings", "Profile visibility, DMs & phone lookup") { section = SettingsSection.PRIVACY }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Notifications, "Notification Settings", "Likes, comments, chat & payment alerts") { section = SettingsSection.NOTIFICATIONS }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Security, "Security Settings", "Verification, login alerts & confirmation") { section = SettingsSection.SECURITY }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Pin, "Wallet PIN Settings", if (settings.pinSet) "4-digit PIN active" else "Required for payments") { section = SettingsSection.WALLET_PIN }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Block, "Blocked Users", "${blockedUsers.size} blocked account(s)") { section = SettingsSection.BLOCKED }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.AutoMirrored.Filled.HelpOutline, "Help and Support", "FAQs & support requests") { section = SettingsSection.HELP }
+                            HorizontalDivider(color = Slate200)
+                            SettingsNavRow(Icons.Default.Info, "About JN CONNECT", "Platform & payment security overview") { section = SettingsSection.ABOUT }
+                            HorizontalDivider(color = Slate200)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSignOut() }
+                                    .padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null, tint = Rose600)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text("Logout", fontWeight = FontWeight.SemiBold, color = Rose600, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection.ACCOUNT -> {
+                    item {
+                        JnCard {
+                            InfoLine("Email", account?.email ?: firebaseUser.email.orEmpty())
+                            InfoLine("Username", "@${profile.handle}")
+                            InfoLine("Wallet Account No.", acctNum)
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = phoneInput,
+                                onValueChange = { phoneInput = it.take(32) },
+                                label = { Text("Phone Number (Private)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            JnPrimaryButton(
+                                text = if (busy) "Saving..." else "Save Phone Number",
+                                enabled = !busy,
+                                onClick = {
+                                    scope.launch {
+                                        busy = true; errorMsg = null; statusMsg = null
+                                        runCatching { repository.updateAccountPhone(profile, settings, phoneInput) }
+                                            .onSuccess { statusMsg = "Phone number saved." }
+                                            .onFailure { errorMsg = it.message }
+                                        busy = false
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                SettingsSection.PASSWORD -> {
+                    item {
+                        JnCard {
+                            val hasPw = firebaseUser.providerData.any { it.providerId == "password" }
+                            if (hasPw) {
+                                OutlinedTextField(
+                                    value = currentPw, onValueChange = { currentPw = it },
+                                    label = { Text("Current Password") }, visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                            OutlinedTextField(
+                                value = newPw, onValueChange = { newPw = it },
+                                label = { Text("New Password (min 8 chars)") }, visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = confirmPw, onValueChange = { confirmPw = it },
+                                label = { Text("Confirm Password") }, visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            JnPrimaryButton(
+                                text = if (busy) "Updating..." else if (hasPw) "Update Password" else "Create Password",
+                                enabled = !busy,
+                                onClick = {
+                                    if (newPw != confirmPw) {
+                                        errorMsg = "Passwords do not match."
+                                        return@JnPrimaryButton
+                                    }
+                                    scope.launch {
+                                        busy = true; errorMsg = null; statusMsg = null
+                                        runCatching { repository.changeOrCreatePassword(currentPw, newPw) }
+                                            .onSuccess { statusMsg = it; currentPw = ""; newPw = ""; confirmPw = "" }
+                                            .onFailure { errorMsg = it.message }
+                                        busy = false
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                SettingsSection.PRIVACY -> {
+                    item {
+                        JnCard {
+                            Text("Direct Messages From", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Slate900)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = settings.allowDmsFrom == "everyone",
+                                    onClick = { scope.launch { repository.saveSettings(profile.uid, mapOf("allowDmsFrom" to "everyone")); statusMsg = "Saved." } },
+                                    label = { Text("Everyone") }
+                                )
+                                FilterChip(
+                                    selected = settings.allowDmsFrom == "followers",
+                                    onClick = { scope.launch { repository.saveSettings(profile.uid, mapOf("allowDmsFrom" to "followers")); statusMsg = "Saved." } },
+                                    label = { Text("Followers Only") }
+                                )
+                            }
+                            ToggleSettingRow("Phone Lookup for Payments", settings.privacyPhoneLookup) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("privacyPhoneLookup" to v)); statusMsg = "Saved." }
+                            }
+                            ToggleSettingRow("Show in Friend Discovery", settings.profileDiscoverable) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("profileDiscoverable" to v)); statusMsg = "Saved." }
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection.NOTIFICATIONS -> {
+                    item {
+                        JnCard {
+                            ToggleSettingRow("Post Likes", settings.notifyLikes) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyLikes" to v)); statusMsg = "Saved." }
+                            }
+                            ToggleSettingRow("Comments & Replies", settings.notifyComments) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyComments" to v)); statusMsg = "Saved." }
+                            }
+                            ToggleSettingRow("Private Messages", settings.notifyMessages) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyMessages" to v)); statusMsg = "Saved." }
+                            }
+                            ToggleSettingRow("Wallet & Bill Receipts", settings.notifyPayments) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyPayments" to v)); statusMsg = "Saved." }
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection.SECURITY -> {
+                    item {
+                        JnCard {
+                            InfoLine("Email Verified", if (firebaseUser.isEmailVerified) "Verified" else "Pending")
+                            InfoLine("Wallet PIN", if (settings.pinSet) "Enabled (scrypt)" else "Not Set")
+                            ToggleSettingRow("Two-Step Payment Review", settings.twoFactorPrompt) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("twoFactorPrompt" to v)); statusMsg = "Saved." }
+                            }
+                            ToggleSettingRow("Sign-In Alerts", settings.loginAlerts) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("loginAlerts" to v)); statusMsg = "Saved." }
+                            }
+                            ToggleSettingRow("Quick-Lock Prompt", settings.biometricLock) { v ->
+                                scope.launch { repository.saveSettings(profile.uid, mapOf("biometricLock" to v)); statusMsg = "Saved." }
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection.WALLET_PIN -> {
+                    item {
+                        JnCard {
+                            Text(
+                                "PINs are hashed on the backend using salted scrypt and never stored as plain text.",
+                                fontSize = 12.sp,
+                                color = Slate500
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            if (settings.pinSet) {
+                                OutlinedTextField(
+                                    value = curPin, onValueChange = { curPin = it.filter(Char::isDigit).take(4) },
+                                    label = { Text("Current 4-Digit PIN") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                    singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                            OutlinedTextField(
+                                value = newPin, onValueChange = { newPin = it.filter(Char::isDigit).take(4) },
+                                label = { Text("New 4-Digit PIN") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = confPin, onValueChange = { confPin = it.filter(Char::isDigit).take(4) },
+                                label = { Text("Confirm 4-Digit PIN") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            JnPrimaryButton(
+                                text = if (busy) "Saving PIN..." else if (settings.pinSet) "Update Wallet PIN" else "Create Wallet PIN",
+                                enabled = !busy,
+                                onClick = {
+                                    if (!Validation.PIN_REGEX.matches(newPin) || newPin != confPin) {
+                                        errorMsg = "PINs must match and contain exactly 4 digits."
+                                        return@JnPrimaryButton
+                                    }
+                                    scope.launch {
+                                        busy = true; errorMsg = null; statusMsg = null
+                                        runCatching {
+                                            repository.setOrChangeWalletPin(settings, newPin, if (settings.pinSet) curPin else null)
+                                        }.onSuccess {
+                                            statusMsg = "Wallet PIN saved securely."
+                                            curPin = ""; newPin = ""; confPin = ""
+                                        }.onFailure { errorMsg = it.message }
+                                        busy = false
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                SettingsSection.BLOCKED -> {
+                    item {
+                        JnCard {
+                            if (blockedUsers.isEmpty()) {
+                                Text("No blocked users.", fontSize = 13.sp, color = Slate500)
+                            } else {
+                                blockedUsers.forEach { entry ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            UserAvatar(entry.blockedAvatar, entry.blockedName, 36.dp)
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Column {
+                                                Text(entry.blockedName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                                Text("@${entry.blockedHandle}", fontSize = 11.sp, color = Slate500)
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    repository.unblockUser(profile.uid, entry.blockedUid)
+                                                    statusMsg = "Unblocked @${entry.blockedHandle}"
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) { Text("Unblock", fontSize = 11.sp) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection.HELP -> {
+                    item {
+                        JnCard {
+                            Text("Support Request", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("Wallet & Payments", "Account & Security", "Feed & Video").forEach { cat ->
+                                    FilterChip(selected = supportCat == cat, onClick = { supportCat = cat }, label = { Text(cat.substringBefore(" "), fontSize = 11.sp) })
+                                }
+                            }
+                            OutlinedTextField(value = supportSub, onValueChange = { supportSub = it.take(100) }, label = { Text("Subject") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(value = supportMsg, onValueChange = { supportMsg = it.take(1000) }, label = { Text("Describe the issue...") }, minLines = 3, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
+                            JnPrimaryButton(
+                                text = if (busy) "Submitting..." else "Submit Support Request",
+                                enabled = !busy && supportSub.length >= 3 && supportMsg.length >= 5,
+                                onClick = {
+                                    scope.launch {
+                                        busy = true; errorMsg = null
+                                        runCatching { repository.submitSupportTicket(profile.uid, supportCat, supportSub, supportMsg) }
+                                            .onSuccess { statusMsg = "Support request submitted."; supportSub = ""; supportMsg = "" }
+                                            .onFailure { errorMsg = it.message }
+                                        busy = false
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                SettingsSection.ABOUT -> {
+                    item {
+                        JnCard {
+                            Text("JN CONNECT", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = Slate900)
+                            Text("Social, Reels & Nigerian Naira Mobile Wallet", fontSize = 12.sp, color = Slate500)
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                "Every wallet starts at ₦0.00. Paystack deposits and VTpass bill payments are verified securely through the backend server.",
+                                fontSize = 13.sp,
+                                color = Slate700
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsNavRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            Icon(icon, contentDescription = null, tint = Slate700, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(12.dp))
+            Column {
+                Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Slate900)
+                Text(subtitle, fontSize = 11.sp, color = Slate500)
+            }
+        }
+        Icon(Icons.Default.ChevronRight, contentDescription = null, tint = Slate500)
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Slate900, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun InfoLine(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, fontSize = 12.sp, color = Slate500)
+        Text(value, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Slate900, fontFamily = FontFamily.Monospace)
+    }
+}

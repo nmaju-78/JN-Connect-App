@@ -1,0 +1,416 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private user account record containing PII isolated from public social profiles.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "handle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "handle", "displayName", "createdAt", "updatedAt"]
+    },
+    "HandleReservation": {
+      "title": "HandleReservation",
+      "description": "Unique handle lock mapping lowercase handle to owner UID.",
+      "type": "object",
+      "properties": {
+        "handle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["handle", "uid", "createdAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Public social identity with editable profile details and per-field privacy preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "handle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "work": { "type": "string", "maxLength": 80 },
+        "school": { "type": "string", "maxLength": 80 },
+        "relationshipStatus": {
+          "type": "string",
+          "enum": ["", "Single", "In a relationship", "Engaged", "Married", "Complicated", "Prefer not to say"]
+        },
+        "avatarUrl": { "type": "string", "maxLength": 400000 },
+        "coverUrl": { "type": "string", "maxLength": 480000 },
+        "location": { "type": "string", "maxLength": 60 },
+        "accountNumber": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{10}$" },
+        "privacyBio": { "type": "string", "enum": ["public", "followers", "only_me"] },
+        "privacyWork": { "type": "string", "enum": ["public", "followers", "only_me"] },
+        "privacySchool": { "type": "string", "enum": ["public", "followers", "only_me"] },
+        "privacyRelationship": { "type": "string", "enum": ["public", "followers", "only_me"] },
+        "privacyLocation": { "type": "string", "enum": ["public", "followers", "only_me"] },
+        "isPublic": { "type": "boolean" },
+        "followersCount": { "type": "number" },
+        "followingCount": { "type": "number" },
+        "postsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "handle",
+        "displayName",
+        "bio",
+        "avatarUrl",
+        "location",
+        "isPublic",
+        "followersCount",
+        "followingCount",
+        "postsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Owner-only notification, privacy, security, and salted wallet PIN hash settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "notifyLikes": { "type": "boolean" },
+        "notifyComments": { "type": "boolean" },
+        "notifyMessages": { "type": "boolean" },
+        "notifyPayments": { "type": "boolean" },
+        "twoFactorPrompt": { "type": "boolean" },
+        "loginAlerts": { "type": "boolean" },
+        "biometricLock": { "type": "boolean" },
+        "profileDiscoverable": { "type": "boolean" },
+        "allowDmsFrom": { "type": "string", "enum": ["everyone", "followers"] },
+        "privacyPhoneLookup": { "type": "boolean" },
+        "pinHash": { "type": "string", "maxLength": 256 },
+        "pinSet": { "type": "boolean" },
+        "pinUpdatedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "notifyLikes",
+        "notifyComments",
+        "notifyMessages",
+        "notifyPayments",
+        "twoFactorPrompt",
+        "loginAlerts",
+        "biometricLock",
+        "profileDiscoverable",
+        "allowDmsFrom",
+        "privacyPhoneLookup",
+        "pinHash",
+        "pinSet",
+        "pinUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PaymentDirectoryEntry": {
+      "title": "PaymentDirectoryEntry",
+      "description": "Exact-match payment recipient lookup keyed by handle, account number, or SHA-256 phone hash.",
+      "type": "object",
+      "properties": {
+        "lookupKey": { "type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-z0-9_]{3,80}$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "handle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "avatarUrl": { "type": "string", "maxLength": 400000 },
+        "accountNumber": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{10}$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lookupKey", "uid", "handle", "displayName", "avatarUrl", "accountNumber", "updatedAt"]
+    },
+    "BlockedUser": {
+      "title": "BlockedUser",
+      "description": "Per-user block record hiding blocked accounts from feed, chat, and discovery.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "blockerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "blockedUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "blockedName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "blockedHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "blockedAvatar": { "type": "string", "maxLength": 400000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "blockerUid", "blockedUid", "blockedName", "blockedHandle", "blockedAvatar", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "User help and support submission stored per owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["Wallet & Payments", "Account & Security", "Feed & Video", "Other"] },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 100 },
+        "message": { "type": "string", "minLength": 5, "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["submitted"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "category", "subject", "message", "status", "createdAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "Social feed post or short-form vertical video reel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "authorAvatar": { "type": "string", "maxLength": 400000 },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "mediaType": { "type": "string", "enum": ["text", "photo", "video"] },
+        "mediaUrl": { "type": "string", "maxLength": 600000 },
+        "caption": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["Moment", "Reel", "Update"] },
+        "likesCount": { "type": "number" },
+        "commentsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "authorUid",
+        "authorName",
+        "authorHandle",
+        "authorAvatar",
+        "visibility",
+        "mediaType",
+        "mediaUrl",
+        "caption",
+        "category",
+        "likesCount",
+        "commentsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PostLike": {
+      "title": "PostLike",
+      "description": "Per-user like marker inside a post subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "postId", "createdAt"]
+    },
+    "PostComment": {
+      "title": "PostComment",
+      "description": "User comment inside a post subcollection.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "authorAvatar": { "type": "string", "maxLength": 400000 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "postId", "authorUid", "authorName", "authorHandle", "authorAvatar", "text", "createdAt"]
+    },
+    "FollowRelation": {
+      "title": "FollowRelation",
+      "description": "Directed follow link between two users.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 260 },
+        "followerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "followingUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "followerUid", "followingUid", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Two-party private chat thread metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 260 },
+        "participantUids": { "type": "array" },
+        "participantA": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantB": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantAName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "participantBName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "participantAHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "participantBHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "participantAAvatar": { "type": "string", "maxLength": 400000 },
+        "participantBAvatar": { "type": "string", "maxLength": 400000 },
+        "lastMessage": { "type": "string", "maxLength": 500 },
+        "lastSenderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "participantUids",
+        "participantA",
+        "participantB",
+        "participantAName",
+        "participantBName",
+        "participantAHandle",
+        "participantBHandle",
+        "participantAAvatar",
+        "participantBAvatar",
+        "lastMessage",
+        "lastSenderUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DirectMessage": {
+      "title": "DirectMessage",
+      "description": "Message inside a private two-party conversation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "maxLength": 260 },
+        "participantUids": { "type": "array" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "messageType": { "type": "string", "enum": ["text", "payment"] },
+        "paymentAmount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "conversationId", "participantUids", "senderUid", "text", "messageType", "paymentAmount", "createdAt"]
+    },
+    "Wallet": {
+      "title": "Wallet",
+      "description": "Private Nigerian Naira mobile wallet balance and summary metrics.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "balance": { "type": "number" },
+        "currency": { "type": "string", "enum": ["NGN", "USD"] },
+        "totalSent": { "type": "number" },
+        "totalReceived": { "type": "number" },
+        "lastTxId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "balance", "currency", "totalSent", "totalReceived", "lastTxId", "createdAt", "updatedAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable wallet ledger entry for transfers, deposits, withdrawals, airtime, data, electricity, and cable TV.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "type": {
+          "type": "string",
+          "enum": ["transfer", "topup", "bill_pay", "withdrawal", "airtime", "data", "electricity", "cable_tv"]
+        },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["NGN", "USD"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "note": { "type": "string", "maxLength": 200 },
+        "counterpartyName": { "type": "string", "maxLength": 80 },
+        "counterpartyHandle": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "enum": ["completed", "pending", "failed", "cancelled"] },
+        "reference": { "type": "string", "maxLength": 64 },
+        "paystackReference": { "type": "string", "maxLength": 100 },
+        "gatewayStatus": { "type": "string", "maxLength": 40 },
+        "provider": { "type": "string", "maxLength": 80 },
+        "targetIdentifier": { "type": "string", "maxLength": 80 },
+        "packageName": { "type": "string", "maxLength": 100 },
+        "tokenCode": { "type": "string", "maxLength": 64 },
+        "sandboxMode": { "type": "boolean" },
+        "idempotencyKey": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "senderUid",
+        "recipientUid",
+        "participantUids",
+        "type",
+        "amount",
+        "currency",
+        "title",
+        "note",
+        "counterpartyName",
+        "counterpartyHandle",
+        "status",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private user account documents restricted strictly to the owner."
+    },
+    "/handles/{handle}": {
+      "schema": { "$ref": "#/entities/HandleReservation" },
+      "description": "Unique handle reservation records preventing duplicate handles."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public social profile cards with privacy-controlled detail fields."
+    },
+    "/userSettings/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Private user settings including notifications, privacy defaults, security toggles, and salted scrypt PIN hash."
+    },
+    "/paymentDirectory/{lookupKey}": {
+      "schema": { "$ref": "#/entities/PaymentDirectoryEntry" },
+      "description": "Exact-match payment recipient lookup entries without list access."
+    },
+    "/blocks/{blockId}": {
+      "schema": { "$ref": "#/entities/BlockedUser" },
+      "description": "Blocked user records scoped per blocker UID."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Help and support requests submitted by authenticated users."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/Post" },
+      "description": "Public social feed posts and vertical video reels."
+    },
+    "/posts/{postId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/PostLike" },
+      "description": "Post like markers stored per user."
+    },
+    "/posts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/PostComment" },
+      "description": "Comments attached to a social post or reel."
+    },
+    "/follows/{followId}": {
+      "schema": { "$ref": "#/entities/FollowRelation" },
+      "description": "Follow relationships between users."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Direct messaging conversation threads."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/DirectMessage" },
+      "description": "Messages belonging to a direct conversation."
+    },
+    "/wallets/{userId}": {
+      "schema": { "$ref": "#/entities/Wallet" },
+      "description": "Private user wallet balance and totals."
+    },
+    "/walletTransactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Immutable financial transaction ledger entries."
+    }
+  }
+}

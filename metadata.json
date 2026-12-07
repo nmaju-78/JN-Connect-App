@@ -1,0 +1,6 @@
+{
+  "name": "JN CONNECT",
+  "description": "Social networking, short-form video reels, private messaging, and instant mobile wallet payments in one mobile-first super app.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,532 @@
+package com.jnconnect.app.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Work
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.model.Post
+import com.jnconnect.app.model.PrivacyLevel
+import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.ui.components.JnCard
+import com.jnconnect.app.ui.components.JnPrimaryButton
+import com.jnconnect.app.ui.components.UserAvatar
+import com.jnconnect.app.ui.components.rememberImageModel
+import com.jnconnect.app.ui.theme.Emerald50
+import com.jnconnect.app.ui.theme.Emerald600
+import com.jnconnect.app.ui.theme.Emerald700
+import com.jnconnect.app.ui.theme.Rose600
+import com.jnconnect.app.ui.theme.Slate100
+import com.jnconnect.app.ui.theme.Slate500
+import com.jnconnect.app.ui.theme.Slate700
+import com.jnconnect.app.ui.theme.Slate900
+import com.jnconnect.app.ui.theme.SurfaceBg
+import com.jnconnect.app.ui.video.VisibilityVideoPlayer
+import com.jnconnect.app.util.Validation
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+@Composable
+fun ProfileScreen(
+    currentUser: PublicProfile,
+    targetProfile: PublicProfile,
+    posts: List<Post>,
+    isFollowing: Boolean,
+    walletBalance: Double,
+    soundOn: Boolean,
+    onToggleSound: () -> Unit,
+    repository: JnRepository,
+    openEditorInitially: Boolean = false,
+    onBack: (() -> Unit)? = null,
+    onOpenSettings: () -> Unit,
+    onOpenWallet: () -> Unit,
+    onToggleFollow: (PublicProfile) -> Unit,
+    onOpenChat: (PublicProfile) -> Unit,
+    onOpenSendMoney: (PublicProfile) -> Unit,
+    onBlockUser: (PublicProfile) -> Unit
+) {
+    val isMe = currentUser.uid == targetProfile.uid
+    val userPosts = remember(posts, targetProfile.uid) {
+        posts.filter { it.authorUid == targetProfile.uid }
+    }
+    var editorOpen by remember(openEditorInitially) { mutableStateOf(openEditorInitially) }
+    val listState = rememberLazyListState()
+
+    val activeVideoPostId by remember(userPosts) {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
+            var bestPostId: String? = null
+            var bestDistance = Int.MAX_VALUE
+            for (item in layoutInfo.visibleItemsInfo) {
+                val key = item.key as? String ?: continue
+                val post = userPosts.firstOrNull { it.id == key } ?: continue
+                if (post.mediaType != "video" || post.mediaUrl.isBlank()) continue
+                val visibleTop = maxOf(item.offset, layoutInfo.viewportStartOffset)
+                val visibleBottom = minOf(item.offset + item.size, layoutInfo.viewportEndOffset)
+                val visibleHeight = visibleBottom - visibleTop
+                if (item.size <= 0 || visibleHeight < item.size * 0.45f) continue
+                val dist = abs((item.offset + item.size / 2) - viewportCenter)
+                if (dist < bestDistance) {
+                    bestDistance = dist
+                    bestPostId = post.id
+                }
+            }
+            bestPostId
+        }
+    }
+
+    fun canSee(level: PrivacyLevel): Boolean = when {
+        isMe -> true
+        level == PrivacyLevel.PUBLIC -> true
+        level == PrivacyLevel.FOLLOWERS -> isFollowing
+        else -> false
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SurfaceBg),
+        contentPadding = PaddingValues(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            JnCard {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Emerald600, Slate900)
+                            )
+                        )
+                ) {
+                    val coverModel = rememberImageModel(targetProfile.coverUrl)
+                    if (coverModel != null) {
+                        AsyncImage(
+                            model = coverModel,
+                            contentDescription = "Cover photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    if (onBack != null) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                        }
+                    }
+                    if (isMe) {
+                        IconButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color.White)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        UserAvatar(targetProfile.avatarUrl, targetProfile.displayName, 64.dp)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(targetProfile.displayName, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Slate900)
+                            Text("@${targetProfile.handle}", fontSize = 12.sp, color = Slate500, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    StatCol("Posts", targetProfile.postsCount)
+                    StatCol("Followers", targetProfile.followersCount)
+                    StatCol("Following", targetProfile.followingCount)
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                if (isMe) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { editorOpen = true },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Edit Profile", fontSize = 12.sp)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Emerald50,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onOpenWallet() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Emerald700, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(Validation.formatCurrency(walletBalance), color = Emerald700, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        JnPrimaryButton(
+                            text = if (isFollowing) "Following" else "Follow",
+                            onClick = { onToggleFollow(targetProfile) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = { onOpenChat(targetProfile) },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Chat", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onOpenSendMoney(targetProfile) },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Pay", fontSize = 12.sp, color = Emerald700)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(onClick = { onBlockUser(targetProfile) }) {
+                        Icon(Icons.Default.Block, contentDescription = null, tint = Rose600, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Block User", color = Rose600, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        // About Info with Privacy Controls
+        item {
+            JnCard {
+                Text("About", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Slate900)
+                Spacer(modifier = Modifier.height(8.dp))
+                if (canSee(targetProfile.privacyBio) && targetProfile.bio.isNotBlank()) {
+                    Text(targetProfile.bio, fontSize = 13.sp, color = Slate700)
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+                if (canSee(targetProfile.privacyWork) && targetProfile.work.isNotBlank()) {
+                    ProfileInfoRow(Icons.Default.Work, targetProfile.work)
+                }
+                if (canSee(targetProfile.privacySchool) && targetProfile.school.isNotBlank()) {
+                    ProfileInfoRow(Icons.Default.School, targetProfile.school)
+                }
+                if (canSee(targetProfile.privacyRelationship) && targetProfile.relationshipStatus.isNotBlank()) {
+                    ProfileInfoRow(Icons.Default.Favorite, targetProfile.relationshipStatus)
+                }
+                if (canSee(targetProfile.privacyLocation) && targetProfile.location.isNotBlank()) {
+                    ProfileInfoRow(Icons.Default.LocationOn, targetProfile.location)
+                }
+                if (targetProfile.bio.isBlank() && targetProfile.work.isBlank() && targetProfile.school.isBlank() && targetProfile.location.isBlank()) {
+                    Text("No profile details added yet.", fontSize = 12.sp, color = Slate500)
+                }
+            }
+        }
+
+        item {
+            Text("Posts (${userPosts.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Slate900)
+        }
+        items(userPosts, key = { it.id }) { post ->
+            JnCard {
+                Text(post.caption, fontSize = 13.sp, color = Slate900)
+                if (post.mediaType == "photo" && post.mediaUrl.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    AsyncImage(
+                        model = rememberImageModel(post.mediaUrl),
+                        contentDescription = post.caption,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 10f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Slate100)
+                    )
+                } else if (post.mediaType == "video" && post.mediaUrl.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    VisibilityVideoPlayer(
+                        mediaUrl = post.mediaUrl,
+                        isActive = activeVideoPostId == post.id,
+                        soundOn = soundOn,
+                        onToggleSound = onToggleSound,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(4f / 5f)
+                            .clip(RoundedCornerShape(14.dp))
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "${post.likesCount} likes · ${post.commentsCount} comments",
+                        fontSize = 11.sp,
+                        color = Slate500
+                    )
+                }
+            }
+        }
+    }
+
+    if (editorOpen && isMe) {
+        EditProfileModalSheet(
+            profile = currentUser,
+            repository = repository,
+            onDismiss = { editorOpen = false }
+        )
+    }
+}
+
+@Composable
+private fun StatCol(label: String, value: Long) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("$value", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Slate900)
+        Text(label, fontSize = 11.sp, color = Slate500)
+    }
+}
+
+@Composable
+private fun ProfileInfoRow(icon: ImageVector, text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
+        Icon(icon, contentDescription = null, tint = Slate500, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(text, fontSize = 13.sp, color = Slate700)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun EditProfileModalSheet(
+    profile: PublicProfile,
+    repository: JnRepository,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var displayName by remember { mutableStateOf(profile.displayName) }
+    var handle by remember { mutableStateOf(profile.handle) }
+    var bio by remember { mutableStateOf(profile.bio) }
+    var work by remember { mutableStateOf(profile.work) }
+    var school by remember { mutableStateOf(profile.school) }
+    var relationshipStatus by remember { mutableStateOf(profile.relationshipStatus) }
+    var location by remember { mutableStateOf(profile.location) }
+    var avatarUrl by remember { mutableStateOf(profile.avatarUrl) }
+    var coverUrl by remember { mutableStateOf(profile.coverUrl) }
+    var privacyBio by remember { mutableStateOf(profile.privacyBio) }
+    var privacyWork by remember { mutableStateOf(profile.privacyWork) }
+    var privacySchool by remember { mutableStateOf(profile.privacySchool) }
+    var privacyRel by remember { mutableStateOf(profile.privacyRelationship) }
+    var privacyLocation by remember { mutableStateOf(profile.privacyLocation) }
+    var saving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching { repository.api.compressImageUriToDataUrl(context, uri, 512, 240_000) }
+                    .onSuccess { avatarUrl = it }
+                    .onFailure { errorMsg = it.message }
+            }
+        }
+    }
+    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching { repository.api.compressImageUriToDataUrl(context, uri, 1080, 320_000) }
+                    .onSuccess { coverUrl = it }
+                    .onFailure { errorMsg = it.message }
+            }
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("Edit Profile & Privacy", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Slate900)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { avatarPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Avatar", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = { coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Cover Photo", fontSize = 12.sp)
+                }
+            }
+
+            OutlinedTextField(value = displayName, onValueChange = { displayName = it.take(60) }, label = { Text("Full Name") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+            OutlinedTextField(value = handle, onValueChange = { handle = Validation.sanitizeHandle(it) }, label = { Text("Username") }, prefix = { Text("@") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+
+            OutlinedTextField(value = bio, onValueChange = { bio = it.take(240) }, label = { Text("Bio / About Me") }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+            PrivacyRow("Bio Visibility", privacyBio) { privacyBio = it }
+
+            OutlinedTextField(value = work, onValueChange = { work = it.take(80) }, label = { Text("Work / Occupation") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+            PrivacyRow("Work Visibility", privacyWork) { privacyWork = it }
+
+            OutlinedTextField(value = school, onValueChange = { school = it.take(80) }, label = { Text("College / School") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+            PrivacyRow("School Visibility", privacySchool) { privacySchool = it }
+
+            Text("Relationship Status", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Slate700)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Validation.RELATIONSHIP_OPTIONS.forEach { opt ->
+                    FilterChip(
+                        selected = relationshipStatus == opt,
+                        onClick = { relationshipStatus = opt },
+                        label = { Text(opt.ifBlank { "None" }, fontSize = 11.sp) }
+                    )
+                }
+            }
+            PrivacyRow("Relationship Visibility", privacyRel) { privacyRel = it }
+
+            OutlinedTextField(value = location, onValueChange = { location = it.take(60) }, label = { Text("Location") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
+            PrivacyRow("Location Visibility", privacyLocation) { privacyLocation = it }
+
+            if (!errorMsg.isNullOrBlank()) {
+                Text(errorMsg!!, color = Rose600, fontSize = 12.sp)
+            }
+
+            JnPrimaryButton(
+                text = if (saving) "Saving..." else "Save Profile Changes",
+                enabled = !saving,
+                onClick = {
+                    scope.launch {
+                        saving = true; errorMsg = null
+                        runCatching {
+                            repository.updateProfile(
+                                profile, displayName, handle, bio, work, school,
+                                relationshipStatus, location, avatarUrl, coverUrl,
+                                privacyBio, privacyWork, privacySchool, privacyRel, privacyLocation
+                            )
+                        }.onSuccess { onDismiss() }
+                            .onFailure { errorMsg = it.message }
+                        saving = false
+                    }
+                }
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun PrivacyRow(label: String, selected: PrivacyLevel, onSelect: (PrivacyLevel) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 11.sp, color = Slate500)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            PrivacyLevel.entries.forEach { lvl ->
+                FilterChip(
+                    selected = selected == lvl,
+                    onClick = { onSelect(lvl) },
+                    label = { Text(lvl.label, fontSize = 10.sp) }
+                )
+            }
+        }
+    }
+}

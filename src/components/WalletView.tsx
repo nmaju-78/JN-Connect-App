@@ -1,0 +1,1825 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Building2,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
+  Plus,
+  QrCode,
+  Receipt,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Smartphone,
+  Tv,
+  Wifi,
+  X,
+  XCircle,
+  Zap,
+} from 'lucide-react';
+import {
+  CABLE_PACKAGES,
+  CABLE_PROVIDERS,
+  DATA_PLANS,
+  ELECTRICITY_DISCOS,
+  NIGERIAN_BANKS,
+  TELECOM_NETWORKS,
+  type CableProvider,
+  type TelecomNetwork,
+} from '../data/nigeriaBills';
+import type {
+  PaystackInitResult,
+  PaystackVerifyResult,
+  WalletProcessInput,
+  WalletReceiptResult,
+} from '../hooks/useSocialData';
+import {
+  deriveAccountNumber,
+  formatCurrency,
+  formatRelativeTime,
+  normalizeNigerianPhone,
+} from '../lib/validation';
+import type {
+  PublicProfile,
+  TransactionStatus,
+  TransactionType,
+  UserSettings,
+  Wallet,
+  WalletTransaction,
+} from '../types';
+import { Avatar } from './Avatar';
+
+interface PaystackPopupInstance {
+  resumeTransaction: (
+    accessCode: string,
+    callbacks?: {
+      onSuccess?: (trx: { reference?: string }) => void;
+      onCancel?: () => void;
+    }
+  ) => void;
+}
+
+declare global {
+  interface Window {
+    PaystackPop?: new () => PaystackPopupInstance;
+  }
+}
+
+export type WalletActionMode =
+  | 'topup'
+  | 'transfer'
+  | 'receive'
+  | 'airtime'
+  | 'data'
+  | 'electricity'
+  | 'cable_tv'
+  | 'withdrawal'
+  | null;
+
+type HistoryFilter =
+  | 'all'
+  | 'transfer'
+  | 'topup'
+  | 'withdrawal'
+  | 'airtime'
+  | 'data'
+  | 'electricity'
+  | 'cable_tv';
+
+interface ProviderStatus {
+  paystackConfigured: boolean;
+  billsConfigured: boolean;
+  transferProvider: string;
+  billsProvider: string;
+}
+
+interface WalletViewProps {
+  currentUser: PublicProfile;
+  wallet: Wallet;
+  settings: UserSettings;
+  profiles: PublicProfile[];
+  transactions: WalletTransaction[];
+  initialMode?: WalletActionMode;
+  initialRecipient?: PublicProfile | null;
+  returnPaystackRef?: string | null;
+  onConsumeReturnPaystackRef?: () => void;
+  onClearInitialIntent?: () => void;
+  onOpenPinSettings: () => void;
+  onLookupRecipient: (identifier: string) => Promise<PublicProfile | null>;
+  onInitializePaystackDeposit: (amount: number, idempotencyKey: string) => Promise<PaystackInitResult>;
+  onVerifyPaystackDeposit: (reference: string) => Promise<PaystackVerifyResult>;
+  onCancelPaystackDeposit: (reference: string, amount: number) => Promise<void>;
+  onExecuteTransaction: (input: WalletProcessInput) => Promise<WalletReceiptResult>;
+}
+
+function makeIdempotencyKey(): string {
+  return `tx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const STATUS_META: Record<
+  TransactionStatus,
+  { label: string; colorClass: string; icon: typeof CheckCircle2 }
+> = {
+  completed: { label: 'Completed', colorClass: 'text-emerald-700', icon: CheckCircle2 },
+  pending: { label: 'Pending', colorClass: 'text-amber-700', icon: Clock },
+  failed: { label: 'Failed', colorClass: 'text-rose-700', icon: AlertCircle },
+  cancelled: { label: 'Cancelled', colorClass: 'text-slate-500', icon: XCircle },
+};
+
+export function WalletView({
+  currentUser,
+  wallet,
+  settings,
+  profiles,
+  transactions,
+  initialMode = null,
+  initialRecipient = null,
+  returnPaystackRef = null,
+  onConsumeReturnPaystackRef,
+  onClearInitialIntent,
+  onOpenPinSettings,
+  onLookupRecipient,
+  onInitializePaystackDeposit,
+  onVerifyPaystackDeposit,
+  onCancelPaystackDeposit,
+  onExecuteTransaction,
+}: WalletViewProps) {
+  const [hideBalance, setHideBalance] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
+  const [activeModal, setActiveModal] = useState<WalletActionMode>(initialMode);
+  const [selectedTx, setSelectedTx] = useState<WalletTransaction | null>(null);
+  const [completedReceipt, setCompletedReceipt] = useState<WalletReceiptResult | null>(null);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+
+  // Per-attempt idempotency key preventing duplicate payments
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => makeIdempotencyKey());
+  const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [bannerStatus, setBannerStatus] = useState<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(
+    null
+  );
+
+  // Paystack pending deposit state
+  const [pendingPaystack, setPendingPaystack] = useState<PaystackInitResult | null>(null);
+  const [manualVerifyRef, setManualVerifyRef] = useState('');
+  const [verifyingPaystack, setVerifyingPaystack] = useState(false);
+  const handledReturnRef = useRef<string | null>(null);
+
+  // Shared PIN & Note & Amount
+  const [pinInput, setPinInput] = useState('');
+  const [amountInput, setAmountInput] = useState('1000');
+  const [noteInput, setNoteInput] = useState('');
+
+  // Send Money state
+  const [recipientQuery, setRecipientQuery] = useState('');
+  const [searchingRecipient, setSearchingRecipient] = useState(false);
+  const [confirmedRecipient, setConfirmedRecipient] = useState<PublicProfile | null>(
+    initialRecipient && initialRecipient.uid !== currentUser.uid ? initialRecipient : null
+  );
+  const [notifyInChat, setNotifyInChat] = useState(true);
+
+  // Withdrawal
+  const [withdrawBank, setWithdrawBank] = useState<string>(NIGERIAN_BANKS[0]);
+  const [withdrawAccount, setWithdrawAccount] = useState('');
+
+  // Airtime & Data
+  const [network, setNetwork] = useState<TelecomNetwork>('MTN');
+  const [phoneTarget, setPhoneTarget] = useState('');
+  const [airtimeConfirmStep, setAirtimeConfirmStep] = useState(false);
+  const [selectedPlanId, setSelectedPlanId] = useState<string>('mtn_6gb_7d');
+
+  // Electricity
+  const [disco, setDisco] = useState<string>(ELECTRICITY_DISCOS[0].code);
+  const [meterType, setMeterType] = useState<'prepaid' | 'postpaid'>('prepaid');
+  const [meterNumber, setMeterNumber] = useState('');
+
+  // Cable TV
+  const [cableProvider, setCableProvider] = useState<CableProvider>('DStv');
+  const [smartcardNumber, setSmartcardNumber] = useState('');
+  const [selectedCableId, setSelectedCableId] = useState<string>('dstv_compact');
+
+  const accountNumber = currentUser.accountNumber || deriveAccountNumber(currentUser.uid);
+
+  // Fetch real server payment provider configuration
+  useEffect(() => {
+    let active = true;
+    fetch('/api/wallet/provider-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: ProviderStatus | null) => {
+        if (active && data) setProviderStatus(data);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Auto-verify Paystack redirect callback (?reference=... / ?trxref=...)
+  useEffect(() => {
+    if (!returnPaystackRef || handledReturnRef.current === returnPaystackRef) return;
+    handledReturnRef.current = returnPaystackRef;
+
+    const verifyReturn = async () => {
+      setVerifyingPaystack(true);
+      setBannerStatus({
+        tone: 'warning',
+        text: `Verifying Paystack deposit reference ${returnPaystackRef}...`,
+      });
+      try {
+        const res = await onVerifyPaystackDeposit(returnPaystackRef);
+        if (res.verified && res.receipt) {
+          setPendingPaystack(null);
+          setBannerStatus({
+            tone: 'success',
+            text: `Deposit verified: ${formatCurrency(res.amount)} added to your wallet.`,
+          });
+          setCompletedReceipt(res.receipt);
+        } else {
+          setBannerStatus({
+            tone: res.gatewayStatus === 'pending' ? 'warning' : 'error',
+            text: res.message || 'Paystack did not confirm success. Wallet balance unchanged.',
+          });
+        }
+      } catch (err) {
+        setBannerStatus({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Unable to verify Paystack payment.',
+        });
+      } finally {
+        setVerifyingPaystack(false);
+        onConsumeReturnPaystackRef?.();
+      }
+    };
+
+    void verifyReturn();
+  }, [returnPaystackRef, onVerifyPaystackDeposit, onConsumeReturnPaystackRef]);
+
+  const friends = useMemo(
+    () => profiles.filter((p) => p.uid !== currentUser.uid),
+    [profiles, currentUser.uid]
+  );
+
+  const networkPlans = useMemo(
+    () => DATA_PLANS.filter((p) => p.network === network),
+    [network]
+  );
+
+  const cablePackages = useMemo(
+    () => CABLE_PACKAGES.filter((p) => p.provider === cableProvider),
+    [cableProvider]
+  );
+
+  const completedPaystackRefs = useMemo(() => {
+    const set = new Set<string>();
+    transactions.forEach((tx) => {
+      if (tx.type === 'topup' && tx.status === 'completed' && tx.paystackReference) {
+        set.add(tx.paystackReference);
+      }
+    });
+    return set;
+  }, [transactions]);
+
+  const resolvedPaystackRefs = useMemo(() => {
+    const set = new Set<string>(completedPaystackRefs);
+    transactions.forEach((tx) => {
+      if (
+        tx.type === 'topup' &&
+        (tx.status === 'failed' || tx.status === 'cancelled') &&
+        tx.paystackReference
+      ) {
+        set.add(tx.paystackReference);
+      }
+    });
+    return set;
+  }, [transactions, completedPaystackRefs]);
+
+  const incomingTransactions = useMemo(
+    () =>
+      transactions.filter(
+        (tx) =>
+          tx.status === 'completed' &&
+          (tx.type === 'topup' || (tx.type === 'transfer' && tx.recipientUid === currentUser.uid))
+      ),
+    [transactions, currentUser.uid]
+  );
+
+  const filteredTransactions = useMemo(() => {
+    if (historyFilter === 'all') return transactions;
+    return transactions.filter((tx) => tx.type === historyFilter);
+  }, [transactions, historyFilter]);
+
+  const copyText = async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(label);
+      setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      // Ignore clipboard error
+    }
+  };
+
+  const openModal = (mode: WalletActionMode, presetRecipient?: PublicProfile | null) => {
+    setActionError(null);
+    setPinInput('');
+    setNoteInput('');
+    setAirtimeConfirmStep(false);
+    setPendingPaystack(null);
+    setManualVerifyRef('');
+    setIdempotencyKey(makeIdempotencyKey());
+    if (presetRecipient && presetRecipient.uid !== currentUser.uid) {
+      setConfirmedRecipient(presetRecipient);
+      setRecipientQuery(`@${presetRecipient.handle}`);
+    } else if (mode === 'transfer' && !confirmedRecipient) {
+      setRecipientQuery('');
+    }
+    if (mode === 'topup') setAmountInput('5000');
+    else if (mode === 'airtime') setAmountInput('500');
+    else if (mode === 'electricity') setAmountInput('5000');
+    else setAmountInput('1000');
+    setActiveModal(mode);
+  };
+
+  const closeModal = () => {
+    setActiveModal(null);
+    setActionError(null);
+    setPinInput('');
+    setPendingPaystack(null);
+    onClearInitialIntent?.();
+  };
+
+  const handleFindRecipient = async () => {
+    setActionError(null);
+    if (!recipientQuery.trim()) {
+      setActionError('Enter a phone number, @username, or 10-digit account number.');
+      return;
+    }
+    setSearchingRecipient(true);
+    try {
+      const found = await onLookupRecipient(recipientQuery);
+      if (!found) {
+        setConfirmedRecipient(null);
+        setActionError('No JN CONNECT wallet found for that phone number, @username, or account ID.');
+      } else {
+        setConfirmedRecipient(found);
+      }
+    } catch (err) {
+      setConfirmedRecipient(null);
+      setActionError(err instanceof Error ? err.message : 'Unable to verify recipient.');
+    } finally {
+      setSearchingRecipient(false);
+    }
+  };
+
+  const handleVerifyPaystackRef = async (refToVerify: string) => {
+    const cleanRef = refToVerify.trim();
+    if (!cleanRef) {
+      setActionError('Enter a Paystack reference to verify.');
+      return;
+    }
+    setVerifyingPaystack(true);
+    setActionError(null);
+    try {
+      const res = await onVerifyPaystackDeposit(cleanRef);
+      if (res.verified && res.receipt) {
+        setPendingPaystack(null);
+        closeModal();
+        setCompletedReceipt(res.receipt);
+        setBannerStatus({
+          tone: 'success',
+          text: `Paystack verified: ${formatCurrency(res.amount)} credited to your wallet.`,
+        });
+      } else {
+        setActionError(
+          res.message || 'Payment has not completed on Paystack. Your wallet balance was not changed.'
+        );
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Verification failed.');
+    } finally {
+      setVerifyingPaystack(false);
+    }
+  };
+
+  const handleCancelPaystack = async () => {
+    if (!pendingPaystack) return;
+    setVerifyingPaystack(true);
+    try {
+      await onCancelPaystackDeposit(pendingPaystack.reference, pendingPaystack.amount);
+      setPendingPaystack(null);
+      closeModal();
+      setBannerStatus({
+        tone: 'warning',
+        text: 'Deposit cancelled. Wallet balance remains unchanged.',
+      });
+    } finally {
+      setVerifyingPaystack(false);
+    }
+  };
+
+  const handleActionSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActionError(null);
+
+    if (activeModal === 'topup') {
+      const amt = Number(amountInput);
+      if (!Number.isFinite(amt) || amt < 100 || amt > 1000000) {
+        setActionError('Deposit amount must be between ₦100.00 and ₦1,000,000.00.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const init = await onInitializePaystackDeposit(amt, idempotencyKey);
+        setPendingPaystack(init);
+        setManualVerifyRef(init.reference);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Unable to start Paystack checkout.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (!settings.pinSet) {
+      setActionError('Please set up your 4-digit Wallet PIN before making payments.');
+      return;
+    }
+
+    const expectedAmount =
+      activeModal === 'data'
+        ? DATA_PLANS.find((p) => p.id === selectedPlanId)?.price || 0
+        : activeModal === 'cable_tv'
+        ? CABLE_PACKAGES.find((p) => p.id === selectedCableId)?.price || 0
+        : Number(amountInput);
+
+    if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
+      setActionError('Enter a valid amount.');
+      return;
+    }
+
+    if (expectedAmount > wallet.balance) {
+      setActionError(
+        `Insufficient wallet balance (${formatCurrency(wallet.balance)} available). Fund your wallet via Paystack first.`
+      );
+      return;
+    }
+
+    if (activeModal === 'airtime' && !airtimeConfirmStep) {
+      const normalized = normalizeNigerianPhone(phoneTarget);
+      if (!normalized) {
+        setActionError('Enter a valid 11-digit Nigerian mobile number (e.g. 08031234567).');
+        return;
+      }
+      if (expectedAmount < 50 || expectedAmount > 50000) {
+        setActionError('Airtime amount must be between ₦50 and ₦50,000.');
+        return;
+      }
+      setPhoneTarget(normalized);
+      setAirtimeConfirmStep(true);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      let receipt: WalletReceiptResult;
+
+      if (activeModal === 'transfer') {
+        if (!confirmedRecipient) {
+          throw new Error('Find and confirm a recipient before sending money.');
+        }
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'transfer',
+          amount: expectedAmount,
+          pin: pinInput,
+          recipient: confirmedRecipient,
+          note: noteInput,
+          notifyInChat,
+        });
+      } else if (activeModal === 'withdrawal') {
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'withdrawal',
+          amount: expectedAmount,
+          pin: pinInput,
+          bankName: withdrawBank,
+          accountNumber: withdrawAccount,
+          note: noteInput,
+        });
+      } else if (activeModal === 'airtime') {
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'airtime',
+          amount: expectedAmount,
+          pin: pinInput,
+          network,
+          phoneNumber: phoneTarget,
+          note: noteInput,
+        });
+      } else if (activeModal === 'data') {
+        const plan = DATA_PLANS.find((p) => p.id === selectedPlanId);
+        if (!plan) throw new Error('Select a data plan.');
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'data',
+          amount: plan.price,
+          pin: pinInput,
+          network,
+          phoneNumber: phoneTarget,
+          planId: plan.id,
+          note: noteInput,
+        });
+      } else if (activeModal === 'electricity') {
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'electricity',
+          amount: expectedAmount,
+          pin: pinInput,
+          disco,
+          meterNumber,
+          meterType,
+          note: noteInput,
+        });
+      } else if (activeModal === 'cable_tv') {
+        const pkg = CABLE_PACKAGES.find((p) => p.id === selectedCableId);
+        if (!pkg) throw new Error('Select a Cable TV package.');
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'cable_tv',
+          amount: pkg.price,
+          pin: pinInput,
+          cableProvider,
+          smartcardNumber,
+          packageId: pkg.id,
+          note: noteInput,
+        });
+      } else {
+        return;
+      }
+
+      closeModal();
+      setCompletedReceipt(receipt);
+    } catch (err) {
+      setIdempotencyKey(makeIdempotencyKey());
+      setActionError(err instanceof Error ? err.message : 'Transaction failed. Balance unchanged.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4 pb-24 lg:pb-10">
+      {bannerStatus && (
+        <div
+          className={`p-3.5 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
+            bannerStatus.tone === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : bannerStatus.tone === 'warning'
+              ? 'bg-amber-50 border-amber-200 text-amber-900'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <span className="font-medium">{bannerStatus.text}</span>
+          <button
+            type="button"
+            onClick={() => setBannerStatus(null)}
+            aria-label="Dismiss notification"
+            className="p-1 rounded-lg hover:bg-black/5 cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Nigerian Naira Balance Card (₦0.00 Default · Verified Only) */}
+      <div className="rounded-3xl bg-gradient-to-br from-emerald-700 via-emerald-800 to-slate-900 text-white p-5 sm:p-6 shadow-sm">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0" />
+            <span className="text-xs font-medium text-emerald-100">
+              JN Naira Wallet · NGN
+            </span>
+            <button
+              type="button"
+              onClick={() => setHideBalance((h) => !h)}
+              aria-label={hideBalance ? 'Show balance' : 'Hide balance'}
+              className="min-h-[36px] min-w-[36px] rounded-full hover:bg-white/10 flex items-center justify-center text-emerald-100 cursor-pointer"
+            >
+              {hideBalance ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void copyText('acct', accountNumber)}
+            className="min-h-[36px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-mono-num flex items-center gap-1.5 text-emerald-50 cursor-pointer transition-colors"
+          >
+            {copiedId === 'acct' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>Acct {accountNumber}</span>
+          </button>
+        </div>
+
+        <div className="mt-3 mb-4">
+          <p className="font-mono-num text-3xl sm:text-4xl font-bold tracking-tight">
+            {hideBalance ? '₦••••••' : formatCurrency(wallet.balance)}
+          </p>
+          <p className="text-[11px] text-emerald-200 mt-1">
+            @{currentUser.handle} · Verified Paystack deposits & confirmed Naira transfers
+          </p>
+        </div>
+
+        {!settings.pinSet && (
+          <button
+            type="button"
+            onClick={onOpenPinSettings}
+            className="w-full mb-4 min-h-[42px] px-3.5 rounded-2xl bg-amber-400/95 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center justify-between gap-2 cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <Lock className="w-4 h-4" />
+              <span>Set your 4-digit Wallet PIN to authorize transfers & bills</span>
+            </span>
+            <span>Set PIN</span>
+          </button>
+        )}
+
+        <div className="grid grid-cols-2 gap-3 pt-4 border-t border-white/15">
+          <div>
+            <p className="text-[11px] text-emerald-200">Total Received</p>
+            <p className="font-mono-num text-sm font-semibold mt-0.5">
+              {hideBalance ? '••••' : formatCurrency(wallet.totalReceived)}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-emerald-200">Total Sent & Bills</p>
+            <p className="font-mono-num text-sm font-semibold mt-0.5">
+              {hideBalance ? '••••' : formatCurrency(wallet.totalSent)}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Primary Money Actions (Add via Paystack, Send, Receive, Withdraw) */}
+      <div className="bg-white rounded-3xl border border-slate-200/85 p-3 sm:p-4 shadow-xs">
+        <div className="grid grid-cols-4 gap-2">
+          <WalletGridButton
+            icon={Plus}
+            label="Add Money"
+            iconClass="bg-emerald-50 text-emerald-700"
+            onClick={() => openModal('topup')}
+          />
+          <WalletGridButton
+            icon={ArrowUpRight}
+            label="Send Money"
+            iconClass="bg-slate-900 text-white"
+            onClick={() => openModal('transfer')}
+          />
+          <WalletGridButton
+            icon={QrCode}
+            label="Receive"
+            iconClass="bg-emerald-50 text-emerald-700"
+            onClick={() => openModal('receive')}
+          />
+          <WalletGridButton
+            icon={Building2}
+            label="Withdraw"
+            iconClass="bg-slate-100 text-slate-700"
+            onClick={() => openModal('withdrawal')}
+          />
+        </div>
+      </div>
+
+      {/* Nigerian Bills & Utilities Grid */}
+      <div className="bg-white rounded-3xl border border-slate-200/85 p-4 shadow-xs">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="font-display text-sm font-bold text-slate-900">
+            Nigeria Bills & Recharge
+          </h2>
+          <span className="text-[11px] text-slate-500">MTN · Airtel · IKEDC · DStv</span>
+        </div>
+        <div className="grid grid-cols-4 gap-2">
+          <WalletGridButton
+            icon={Smartphone}
+            label="Buy Airtime"
+            iconClass="bg-amber-50 text-amber-700"
+            onClick={() => openModal('airtime')}
+          />
+          <WalletGridButton
+            icon={Wifi}
+            label="Buy Data"
+            iconClass="bg-sky-50 text-sky-700"
+            onClick={() => openModal('data')}
+          />
+          <WalletGridButton
+            icon={Zap}
+            label="Electricity"
+            iconClass="bg-amber-50 text-amber-700"
+            onClick={() => openModal('electricity')}
+          />
+          <WalletGridButton
+            icon={Tv}
+            label="Cable TV"
+            iconClass="bg-purple-50 text-purple-700"
+            onClick={() => openModal('cable_tv')}
+          />
+        </div>
+      </div>
+
+      {/* Quick Send Friends Strip */}
+      {friends.length > 0 && (
+        <div className="bg-white rounded-3xl border border-slate-200/85 p-4 shadow-xs">
+          <h2 className="font-display text-sm font-bold text-slate-900 mb-3">
+            Quick Transfer to Friends
+          </h2>
+          <div className="flex gap-3 overflow-x-auto no-scrollbar">
+            {friends.map((person) => (
+              <button
+                key={person.uid}
+                type="button"
+                onClick={() => openModal('transfer', person)}
+                className="flex flex-col items-center gap-1.5 min-w-[68px] cursor-pointer group"
+              >
+                <Avatar
+                  src={person.avatarUrl}
+                  name={person.displayName}
+                  size="md"
+                  className="group-hover:ring-2 group-hover:ring-emerald-500 transition-all"
+                />
+                <span className="text-xs font-medium text-slate-700 truncate max-w-[68px]">
+                  {person.displayName.split(' ')[0]}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* G. Complete Transaction History (Completed, Pending, Failed, Cancelled) */}
+      <div className="bg-white rounded-3xl border border-slate-200/85 overflow-hidden shadow-xs">
+        <div className="px-5 py-4 border-b border-slate-100 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-bold text-slate-900">
+              Transaction History
+            </h2>
+            <span className="text-xs text-slate-500 font-mono-num">
+              {filteredTransactions.length} item(s)
+            </span>
+          </div>
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto no-scrollbar">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'transfer', label: 'Transfers' },
+                { id: 'topup', label: 'Deposits' },
+                { id: 'withdrawal', label: 'Withdrawals' },
+                { id: 'airtime', label: 'Airtime' },
+                { id: 'data', label: 'Data' },
+                { id: 'electricity', label: 'Electricity' },
+                { id: 'cable_tv', label: 'Cable TV' },
+              ] as Array<{ id: HistoryFilter; label: string }>
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setHistoryFilter(tab.id)}
+                className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  historyFilter === tab.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredTransactions.length === 0 ? (
+          <div className="p-8 text-center">
+            <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-3">
+              <Receipt className="w-5 h-5" />
+            </div>
+            <p className="text-sm font-semibold text-slate-800">No matching transactions</p>
+            <p className="text-xs text-slate-500 mt-1">
+              Verified Paystack deposits, transfers, bill payments, and any pending or failed attempts appear here.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {filteredTransactions.map((tx) => {
+              const isIncoming =
+                tx.type === 'topup' ||
+                (tx.type === 'transfer' && tx.recipientUid === currentUser.uid);
+              const txStatus: TransactionStatus = tx.status || 'completed';
+              const meta = STATUS_META[txStatus] || STATUS_META.completed;
+              const isCompleted = txStatus === 'completed';
+              const canVerifyPending =
+                tx.type === 'topup' &&
+                txStatus === 'pending' &&
+                Boolean(tx.paystackReference) &&
+                !resolvedPaystackRefs.has(tx.paystackReference || '');
+
+              return (
+                <div key={tx.id} className="px-5 py-3.5 hover:bg-slate-50 transition-colors">
+                  <div className="flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTx(tx)}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer min-h-[48px]"
+                    >
+                      <div
+                        className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
+                          !isCompleted
+                            ? 'bg-slate-100 text-slate-500'
+                            : isIncoming
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {isIncoming ? (
+                          <ArrowDownLeft className="w-4 h-4" />
+                        ) : (
+                          <ArrowUpRight className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 truncate">{tx.title}</p>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-500 truncate">
+                          <span className="font-mono">{tx.reference || tx.id.slice(0, 14)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatRelativeTime(tx.createdAt)}</span>
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="text-right shrink-0">
+                      <p
+                        className={`font-mono-num text-sm font-bold ${
+                          !isCompleted
+                            ? 'text-slate-500'
+                            : isIncoming
+                            ? 'text-emerald-700'
+                            : 'text-slate-900'
+                        }`}
+                      >
+                        {isCompleted ? (isIncoming ? '+' : '-') : ''}
+                        {formatCurrency(tx.amount)}
+                      </p>
+                      <p className={`text-[11px] font-medium ${meta.colorClass}`}>
+                        {meta.label}
+                      </p>
+                    </div>
+                  </div>
+
+                  {canVerifyPending && tx.paystackReference && (
+                    <div className="mt-2 pl-13 flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={verifyingPaystack}
+                        onClick={() => void handleVerifyPaystackRef(tx.paystackReference || '')}
+                        className="min-h-[34px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        {verifyingPaystack ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>Verify Paystack Status</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Receive Money Modal */}
+      {activeModal === 'receive' && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center">
+          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 shadow-xl pb-safe max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-display text-lg font-bold text-slate-900">Receive Money</h3>
+              <button
+                type="button"
+                onClick={closeModal}
+                aria-label="Close"
+                className="min-h-[44px] min-w-[44px] rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200 p-4 space-y-3">
+              <p className="text-xs font-semibold text-emerald-800">
+                Share any identifier below to receive verified JN Naira transfers
+              </p>
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between bg-white rounded-xl p-3 border border-emerald-100">
+                  <div>
+                    <p className="text-slate-500">10-Digit Wallet Account</p>
+                    <p className="font-mono-num text-base font-bold text-slate-900">
+                      {accountNumber}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('recv_acct', accountNumber)}
+                    className="min-h-[36px] px-3 rounded-lg bg-slate-900 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedId === 'recv_acct' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedId === 'recv_acct' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between bg-white rounded-xl p-3 border border-emerald-100">
+                  <div>
+                    <p className="text-slate-500">Username Handle</p>
+                    <p className="font-mono text-sm font-bold text-slate-900">
+                      @{currentUser.handle}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('recv_handle', `@${currentUser.handle}`)}
+                    className="min-h-[36px] px-3 rounded-lg bg-slate-100 text-slate-800 font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedId === 'recv_handle' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedId === 'recv_handle' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between px-1 pt-1 text-slate-600">
+                  <span>Account Name</span>
+                  <span className="font-semibold text-slate-900">{currentUser.displayName}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-5">
+              <h4 className="text-xs font-semibold text-slate-500 mb-2">
+                Verified Incoming Transactions ({incomingTransactions.length})
+              </h4>
+              {incomingTransactions.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4 text-center">
+                  No verified incoming transfers or Paystack deposits yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                  {incomingTransactions.slice(0, 8).map((tx) => (
+                    <div key={tx.id} className="py-2.5 flex items-center justify-between text-xs">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{tx.title}</p>
+                        <p className="text-slate-500">{formatRelativeTime(tx.createdAt)}</p>
+                      </div>
+                      <span className="font-mono-num font-bold text-emerald-700 shrink-0">
+                        +{formatCurrency(tx.amount)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Action Modal (Paystack Add Money / Send / Withdraw / Airtime / Data / Electricity / Cable TV) */}
+      {activeModal && activeModal !== 'receive' && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center">
+          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 shadow-xl pb-safe max-h-[92dvh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="font-display text-lg font-bold text-slate-900">
+                  {activeModal === 'topup' && 'Add Money via Paystack'}
+                  {activeModal === 'transfer' && 'Send Money'}
+                  {activeModal === 'withdrawal' && 'Withdraw to Nigerian Bank'}
+                  {activeModal === 'airtime' && 'Buy Airtime'}
+                  {activeModal === 'data' && 'Buy Mobile Data'}
+                  {activeModal === 'electricity' && 'Pay Electricity Bill'}
+                  {activeModal === 'cable_tv' && 'Pay Cable TV'}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {activeModal === 'topup'
+                    ? 'Balance increases only after Paystack server verification'
+                    : 'Protected by Wallet PIN, available balance check & duplicate guard'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeModal}
+                aria-label="Close"
+                className="min-h-[44px] min-w-[44px] rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {activeModal === 'topup' && providerStatus && !providerStatus.paystackConfigured && (
+              <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                <p className="font-semibold">Paystack Server Key Required</p>
+                <p>
+                  Configure <span className="font-mono">PAYSTACK_SECRET_KEY</span> on the backend to process real Paystack deposits. Your wallet balance stays at {formatCurrency(wallet.balance)} until verified.
+                </p>
+              </div>
+            )}
+
+            {activeModal === 'withdrawal' && providerStatus && !providerStatus.paystackConfigured && (
+              <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                <p className="font-semibold">Paystack Payout Key Required</p>
+                <p>
+                  Bank withdrawals require <span className="font-mono">PAYSTACK_SECRET_KEY</span> on the server. Unverified withdrawals never alter your balance.
+                </p>
+              </div>
+            )}
+
+            {(activeModal === 'airtime' ||
+              activeModal === 'data' ||
+              activeModal === 'electricity' ||
+              activeModal === 'cable_tv') &&
+              providerStatus &&
+              !providerStatus.billsConfigured && (
+                <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                  <p className="font-semibold">VTpass Bill Credentials Required</p>
+                  <p>
+                    Live bill vending requires <span className="font-mono">VTPASS_API_KEY</span> and <span className="font-mono">VTPASS_SECRET_KEY</span> configured on the server.
+                  </p>
+                </div>
+              )}
+
+            {!settings.pinSet && activeModal !== 'topup' && (
+              <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-2">
+                <p className="font-semibold">Wallet PIN Required</p>
+                <p>You must create a 4-digit Wallet PIN before sending money or paying bills.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeModal();
+                    onOpenPinSettings();
+                  }}
+                  className="min-h-[36px] px-3 rounded-xl bg-slate-900 text-white font-semibold cursor-pointer"
+                >
+                  Create Wallet PIN Now
+                </button>
+              </div>
+            )}
+
+            {/* Paystack Step 2: Pending Checkout & Verification Controls */}
+            {activeModal === 'topup' && pendingPaystack ? (
+              <div className="space-y-3">
+                <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-2 text-xs">
+                  <p className="font-bold text-emerald-900">
+                    Paystack Checkout Ready · {formatCurrency(pendingPaystack.amount)}
+                  </p>
+                  <p className="text-emerald-800">
+                    Reference: <span className="font-mono font-semibold">{pendingPaystack.reference}</span>
+                  </p>
+                  <p className="text-emerald-800 leading-relaxed">
+                    Complete your card, bank transfer, or USSD payment on Paystack, then verify below. Your wallet balance will not change until Paystack confirms success.
+                  </p>
+                </div>
+
+                {typeof window !== 'undefined' &&
+                window.PaystackPop &&
+                pendingPaystack.accessCode ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={verifyingPaystack}
+                      onClick={() => {
+                        setActionError(null);
+                        try {
+                          const popup = new window.PaystackPop!();
+                          popup.resumeTransaction(pendingPaystack.accessCode, {
+                            onSuccess: (trx) => {
+                              void handleVerifyPaystackRef(
+                                trx?.reference || pendingPaystack.reference
+                              );
+                            },
+                            onCancel: () => {
+                              setActionError(
+                                'Payment popup closed before completion. Wallet balance was not changed.'
+                              );
+                            },
+                          });
+                        } catch {
+                          setActionError(
+                            'Unable to launch Paystack popup. Use the hosted checkout link below instead.'
+                          );
+                        }
+                      }}
+                      className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Pay Now with Paystack</span>
+                    </button>
+
+                    <a
+                      href={pendingPaystack.authorizationUrl}
+                      target="_top"
+                      rel="noopener noreferrer"
+                      className="w-full min-h-[44px] rounded-2xl border border-emerald-200 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <span>Open Hosted Paystack Checkout Instead</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </>
+                ) : (
+                  <a
+                    href={pendingPaystack.authorizationUrl}
+                    target="_top"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <span>Open Paystack Checkout</span>
+                    <ExternalLink className="w-4 h-4" />
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  disabled={verifyingPaystack}
+                  onClick={() => void handleVerifyPaystackRef(pendingPaystack.reference)}
+                  className="w-full min-h-[48px] rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {verifyingPaystack && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>I've Paid — Verify with Paystack</span>
+                </button>
+
+                {actionError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                    {actionError}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={verifyingPaystack}
+                  onClick={() => void handleCancelPaystack()}
+                  className="w-full min-h-[44px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs cursor-pointer disabled:opacity-60"
+                >
+                  Cancel Deposit
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleActionSubmit} className="space-y-4">
+                {/* A. Send Money Lookup & Confirm */}
+                {activeModal === 'transfer' && (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Recipient Phone, @Username, or 10-Digit Account No.
+                      </label>
+                      <div className="flex gap-2">
+                        <div className="relative flex-1">
+                          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={recipientQuery}
+                            onChange={(e) => {
+                              setRecipientQuery(e.target.value);
+                              setConfirmedRecipient(null);
+                            }}
+                            placeholder="0803..., @username, or 81..."
+                            className="w-full min-h-[44px] pl-10 pr-3 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleFindRecipient()}
+                          disabled={searchingRecipient}
+                          className="min-h-[44px] px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 shrink-0"
+                        >
+                          {searchingRecipient ? 'Finding...' : 'Find'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {confirmedRecipient && (
+                      <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-3">
+                        <Avatar
+                          src={confirmedRecipient.avatarUrl}
+                          name={confirmedRecipient.displayName}
+                          size="sm"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-bold text-slate-900 truncate">
+                            {confirmedRecipient.displayName}
+                          </p>
+                          <p className="text-[11px] text-emerald-800 font-mono truncate">
+                            @{confirmedRecipient.handle} · Acct{' '}
+                            {confirmedRecipient.accountNumber ||
+                              deriveAccountNumber(confirmedRecipient.uid)}
+                          </p>
+                        </div>
+                        <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Withdrawal */}
+                {activeModal === 'withdrawal' && (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Nigerian Bank
+                      </label>
+                      <select
+                        value={withdrawBank}
+                        onChange={(e) => setWithdrawBank(e.target.value)}
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                      >
+                        {NIGERIAN_BANKS.map((bank) => (
+                          <option key={bank} value={bank}>
+                            {bank}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        10-Digit NUBAN Account Number
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={10}
+                        required
+                        value={withdrawAccount}
+                        onChange={(e) =>
+                          setWithdrawAccount(e.target.value.replace(/\D/g, '').slice(0, 10))
+                        }
+                        placeholder="0123456789"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-sm"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* C. Airtime & D. Data */}
+                {(activeModal === 'airtime' || activeModal === 'data') && (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Select Mobile Network
+                      </label>
+                      <div className="grid grid-cols-4 gap-2">
+                        {TELECOM_NETWORKS.map((net) => (
+                          <button
+                            key={net.id}
+                            type="button"
+                            onClick={() => {
+                              setNetwork(net.id);
+                              setAirtimeConfirmStep(false);
+                              const firstPlan = DATA_PLANS.find((p) => p.network === net.id);
+                              if (firstPlan) setSelectedPlanId(firstPlan.id);
+                            }}
+                            className={`min-h-[44px] rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                              network === net.id
+                                ? `${net.accent} border-slate-900 shadow-xs`
+                                : 'bg-slate-50 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {net.id}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Recipient Mobile Number
+                      </label>
+                      <input
+                        type="tel"
+                        required
+                        value={phoneTarget}
+                        onChange={(e) => {
+                          setPhoneTarget(e.target.value);
+                          setAirtimeConfirmStep(false);
+                        }}
+                        placeholder="e.g. 0803 123 4567"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-sm"
+                      />
+                    </div>
+
+                    {activeModal === 'data' && (
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          Select Data Bundle ({network})
+                        </label>
+                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                          {networkPlans.map((plan) => (
+                            <button
+                              key={plan.id}
+                              type="button"
+                              onClick={() => setSelectedPlanId(plan.id)}
+                              className={`w-full px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between cursor-pointer ${
+                                selectedPlanId === plan.id
+                                  ? 'border-emerald-600 bg-emerald-50/70'
+                                  : 'border-slate-200 bg-white'
+                              }`}
+                            >
+                              <div>
+                                <p className="text-xs font-bold text-slate-900">{plan.name}</p>
+                                <p className="text-[11px] text-slate-500">
+                                  {plan.dataAllowance} · {plan.validity}
+                                </p>
+                              </div>
+                              <span className="font-mono-num text-xs font-bold text-emerald-700">
+                                {formatCurrency(plan.price)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {activeModal === 'airtime' && airtimeConfirmStep && (
+                      <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-1">
+                        <p className="font-bold text-emerald-900">Confirm Airtime Number</p>
+                        <p className="text-emerald-800">
+                          Recharge <span className="font-mono-num font-bold">{formatCurrency(Number(amountInput))}</span> {network} airtime to{' '}
+                          <span className="font-mono-num font-bold">{phoneTarget}</span>.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* E. Electricity */}
+                {activeModal === 'electricity' && (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Electricity Distribution Company (DisCo)
+                      </label>
+                      <select
+                        value={disco}
+                        onChange={(e) => setDisco(e.target.value)}
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                      >
+                        {ELECTRICITY_DISCOS.map((d) => (
+                          <option key={d.code} value={d.code}>
+                            {d.name} — {d.region}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      {(['prepaid', 'postpaid'] as const).map((mt) => (
+                        <button
+                          key={mt}
+                          type="button"
+                          onClick={() => setMeterType(mt)}
+                          className={`min-h-[42px] rounded-xl text-xs font-semibold capitalize border cursor-pointer ${
+                            meterType === mt
+                              ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                              : 'border-slate-200 bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          {mt} Meter
+                        </button>
+                      ))}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Meter Number (10–13 digits)
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={13}
+                        required
+                        value={meterNumber}
+                        onChange={(e) =>
+                          setMeterNumber(e.target.value.replace(/\D/g, '').slice(0, 13))
+                        }
+                        placeholder="e.g. 45012345678"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-sm"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* F. Cable TV */}
+                {activeModal === 'cable_tv' && (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Cable TV Provider
+                      </label>
+                      <div className="grid grid-cols-3 gap-2">
+                        {CABLE_PROVIDERS.map((prov) => (
+                          <button
+                            key={prov}
+                            type="button"
+                            onClick={() => {
+                              setCableProvider(prov);
+                              const firstPkg = CABLE_PACKAGES.find((p) => p.provider === prov);
+                              if (firstPkg) setSelectedCableId(firstPkg.id);
+                            }}
+                            className={`min-h-[42px] rounded-xl text-xs font-bold border cursor-pointer ${
+                              cableProvider === prov
+                                ? 'border-slate-900 bg-slate-900 text-white'
+                                : 'border-slate-200 bg-slate-50 text-slate-700'
+                            }`}
+                          >
+                            {prov}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Smartcard / IUC Number (10–12 digits)
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={12}
+                        required
+                        value={smartcardNumber}
+                        onChange={(e) =>
+                          setSmartcardNumber(e.target.value.replace(/\D/g, '').slice(0, 12))
+                        }
+                        placeholder="e.g. 7012345678"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-sm"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Subscription Package
+                      </label>
+                      <select
+                        value={selectedCableId}
+                        onChange={(e) => setSelectedCableId(e.target.value)}
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                      >
+                        {cablePackages.map((pkg) => (
+                          <option key={pkg.id} value={pkg.id}>
+                            {pkg.name} — {formatCurrency(pkg.price)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {/* Variable Amount Input (except fixed-price Data & Cable packages) */}
+                {activeModal !== 'data' && activeModal !== 'cable_tv' && (
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-xs font-semibold text-slate-700">Amount (NGN)</label>
+                      <span className="text-xs text-slate-500 font-mono-num">
+                        Balance: {formatCurrency(wallet.balance)}
+                      </span>
+                    </div>
+                    <div className="relative">
+                      <span className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500 font-mono-num text-lg font-bold">
+                        ₦
+                      </span>
+                      <input
+                        type="number"
+                        step="1"
+                        min={activeModal === 'topup' ? 100 : 1}
+                        max="1000000"
+                        required
+                        value={amountInput}
+                        onChange={(e) => setAmountInput(e.target.value)}
+                        className="w-full min-h-[52px] pl-9 pr-4 rounded-2xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-emerald-600 focus:outline-none font-mono-num text-2xl font-bold text-slate-900"
+                      />
+                    </div>
+                    <div className="grid grid-cols-4 gap-2 mt-2">
+                      {(activeModal === 'airtime'
+                        ? ['200', '500', '1000', '2000']
+                        : ['1000', '2500', '5000', '10000']
+                      ).map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setAmountInput(preset)}
+                          className="min-h-[36px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-mono-num font-semibold text-slate-800 cursor-pointer"
+                        >
+                          ₦{Number(preset).toLocaleString()}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Optional description */}
+                {(activeModal === 'transfer' || activeModal === 'withdrawal') && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Transaction Description (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                      maxLength={200}
+                      placeholder="e.g. Lunch split, house upkeep"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                    />
+                  </div>
+                )}
+
+                {activeModal === 'transfer' && (
+                  <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={notifyInChat}
+                      onChange={(e) => setNotifyInChat(e.target.checked)}
+                      className="w-4 h-4 accent-emerald-600 rounded"
+                    />
+                    <span>Also drop payment receipt card in private chat</span>
+                  </label>
+                )}
+
+                {/* Wallet PIN entry for all outgoing transactions */}
+                {activeModal !== 'topup' &&
+                  (activeModal !== 'airtime' || airtimeConfirmStep) && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Confirm with 4-Digit Wallet PIN
+                      </label>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        pattern="\d{4}"
+                        maxLength={4}
+                        required
+                        value={pinInput}
+                        onChange={(e) =>
+                          setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
+                        }
+                        placeholder="••••"
+                        className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-xl tracking-[0.4em] text-center"
+                      />
+                    </div>
+                  )}
+
+                {actionError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                    {actionError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={
+                    submitting ||
+                    (activeModal !== 'topup' && !settings.pinSet) ||
+                    (activeModal === 'transfer' && !confirmedRecipient)
+                  }
+                  className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
+                >
+                  {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {submitting
+                      ? activeModal === 'topup'
+                        ? 'Initializing Paystack...'
+                        : 'Verifying & Processing...'
+                      : activeModal === 'topup'
+                      ? `Continue with Paystack (${formatCurrency(Number(amountInput) || 0)})`
+                      : activeModal === 'airtime' && !airtimeConfirmStep
+                      ? 'Review Number & Continue'
+                      : activeModal === 'data'
+                      ? `Pay ${formatCurrency(
+                          DATA_PLANS.find((p) => p.id === selectedPlanId)?.price || 0
+                        )}`
+                      : activeModal === 'cable_tv'
+                      ? `Pay ${formatCurrency(
+                          CABLE_PACKAGES.find((p) => p.id === selectedCableId)?.price || 0
+                        )}`
+                      : `Confirm & Pay ${formatCurrency(Number(amountInput) || 0)}`}
+                  </span>
+                </button>
+
+                {/* Manual reference verification option in Add Money modal */}
+                {activeModal === 'topup' && (
+                  <div className="pt-3 border-t border-slate-100 space-y-2">
+                    <p className="text-[11px] font-semibold text-slate-600">
+                      Already paid on Paystack? Verify a reference:
+                    </p>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={manualVerifyRef}
+                        onChange={(e) => setManualVerifyRef(e.target.value)}
+                        placeholder="JNPS_..."
+                        className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 bg-slate-50 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={verifyingPaystack || !manualVerifyRef.trim()}
+                        onClick={() => void handleVerifyPaystackRef(manualVerifyRef)}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 shrink-0"
+                      >
+                        {verifyingPaystack ? 'Checking...' : 'Verify'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Full Transaction Receipt Sheet */}
+      {(selectedTx || completedReceipt) && (
+        <ReceiptModal
+          tx={selectedTx}
+          receipt={completedReceipt}
+          copiedId={copiedId}
+          onCopy={copyText}
+          onClose={() => {
+            setSelectedTx(null);
+            setCompletedReceipt(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function WalletGridButton({
+  icon: Icon,
+  label,
+  iconClass,
+  onClick,
+}: {
+  icon: typeof Plus;
+  label: string;
+  iconClass: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="min-h-[76px] rounded-2xl hover:bg-slate-50 active:scale-[0.98] flex flex-col items-center justify-center gap-2 p-2 transition-all cursor-pointer"
+    >
+      <div className={`w-11 h-11 rounded-2xl flex items-center justify-center ${iconClass}`}>
+        <Icon className="w-5 h-5" />
+      </div>
+      <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">{label}</span>
+    </button>
+  );
+}
+
+function ReceiptModal({
+  tx,
+  receipt,
+  copiedId,
+  onCopy,
+  onClose,
+}: {
+  tx: WalletTransaction | null;
+  receipt: WalletReceiptResult | null;
+  copiedId: string | null;
+  onCopy: (label: string, text: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const amount = tx ? tx.amount : receipt?.amount || 0;
+  const title = tx ? tx.title : receipt?.title || '';
+  const typeLabel: TransactionType = tx ? tx.type : receipt?.type || 'transfer';
+  const status: TransactionStatus = tx ? tx.status || 'completed' : receipt?.status || 'completed';
+  const meta = STATUS_META[status] || STATUS_META.completed;
+  const provider = tx?.provider || receipt?.provider || 'JN Wallet';
+  const reference = tx?.reference || receipt?.reference || tx?.id || receipt?.id || '';
+  const targetIdentifier = tx?.targetIdentifier || receipt?.targetIdentifier || '';
+  const packageName = tx?.packageName || receipt?.packageName || '';
+  const tokenCode = tx?.tokenCode || receipt?.tokenCode || '';
+  const note = tx?.note || receipt?.note || '';
+  const counterpartyName = tx?.counterpartyName || receipt?.counterpartyName || '';
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center">
+      <div className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-3xl p-6 shadow-xl pb-safe max-h-[90vh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-4">
+          <span className="text-xs font-semibold text-slate-600">Transaction Receipt</span>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close receipt"
+            className="min-h-[44px] min-w-[44px] rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="text-center py-4 border-b border-slate-100">
+          <p className="font-mono-num text-3xl font-bold text-slate-900">
+            {formatCurrency(amount)}
+          </p>
+          <p className="text-sm font-semibold text-slate-800 mt-1">{title}</p>
+          <p className={`text-xs font-medium mt-1 ${meta.colorClass}`}>
+            {meta.label}
+            {status !== 'completed' ? ' · Wallet Balance Unchanged' : ' · Verified'}
+          </p>
+        </div>
+
+        {tokenCode && (
+          <div className="mt-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-center">
+            <p className="text-[11px] font-semibold text-amber-800">
+              Prepaid Electricity Meter Token
+            </p>
+            <button
+              type="button"
+              onClick={() => void onCopy('meter_token', tokenCode)}
+              className="mt-1 inline-flex items-center gap-2 font-mono-num text-base font-bold text-slate-900 cursor-pointer"
+            >
+              <span>{tokenCode}</span>
+              {copiedId === 'meter_token' ? (
+                <Check className="w-4 h-4 text-emerald-700" />
+              ) : (
+                <Copy className="w-4 h-4 text-slate-500" />
+              )}
+            </button>
+          </div>
+        )}
+
+        <div className="py-4 space-y-2.5 text-xs">
+          <div className="flex justify-between gap-4">
+            <span className="text-slate-500">Provider</span>
+            <span className="font-semibold text-slate-900 text-right">{provider}</span>
+          </div>
+          {counterpartyName && (
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Counterparty</span>
+              <span className="font-semibold text-slate-900 text-right">{counterpartyName}</span>
+            </div>
+          )}
+          <div className="flex justify-between gap-4">
+            <span className="text-slate-500">Category</span>
+            <span className="font-semibold text-slate-900 capitalize">
+              {typeLabel.replace('_', ' ')}
+            </span>
+          </div>
+          {targetIdentifier && (
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Target</span>
+              <span className="font-mono-num text-slate-900 text-right">{targetIdentifier}</span>
+            </div>
+          )}
+          {packageName && (
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Package</span>
+              <span className="font-medium text-slate-800 text-right">{packageName}</span>
+            </div>
+          )}
+          {note && (
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Details</span>
+              <span className="font-medium text-slate-800 text-right">{note}</span>
+            </div>
+          )}
+          <div className="flex justify-between gap-4">
+            <span className="text-slate-500">Reference</span>
+            <button
+              type="button"
+              onClick={() => void onCopy('tx_ref', reference)}
+              className="font-mono text-slate-700 truncate max-w-[190px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <span className="truncate">{reference}</span>
+              <Copy className="w-3 h-3 shrink-0" />
+            </button>
+          </div>
+          {tx?.createdAt && (
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Date</span>
+              <span className="text-slate-700">
+                {tx.createdAt.toDate?.().toLocaleString('en-NG') || 'Just now'}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-full min-h-[44px] rounded-2xl bg-slate-900 text-white text-sm font-semibold cursor-pointer"
+        >
+          Done
+        </button>
+      </div>
+    </div>
+  );
+}

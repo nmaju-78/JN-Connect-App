@@ -1,0 +1,1907 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import zlib from 'zlib';
+import { fileURLToPath } from 'url';
+import {
+  CABLE_PACKAGES,
+  CABLE_VTPASS_SERVICE,
+  DATA_PLANS,
+  ELECTRICITY_DISCOS,
+  NIGERIAN_BANK_CODES,
+  NIGERIAN_BANKS,
+  TELECOM_NETWORKS,
+} from './src/data/nigeriaBills.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const customUploadDir = process.env.MEDIA_UPLOAD_DIR?.trim();
+const UPLOAD_DIR = customUploadDir ? path.resolve(customUploadDir) : path.resolve(__dirname, 'uploads');
+const TMP_UPLOAD_DIR = path.resolve(UPLOAD_DIR, '.tmp');
+if (!fs.existsSync(UPLOAD_DIR)) {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+if (!fs.existsSync(TMP_UPLOAD_DIR)) {
+  fs.mkdirSync(TMP_UPLOAD_DIR, { recursive: true });
+}
+
+const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+let firebaseApiKey = '';
+let firebaseProjectId = '';
+let firestoreDatabaseId = '(default)';
+if (fs.existsSync(configPath)) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as {
+      apiKey?: string;
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
+    firebaseApiKey = parsed.apiKey || '';
+    firebaseProjectId = parsed.projectId || '';
+    firestoreDatabaseId = parsed.firestoreDatabaseId || '(default)';
+  } catch {
+    firebaseApiKey = '';
+    firebaseProjectId = '';
+    firestoreDatabaseId = '(default)';
+  }
+}
+
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB total for mobile gallery videos
+const MAX_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB per chunk (well under Cloud Run 32 MB request limit)
+
+const MIME_EXT_MAP: Record<string, string> = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/x-m4v': 'm4v',
+  'video/3gpp': '3gp',
+  'video/3gpp2': '3g2',
+  'video/x-matroska': 'mkv',
+  'video/ogg': 'ogv',
+  'video/mpeg': 'mpeg',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
+
+const EXT_MIME_MAP: Record<string, string> = {
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+  '3gp': 'video/3gpp',
+  '3g2': 'video/3gpp2',
+  mkv: 'video/x-matroska',
+  ogv: 'video/ogg',
+  mpeg: 'video/mpeg',
+  mpg: 'video/mpeg',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
+const SAFE_MEDIA_FILENAME = /^[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|jpg|jpeg|png|webp)$/;
+const SAFE_UPLOAD_ID = /^[a-zA-Z0-9_-]{8,64}$/;
+const SAFE_IDEMPOTENCY_KEY = /^[a-zA-Z0-9_-]{8,128}$/;
+const SAFE_PAYSTACK_REF = /^[a-zA-Z0-9_-]{6,100}$/;
+const PIN_REGEX = /^\d{4}$/;
+const SCRYPT_HASH_REGEX = /^scrypt\$[a-f0-9]{32}\$[a-f0-9]{128}$/;
+
+interface UploadSessionMeta {
+  uid: string;
+  ext: string;
+  mimeType: string;
+  expectedSize: number;
+  receivedBytes: number;
+  createdAt: number;
+}
+
+interface PinAttemptState {
+  fails: number;
+  lockedUntil: number;
+}
+
+interface ProcessedWalletResponse {
+  ok: true;
+  sandboxMode: false;
+  reference: string;
+  idempotencyKey: string;
+  provider: string;
+  title: string;
+  counterpartyName: string;
+  counterpartyHandle: string;
+  targetIdentifier: string;
+  packageName: string;
+  tokenCode: string;
+  note: string;
+  amount: number;
+}
+
+interface AuthenticatedUser {
+  uid: string;
+  email: string;
+  idToken: string;
+}
+
+const uploadSessions = new Map<string, UploadSessionMeta>();
+const pinAttempts = new Map<string, PinAttemptState>();
+const inFlightTransactions = new Set<string>();
+const processedTransactions = new Map<string, { createdAt: number; result: ProcessedWalletResponse }>();
+const inFlightPaystackRefs = new Set<string>();
+const verifiedPaystackRefs = new Set<string>();
+
+const UPLOAD_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+async function cleanupStaleTempUploads() {
+  const now = Date.now();
+  for (const [id, session] of uploadSessions.entries()) {
+    if (now - session.createdAt > UPLOAD_TTL_MS) {
+      uploadSessions.delete(id);
+      await fs.promises.unlink(path.join(TMP_UPLOAD_DIR, `${id}.part`)).catch(() => undefined);
+    }
+  }
+  const entries = await fs.promises.readdir(TMP_UPLOAD_DIR).catch(() => [] as string[]);
+  for (const name of entries) {
+    if (!name.endsWith('.part')) continue;
+    const id = name.slice(0, -5);
+    if (uploadSessions.has(id)) continue;
+    const partPath = path.resolve(TMP_UPLOAD_DIR, name);
+    if (!partPath.startsWith(TMP_UPLOAD_DIR + path.sep)) continue;
+    const stat = await fs.promises.stat(partPath).catch(() => null);
+    if (stat && now - stat.mtimeMs > UPLOAD_TTL_MS) {
+      await fs.promises.unlink(partPath).catch(() => undefined);
+    }
+  }
+}
+void cleanupStaleTempUploads();
+setInterval(() => {
+  void cleanupStaleTempUploads();
+}, 30 * 60 * 1000).unref();
+
+function hashPinScrypt(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPinScrypt(pin: string, storedHash: string): boolean {
+  if (!PIN_REGEX.test(pin) || !SCRYPT_HASH_REGEX.test(storedHash)) {
+    return false;
+  }
+  const parts = storedHash.split('$');
+  const salt = parts[1];
+  const expectedHex = parts[2];
+  const derived = crypto.scryptSync(pin, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function checkAndVerifyUserPin(uid: string, pin: string | undefined, storedHash: string | undefined): { ok: true } | { ok: false; status: number; error: string } {
+  const now = Date.now();
+  const state = pinAttempts.get(uid);
+  if (state && state.lockedUntil > now) {
+    const minsLeft = Math.max(1, Math.ceil((state.lockedUntil - now) / 60000));
+    return {
+      ok: false,
+      status: 429,
+      error: `Too many incorrect Wallet PIN attempts. Try again in ${minsLeft} minute(s).`,
+    };
+  }
+
+  if (!storedHash || !SCRYPT_HASH_REGEX.test(storedHash)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Wallet PIN is not configured yet. Set up your 4-digit PIN in Wallet PIN Settings first.',
+    };
+  }
+
+  if (!pin || !PIN_REGEX.test(pin)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter your 4-digit Wallet PIN.',
+    };
+  }
+
+  if (!verifyPinScrypt(pin, storedHash)) {
+    const nextFails = (state && state.lockedUntil <= now ? state.fails : 0) + 1;
+    const lockedUntil = nextFails >= 5 ? now + 5 * 60 * 1000 : 0;
+    pinAttempts.set(uid, { fails: lockedUntil ? 0 : nextFails, lockedUntil });
+    return {
+      ok: false,
+      status: 403,
+      error: lockedUntil
+        ? 'Incorrect Wallet PIN 5 times. PIN entry locked for 5 minutes.'
+        : `Incorrect Wallet PIN (${5 - nextFails} attempt(s) remaining).`,
+    };
+  }
+
+  pinAttempts.delete(uid);
+  return { ok: true };
+}
+
+function normalizeNgPhone(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 11 && /^0[789][01]\d{8}$/.test(digits)) return digits;
+  if (digits.length === 13 && /^234[789][01]\d{8}$/.test(digits)) return `0${digits.slice(3)}`;
+  if (digits.length === 10 && /^[789][01]\d{8}$/.test(digits)) return `0${digits}`;
+  return null;
+}
+
+function resolvePublicBaseUrl(req: Request): string {
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl && /^https?:\/\//i.test(appUrl)) {
+    return appUrl.replace(/\/+$/, '');
+  }
+  const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  const host = req.get('host');
+  return host ? `${forwardedProto}://${host}` : 'http://localhost:3000';
+}
+
+function resolveCallbackUrl(rawUrl: string | undefined, req: Request, platform?: string): string {
+  if (platform === 'android' || rawUrl?.startsWith('jnconnect://')) {
+    return `${resolvePublicBaseUrl(req)}/api/wallet/paystack/mobile-callback`;
+  }
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return `${parsed.origin}${parsed.pathname}`;
+      }
+    } catch {
+      // Ignore invalid caller URL
+    }
+  }
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl && /^https?:\/\//i.test(appUrl)) {
+    return appUrl;
+  }
+  const host = req.get('host');
+  return host ? `${req.protocol}://${host}/` : 'http://localhost:3000/';
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatNaira(amount: number): string {
+  return `₦${new Intl.NumberFormat('en-NG', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(amount)}`;
+}
+
+function resolveMediaExtension(rawMime: string | undefined, filename: string | undefined): { ext: string; mimeType: string } | null {
+  const cleanMime = (rawMime || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime && cleanMime in MIME_EXT_MAP) {
+    const ext = MIME_EXT_MAP[cleanMime];
+    return { ext, mimeType: EXT_MIME_MAP[ext] || cleanMime };
+  }
+  if (filename) {
+    const extMatch = filename.toLowerCase().match(/\.([a-z0-9]+)$/);
+    const rawExt = extMatch?.[1];
+    if (rawExt && rawExt in EXT_MIME_MAP) {
+      const normalizedExt = rawExt === 'mpg' ? 'mpeg' : rawExt;
+      return { ext: normalizedExt, mimeType: EXT_MIME_MAP[rawExt] };
+    }
+  }
+  return null;
+}
+
+async function verifyFirebaseAuth(authHeader: string | undefined): Promise<AuthenticatedUser | null> {
+  if (!authHeader || !authHeader.startsWith('Bearer ') || !firebaseApiKey) {
+    return null;
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken || idToken.length > 4096) {
+    return null;
+  }
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const user = data.users?.[0];
+    if (!user?.localId || !user.emailVerified) return null;
+    return { uid: user.localId, email: user.email || '', idToken };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseUser(authHeader: string | undefined): Promise<string | null> {
+  const auth = await verifyFirebaseAuth(authHeader);
+  return auth?.uid || null;
+}
+
+interface FirestoreRestValue {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+}
+
+interface FirestoreDocResult {
+  status: 'found' | 'not_found' | 'forbidden' | 'error';
+  fields: Record<string, FirestoreRestValue> | null;
+}
+
+function sanitizeTxId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110);
+}
+
+async function getFirestoreDoc(docPath: string, idToken: string): Promise<FirestoreDocResult> {
+  if (!firebaseProjectId || !idToken) {
+    return { status: 'error', fields: null };
+  }
+  const encodedPath = docPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/${encodedPath}`;
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (resp.status === 404) {
+      return { status: 'not_found', fields: null };
+    }
+    if (resp.status === 403) {
+      return { status: 'forbidden', fields: null };
+    }
+    if (!resp.ok) {
+      return { status: 'error', fields: null };
+    }
+    const json = (await resp.json().catch(() => ({}))) as {
+      fields?: Record<string, FirestoreRestValue>;
+    };
+    return { status: 'found', fields: json.fields || {} };
+  } catch {
+    return { status: 'error', fields: null };
+  }
+}
+
+function readFirestoreString(fields: Record<string, FirestoreRestValue> | null, key: string): string {
+  const val = fields?.[key]?.stringValue;
+  return typeof val === 'string' ? val : '';
+}
+
+function readFirestoreNumber(fields: Record<string, FirestoreRestValue> | null, key: string): number | null {
+  const field = fields?.[key];
+  if (!field) return null;
+  if (typeof field.doubleValue === 'number' && Number.isFinite(field.doubleValue)) {
+    return field.doubleValue;
+  }
+  if (typeof field.integerValue === 'string' && field.integerValue.trim() !== '') {
+    const parsed = Number(field.integerValue);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+async function callVtpassPay(input: {
+  requestId: string;
+  serviceID: string;
+  billersCode: string;
+  variationCode?: string;
+  amount: number;
+  phone: string;
+}): Promise<{ ok: true; reference: string; tokenCode: string } | { ok: false; status: number; gatewayStatus: 'pending' | 'failed'; error: string }> {
+  const apiKey = process.env.VTPASS_API_KEY?.trim() || '';
+  const secretKey = process.env.VTPASS_SECRET_KEY?.trim() || '';
+  const baseUrl = (process.env.VTPASS_BASE_URL?.trim() || 'https://vtpass.com/api').replace(/\/+$/, '');
+
+  if (!apiKey || !secretKey) {
+    return {
+      ok: false,
+      status: 503,
+      gatewayStatus: 'failed',
+      error: 'Utility bill provider credentials (VTPASS_API_KEY / VTPASS_SECRET_KEY) are not configured on the server. Wallet balance was not changed.',
+    };
+  }
+
+  try {
+    const resp = await fetch(`${baseUrl}/pay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'api-key': apiKey,
+        'secret-key': secretKey,
+      },
+      body: JSON.stringify({
+        request_id: input.requestId,
+        serviceID: input.serviceID,
+        billersCode: input.billersCode,
+        ...(input.variationCode ? { variation_code: input.variationCode } : {}),
+        amount: Math.round(input.amount),
+        phone: input.phone,
+      }),
+    });
+
+    const json = (await resp.json().catch(() => ({}))) as {
+      code?: string;
+      response_description?: string;
+      purchased_code?: string;
+      token?: string;
+      content?: {
+        transactions?: {
+          status?: string;
+          transactionId?: string;
+        };
+      };
+    };
+
+    const txStatus = (json.content?.transactions?.status || '').toLowerCase();
+    if (resp.ok && json.code === '000' && txStatus === 'delivered') {
+      return {
+        ok: true,
+        reference: json.content?.transactions?.transactionId || input.requestId,
+        tokenCode: (json.purchased_code || json.token || '').slice(0, 64),
+      };
+    }
+
+    if (json.code === '099' || txStatus === 'pending' || txStatus === 'initiated') {
+      return {
+        ok: false,
+        status: 402,
+        gatewayStatus: 'pending',
+        error: json.response_description || 'Bill payment is pending provider confirmation. Wallet balance was not changed.',
+      };
+    }
+
+    return {
+      ok: false,
+      status: 400,
+      gatewayStatus: 'failed',
+      error: json.response_description || 'Bill provider declined this payment. Wallet balance was not changed.',
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      gatewayStatus: 'failed',
+      error: 'Unable to reach utility bill provider. Wallet balance was not changed.',
+    };
+  }
+}
+
+async function startServer() {
+  const app = express();
+  const port = Number(process.env.PORT) || 3000;
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Payment provider configuration status (never falls back to fake/simulated credits)
+  app.get('/api/wallet/provider-status', (_req, res) => {
+    const hasPaystack = Boolean(process.env.PAYSTACK_SECRET_KEY && process.env.PAYSTACK_SECRET_KEY.trim());
+    const hasVtpass = Boolean(
+      process.env.VTPASS_API_KEY &&
+        process.env.VTPASS_API_KEY.trim() &&
+        process.env.VTPASS_SECRET_KEY &&
+        process.env.VTPASS_SECRET_KEY.trim()
+    );
+    res.json({
+      paystackConfigured: hasPaystack,
+      billsConfigured: hasVtpass,
+      transferProvider: hasPaystack ? 'Paystack Live' : 'Paystack Not Configured',
+      billsProvider: hasVtpass ? 'VTpass Live' : 'VTpass Not Configured',
+      currency: 'NGN',
+    });
+  });
+
+  app.get('/api/wallet/catalog', (_req, res) => {
+    res.json({
+      networks: TELECOM_NETWORKS,
+      dataPlans: DATA_PLANS,
+      electricityDiscos: ELECTRICITY_DISCOS,
+      cablePackages: CABLE_PACKAGES,
+      banks: NIGERIAN_BANKS,
+    });
+  });
+
+  // HTTPS callback bridge for Android Chrome Custom Tabs -> returns into jnconnect://paystack-callback
+  app.get('/api/wallet/paystack/mobile-callback', (req, res) => {
+    const rawRef = typeof req.query.reference === 'string'
+      ? req.query.reference
+      : typeof req.query.trxref === 'string'
+      ? req.query.trxref
+      : '';
+    const cleanRef = rawRef.trim();
+    const safeRef = SAFE_PAYSTACK_REF.test(cleanRef) ? cleanRef : '';
+    const deepLink = safeRef
+      ? `jnconnect://paystack-callback?reference=${encodeURIComponent(safeRef)}`
+      : 'jnconnect://paystack-callback';
+    const intentUrl = safeRef
+      ? `intent://paystack-callback?reference=${encodeURIComponent(safeRef)}#Intent;scheme=jnconnect;package=com.jnconnect.app;end`
+      : 'intent://paystack-callback#Intent;scheme=jnconnect;package=com.jnconnect.app;end';
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.status(200).send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Return to JN CONNECT</title>
+    <style>
+      body { font-family: system-ui, -apple-system, sans-serif; background: #F7F8FA; color: #0F172A; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+      .card { max-width: 380px; width: 100%; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 24px; padding: 28px 24px; text-align: center; box-shadow: 0 10px 25px rgba(15,23,42,0.06); }
+      .badge { width: 52px; height: 52px; border-radius: 16px; background: #059669; color: #FFFFFF; font-weight: 800; font-size: 20px; display: inline-flex; align-items: center; justify-content: center; margin-bottom: 16px; }
+      h1 { font-size: 20px; margin: 0 0 8px; }
+      p { font-size: 14px; color: #475569; line-height: 1.5; margin: 0 0 18px; }
+      .ref { font-family: ui-monospace, monospace; font-size: 12px; background: #F1F5F9; padding: 8px 12px; border-radius: 12px; margin-bottom: 18px; word-break: break-all; }
+      .btn { display: block; width: 100%; box-sizing: border-box; padding: 14px 18px; border-radius: 16px; background: #059669; color: #FFFFFF; font-weight: 700; font-size: 14px; text-decoration: none; }
+      .sub { display: block; margin-top: 12px; font-size: 12px; color: #059669; font-weight: 600; text-decoration: none; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="badge">JN</div>
+      <h1>Completing Paystack Return</h1>
+      <p>Tap below to return to the JN CONNECT Android app and verify your payment securely.</p>
+      ${safeRef ? `<div class="ref">Ref: ${escapeHtml(safeRef)}</div>` : ''}
+      <a class="btn" href="${escapeHtml(deepLink)}">Return to JN CONNECT App</a>
+      <a class="sub" href="${escapeHtml(intentUrl)}">Open with Android App Link</a>
+    </div>
+    <script>
+      setTimeout(function () {
+        window.location.replace(${JSON.stringify(deepLink)});
+      }, 150);
+    </script>
+  </body>
+</html>`);
+  });
+
+  // Create or update 4-digit Wallet PIN using salted scrypt hash (never stored plaintext)
+  app.post('/api/wallet/pin/set', express.json({ limit: '16kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required to manage Wallet PIN.' });
+      return;
+    }
+
+    const { newPin, currentPin, existingPinHash } = (req.body || {}) as {
+      newPin?: string;
+      currentPin?: string;
+      existingPinHash?: string;
+    };
+
+    if (!newPin || !PIN_REGEX.test(newPin)) {
+      res.status(400).json({ error: 'Wallet PIN must be exactly 4 numeric digits.' });
+      return;
+    }
+
+    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
+    if (settingsDoc.status === 'error' || settingsDoc.status === 'forbidden') {
+      res.status(503).json({ error: 'Unable to verify Wallet PIN settings. Please try again.' });
+      return;
+    }
+
+    const storedPinHash =
+      settingsDoc.status === 'found' ? readFirestoreString(settingsDoc.fields, 'pinHash') : '';
+    const authoritativeExistingHash =
+      storedPinHash || (settingsDoc.status === 'not_found' ? existingPinHash || '' : '');
+
+    if (authoritativeExistingHash.trim() !== '') {
+      const check = checkAndVerifyUserPin(authUser.uid, currentPin, authoritativeExistingHash);
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+      if (currentPin === newPin) {
+        res.status(400).json({ error: 'New PIN must be different from your current Wallet PIN.' });
+        return;
+      }
+    }
+
+    const pinHash = hashPinScrypt(newPin);
+    res.status(200).json({
+      pinHash,
+      pinUpdatedAt: new Date().toISOString(),
+    });
+  });
+
+  // Verify 4-digit Wallet PIN against stored scrypt hash
+  app.post('/api/wallet/pin/verify', express.json({ limit: '16kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const { pin, pinHash } = (req.body || {}) as { pin?: string; pinHash?: string };
+    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
+    if (settingsDoc.status === 'error' || settingsDoc.status === 'forbidden') {
+      res.status(503).json({ error: 'Unable to verify Wallet PIN settings. Please try again.' });
+      return;
+    }
+
+    const authoritativePinHash =
+      settingsDoc.status === 'found'
+        ? readFirestoreString(settingsDoc.fields, 'pinHash')
+        : pinHash || '';
+
+    const check = checkAndVerifyUserPin(authUser.uid, pin, authoritativePinHash);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
+    res.status(200).json({ valid: true });
+  });
+
+  // Step 1 for Wallet Funding: Initialize real Paystack NGN checkout (does NOT modify balance)
+  app.post('/api/wallet/paystack/initialize', express.json({ limit: '16kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Please sign in again before funding your wallet.' });
+      return;
+    }
+
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+    if (!paystackSecret) {
+      res.status(503).json({
+        ok: false,
+        error: 'Paystack is not configured on the server yet. Your wallet balance remains ₦0.00 until Paystack deposits are enabled and verified.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      amount?: number;
+      idempotencyKey?: string;
+      callbackUrl?: string;
+      platform?: string;
+    };
+
+    const idempotencyKey = (body.idempotencyKey || '').trim();
+    if (!SAFE_IDEMPOTENCY_KEY.test(idempotencyKey)) {
+      res.status(400).json({ ok: false, error: 'Invalid deposit request key.' });
+      return;
+    }
+
+    const amount = Number(body.amount);
+    if (!Number.isFinite(amount) || amount < 100 || amount > 1000000) {
+      res.status(400).json({ ok: false, error: 'Paystack deposit amount must be between ₦100.00 and ₦1,000,000.00.' });
+      return;
+    }
+
+    const reference = `JNPS_${Date.now().toString(36).toUpperCase()}_${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+    const callbackUrl = resolveCallbackUrl(body.callbackUrl, req, body.platform);
+
+    try {
+      const psResp = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${paystackSecret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: authUser.email || `${authUser.uid}@jnconnect.app`,
+          amount: Math.round(amount * 100),
+          currency: 'NGN',
+          reference,
+          callback_url: callbackUrl,
+          metadata: {
+            uid: authUser.uid,
+            idempotencyKey,
+            source: 'jn_connect_wallet',
+          },
+        }),
+      });
+
+      const psJson = (await psResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: {
+          authorization_url?: string;
+          access_code?: string;
+          reference?: string;
+        };
+      };
+
+      if (!psResp.ok || !psJson.status || !psJson.data?.authorization_url) {
+        res.status(502).json({
+          ok: false,
+          error: psJson.message || 'Paystack could not initialize checkout. Wallet balance was not changed.',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        reference: psJson.data.reference || reference,
+        authorizationUrl: psJson.data.authorization_url,
+        accessCode: psJson.data.access_code || '',
+        amount: Number(amount.toFixed(2)),
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Unable to reach Paystack checkout service. Wallet balance was not changed.',
+      });
+    }
+  });
+
+  // Step 2 for Wallet Funding: Verify Paystack payment server-side before crediting wallet
+  app.post('/api/wallet/paystack/verify', express.json({ limit: '16kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({ ok: false, verified: false, gatewayStatus: 'failed', error: 'Authentication required.' });
+      return;
+    }
+
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+    if (!paystackSecret) {
+      res.status(503).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: 'failed',
+        error: 'Paystack is not configured on the server yet. Wallet balance cannot be credited.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as { reference?: string };
+    const reference = (body.reference || '').trim();
+    if (!SAFE_PAYSTACK_REF.test(reference)) {
+      res.status(400).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: 'failed',
+        error: 'Enter a valid Paystack payment reference.',
+      });
+      return;
+    }
+
+    if (inFlightPaystackRefs.has(reference)) {
+      res.status(409).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: 'pending',
+        reference,
+        error: 'Verification for this Paystack reference is already in progress.',
+      });
+      return;
+    }
+
+    if (verifiedPaystackRefs.has(reference)) {
+      res.status(409).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: 'duplicate',
+        reference,
+        error: 'Duplicate deposit blocked: this Paystack reference has already been credited.',
+      });
+      return;
+    }
+
+    const verifiedTxDocId = `ps_${sanitizeTxId(reference)}`;
+    const existingVerifiedDoc = await getFirestoreDoc(`walletTransactions/${verifiedTxDocId}`, authUser.idToken);
+    if (existingVerifiedDoc.status === 'found' || existingVerifiedDoc.status === 'forbidden') {
+      verifiedPaystackRefs.add(reference);
+      res.status(409).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: 'duplicate',
+        reference,
+        error: 'Duplicate deposit blocked: this Paystack reference has already been credited.',
+      });
+      return;
+    }
+    if (existingVerifiedDoc.status === 'error') {
+      res.status(503).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: 'failed',
+        reference,
+        error: 'Unable to verify transaction ledger state. Wallet balance was not changed.',
+      });
+      return;
+    }
+
+    inFlightPaystackRefs.add(reference);
+    try {
+      const psResp = await fetch(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${paystackSecret}`,
+          },
+        }
+      );
+
+      const psJson = (await psResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: {
+          status?: string;
+          amount?: number;
+          currency?: string;
+          reference?: string;
+          channel?: string;
+          paid_at?: string;
+          gateway_response?: string;
+          metadata?: {
+            uid?: string;
+          };
+        };
+      };
+
+      if (!psResp.ok || !psJson.status || !psJson.data) {
+        res.status(400).json({
+          ok: false,
+          verified: false,
+          gatewayStatus: 'failed',
+          reference,
+          error: psJson.message || 'Paystack could not verify this payment reference. Wallet balance unchanged.',
+        });
+        return;
+      }
+
+      const data = psJson.data;
+      if (data.metadata?.uid && String(data.metadata.uid) !== authUser.uid) {
+        res.status(403).json({
+          ok: false,
+          verified: false,
+          gatewayStatus: 'failed',
+          reference,
+          error: 'This Paystack payment reference belongs to another account.',
+        });
+        return;
+      }
+
+      if ((data.currency || '').toUpperCase() !== 'NGN') {
+        res.status(400).json({
+          ok: false,
+          verified: false,
+          gatewayStatus: 'failed',
+          reference,
+          error: 'Only NGN Paystack payments can fund a JN Naira Wallet.',
+        });
+        return;
+      }
+
+      const paidNaira = Number((Number(data.amount || 0) / 100).toFixed(2));
+      const rawStatus = (data.status || 'failed').toLowerCase();
+
+      if (rawStatus === 'success' && Number.isFinite(paidNaira) && paidNaira > 0 && paidNaira <= 1000000) {
+        verifiedPaystackRefs.add(reference);
+        if (verifiedPaystackRefs.size > 5000) {
+          const oldest = verifiedPaystackRefs.values().next().value;
+          if (oldest) verifiedPaystackRefs.delete(oldest);
+        }
+
+        res.status(200).json({
+          ok: true,
+          verified: true,
+          gatewayStatus: 'success',
+          reference: data.reference || reference,
+          amount: paidNaira,
+          channel: data.channel || 'Paystack',
+          paidAt: data.paid_at || new Date().toISOString(),
+        });
+        return;
+      }
+
+      const mappedStatus: 'pending' | 'failed' | 'cancelled' =
+        rawStatus === 'abandoned'
+          ? 'cancelled'
+          : rawStatus === 'pending' || rawStatus === 'ongoing' || rawStatus === 'queued'
+          ? 'pending'
+          : 'failed';
+
+      res.status(200).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: mappedStatus,
+        rawStatus,
+        reference: data.reference || reference,
+        amount: paidNaira,
+        error:
+          mappedStatus === 'cancelled'
+            ? 'Paystack checkout was cancelled or abandoned. Wallet balance was not changed.'
+            : mappedStatus === 'pending'
+            ? 'Payment is still pending confirmation at Paystack. Wallet balance will not change until Paystack confirms success.'
+            : `Paystack reported payment ${rawStatus}${data.gateway_response ? ` (${data.gateway_response})` : ''}. Wallet balance was not changed.`,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        verified: false,
+        gatewayStatus: 'failed',
+        reference,
+        error: 'Network error verifying Paystack transaction. Wallet balance was not changed.',
+      });
+    } finally {
+      inFlightPaystackRefs.delete(reference);
+    }
+  });
+
+  // Secure Nigerian Naira (NGN) Outgoing Transaction Processor (Zero simulated deductions)
+  app.post('/api/wallet/process', express.json({ limit: '32kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({ error: 'Please sign in again before completing a transaction.' });
+      return;
+    }
+    const uid = authUser.uid;
+
+    const body = (req.body || {}) as {
+      idempotencyKey?: string;
+      type?: string;
+      amount?: number;
+      availableBalance?: number;
+      pin?: string;
+      pinHash?: string;
+      note?: string;
+      recipientUid?: string;
+      recipientName?: string;
+      recipientHandle?: string;
+      accountHolderName?: string;
+      bankName?: string;
+      accountNumber?: string;
+      network?: string;
+      phoneNumber?: string;
+      planId?: string;
+      disco?: string;
+      meterNumber?: string;
+      meterType?: string;
+      cableProvider?: string;
+      smartcardNumber?: string;
+      packageId?: string;
+    };
+
+    const txType = body.type || '';
+    if (txType === 'topup') {
+      res.status(400).json({
+        error: 'Wallet funding is only permitted through server-verified Paystack checkout.',
+      });
+      return;
+    }
+
+    const idempotencyKey = (body.idempotencyKey || '').trim();
+    if (!SAFE_IDEMPOTENCY_KEY.test(idempotencyKey)) {
+      res.status(400).json({ error: 'Missing or invalid transaction idempotency key.' });
+      return;
+    }
+
+    const dedupeKey = `${uid}:${idempotencyKey}`;
+    if (inFlightTransactions.has(dedupeKey)) {
+      res.status(409).json({ error: 'This transaction is already being processed.' });
+      return;
+    }
+    if (processedTransactions.has(dedupeKey)) {
+      res.status(409).json({ error: 'Duplicate transaction blocked. Start a fresh request to pay again.' });
+      return;
+    }
+
+    const amount = Number(body.amount);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000) {
+      res.status(400).json({ error: 'Amount must be between ₦1.00 and ₦1,000,000.00.' });
+      return;
+    }
+
+    const [existingTxDoc, walletDoc, settingsDoc] = await Promise.all([
+      getFirestoreDoc(`walletTransactions/${idempotencyKey}`, authUser.idToken),
+      getFirestoreDoc(`wallets/${uid}`, authUser.idToken),
+      getFirestoreDoc(`userSettings/${uid}`, authUser.idToken),
+    ]);
+
+    if (existingTxDoc.status === 'found' || existingTxDoc.status === 'forbidden') {
+      res.status(409).json({ error: 'Duplicate transaction blocked. Start a fresh request to pay again.' });
+      return;
+    }
+    if (existingTxDoc.status === 'error') {
+      res.status(503).json({ gatewayStatus: 'failed', error: 'Unable to check transaction ledger. Wallet balance unchanged.' });
+      return;
+    }
+
+    if (walletDoc.status !== 'found') {
+      res.status(walletDoc.status === 'not_found' ? 400 : 503).json({
+        gatewayStatus: 'failed',
+        error: 'Unable to verify your authoritative wallet balance. Wallet balance was not changed.',
+      });
+      return;
+    }
+
+    const storedCurrency = readFirestoreString(walletDoc.fields, 'currency');
+    const storedBalance = readFirestoreNumber(walletDoc.fields, 'balance');
+    if (storedCurrency !== 'NGN' || storedBalance === null || storedBalance < 0) {
+      res.status(400).json({
+        gatewayStatus: 'failed',
+        error: 'Your wallet must be active in Nigerian Naira (NGN) before transacting.',
+      });
+      return;
+    }
+
+    const availableBalance = storedBalance;
+    if (amount > availableBalance) {
+      res.status(400).json({
+        gatewayStatus: 'failed',
+        error: `Insufficient wallet balance. Available balance is ${formatNaira(availableBalance)}.`,
+      });
+      return;
+    }
+
+    if (settingsDoc.status !== 'found') {
+      res.status(settingsDoc.status === 'not_found' ? 400 : 503).json({
+        gatewayStatus: 'failed',
+        error: 'Wallet PIN is not configured yet. Set up your 4-digit PIN in Wallet PIN Settings first.',
+      });
+      return;
+    }
+
+    const authoritativePinHash = readFirestoreString(settingsDoc.fields, 'pinHash');
+    // All outgoing payments require Wallet PIN verification against Firestore-stored hash
+    const pinCheck = checkAndVerifyUserPin(uid, body.pin, authoritativePinHash);
+    if (!pinCheck.ok) {
+      res.status(pinCheck.status).json({ gatewayStatus: 'failed', error: pinCheck.error });
+      return;
+    }
+
+    inFlightTransactions.add(dedupeKey);
+    try {
+      const reference = `JN-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const cleanNote = (body.note || '').trim().slice(0, 200);
+      let result: ProcessedWalletResponse;
+
+      if (txType === 'transfer') {
+        if (!body.recipientUid || !body.recipientName || !body.recipientHandle) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Recipient verification is required before sending money.' });
+          return;
+        }
+        if (body.recipientUid === uid) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'You cannot send money to your own wallet.' });
+          return;
+        }
+        const cleanRecipientUid = body.recipientUid.trim();
+        if (!SAFE_IDEMPOTENCY_KEY.test(cleanRecipientUid) && !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanRecipientUid)) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Invalid recipient identifier.' });
+          return;
+        }
+        const recipientProfileDoc = await getFirestoreDoc(`publicProfiles/${cleanRecipientUid}`, authUser.idToken);
+        if (recipientProfileDoc.status !== 'found') {
+          res.status(recipientProfileDoc.status === 'not_found' ? 404 : 503).json({
+            gatewayStatus: 'failed',
+            error: 'Recipient JN CONNECT account could not be verified. Wallet balance was not changed.',
+          });
+          return;
+        }
+        const verifiedRecipientName = readFirestoreString(recipientProfileDoc.fields, 'displayName') || body.recipientName;
+        const verifiedRecipientHandle = readFirestoreString(recipientProfileDoc.fields, 'handle') || body.recipientHandle;
+        result = {
+          ok: true,
+          sandboxMode: false,
+          reference: `JN-TRF-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          idempotencyKey,
+          provider: 'JN Wallet Instant Transfer',
+          title: `Sent to ${verifiedRecipientName}`.slice(0, 120),
+          counterpartyName: verifiedRecipientName.slice(0, 80),
+          counterpartyHandle: verifiedRecipientHandle.slice(0, 30),
+          targetIdentifier: `@${verifiedRecipientHandle}`,
+          packageName: 'JN Naira Transfer',
+          tokenCode: '',
+          note: cleanNote || 'Instant JN Naira transfer',
+          amount: Number(amount.toFixed(2)),
+        };
+      } else if (txType === 'withdrawal') {
+        const bankName = (body.bankName || '').trim();
+        const acct = (body.accountNumber || '').replace(/\D/g, '');
+        if (!NIGERIAN_BANKS.includes(bankName as (typeof NIGERIAN_BANKS)[number])) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Select a valid Nigerian bank.' });
+          return;
+        }
+        if (!/^\d{10}$/.test(acct)) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Enter a valid 10-digit NUBAN bank account number.' });
+          return;
+        }
+
+        const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+        if (!paystackSecret) {
+          res.status(503).json({
+            gatewayStatus: 'failed',
+            error: 'Bank withdrawals require Paystack live payout credentials configured on the server. Your wallet balance was not changed.',
+          });
+          return;
+        }
+
+        const bankCode = NIGERIAN_BANK_CODES[bankName as (typeof NIGERIAN_BANKS)[number]];
+        const recResp = await fetch('https://api.paystack.co/transferrecipient', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${paystackSecret}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            type: 'nuban',
+            name: (body.accountHolderName || 'JN Connect Member').slice(0, 80),
+            account_number: acct,
+            bank_code: bankCode,
+            currency: 'NGN',
+          }),
+        });
+        const recJson = (await recResp.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { recipient_code?: string };
+        };
+        if (!recResp.ok || !recJson.status || !recJson.data?.recipient_code) {
+          res.status(400).json({
+            gatewayStatus: 'failed',
+            error: recJson.message || 'Could not verify bank payout recipient with Paystack. Wallet balance unchanged.',
+          });
+          return;
+        }
+
+        const trfResp = await fetch('https://api.paystack.co/transfer', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${paystackSecret}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            source: 'balance',
+            amount: Math.round(amount * 100),
+            recipient: recJson.data.recipient_code,
+            reason: cleanNote || `JN Wallet withdrawal to ${bankName}`,
+            reference,
+          }),
+        });
+        const trfJson = (await trfResp.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { status?: string; reference?: string };
+        };
+        const transferStatus = (trfJson.data?.status || '').toLowerCase();
+        if (!trfResp.ok || !trfJson.status || transferStatus !== 'success') {
+          const gwStatus = transferStatus === 'pending' || transferStatus === 'otp' ? 'pending' : 'failed';
+          res.status(402).json({
+            gatewayStatus: gwStatus,
+            error: trfJson.message || `Paystack transfer status is ${transferStatus || 'unconfirmed'}. Wallet balance was not changed.`,
+          });
+          return;
+        }
+
+        result = {
+          ok: true,
+          sandboxMode: false,
+          reference: trfJson.data?.reference || reference,
+          idempotencyKey,
+          provider: `${bankName} (Paystack NIP)`,
+          title: `Bank Payout · ${bankName}`.slice(0, 120),
+          counterpartyName: bankName,
+          counterpartyHandle: 'ngn_payout',
+          targetIdentifier: `${bankName} · ••••••${acct.slice(-4)}`,
+          packageName: 'NIBSS Instant Payout',
+          tokenCode: '',
+          note: cleanNote || `Withdrawal to ${bankName} (${acct})`,
+          amount: Number(amount.toFixed(2)),
+        };
+      } else if (txType === 'airtime') {
+        const net = TELECOM_NETWORKS.find((n) => n.id === body.network);
+        const ngPhone = normalizeNgPhone(body.phoneNumber);
+        if (!net) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Select MTN, Airtel, Glo, or 9mobile.' });
+          return;
+        }
+        if (!ngPhone) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Enter a valid 11-digit Nigerian mobile number (e.g. 0803...).' });
+          return;
+        }
+        if (amount < 50 || amount > 50000) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Airtime purchase must be between ₦50 and ₦50,000.' });
+          return;
+        }
+
+        const vtResult = await callVtpassPay({
+          requestId: reference,
+          serviceID: net.vtpassAirtimeId,
+          billersCode: ngPhone,
+          amount,
+          phone: ngPhone,
+        });
+        if (!vtResult.ok) {
+          res.status(vtResult.status).json({ gatewayStatus: vtResult.gatewayStatus, error: vtResult.error });
+          return;
+        }
+
+        result = {
+          ok: true,
+          sandboxMode: false,
+          reference: vtResult.reference,
+          idempotencyKey,
+          provider: `${net.label} (VTpass)`,
+          title: `${net.id} Airtime · ${ngPhone}`.slice(0, 120),
+          counterpartyName: net.label,
+          counterpartyHandle: `${net.id.toLowerCase()}_airtime`,
+          targetIdentifier: ngPhone,
+          packageName: `${net.id} VTU Airtime`,
+          tokenCode: '',
+          note: cleanNote || `${net.id} airtime recharge for ${ngPhone}`,
+          amount: Number(amount.toFixed(2)),
+        };
+      } else if (txType === 'data') {
+        const net = TELECOM_NETWORKS.find((n) => n.id === body.network);
+        const ngPhone = normalizeNgPhone(body.phoneNumber);
+        const plan = DATA_PLANS.find((p) => p.id === body.planId && p.network === body.network);
+        if (!net) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Select MTN, Airtel, Glo, or 9mobile.' });
+          return;
+        }
+        if (!ngPhone) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Enter a valid 11-digit Nigerian mobile number.' });
+          return;
+        }
+        if (!plan) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Select a valid data bundle plan.' });
+          return;
+        }
+        if (plan.price > availableBalance) {
+          res.status(400).json({ gatewayStatus: 'failed', error: `Insufficient wallet balance for ${plan.name}.` });
+          return;
+        }
+
+        const vtResult = await callVtpassPay({
+          requestId: reference,
+          serviceID: net.vtpassDataId,
+          billersCode: ngPhone,
+          variationCode: plan.vtpassVariation,
+          amount: plan.price,
+          phone: ngPhone,
+        });
+        if (!vtResult.ok) {
+          res.status(vtResult.status).json({ gatewayStatus: vtResult.gatewayStatus, error: vtResult.error });
+          return;
+        }
+
+        result = {
+          ok: true,
+          sandboxMode: false,
+          reference: vtResult.reference,
+          idempotencyKey,
+          provider: `${net.label} Data (VTpass)`,
+          title: `${plan.name} · ${ngPhone}`.slice(0, 120),
+          counterpartyName: net.label,
+          counterpartyHandle: `${net.id.toLowerCase()}_data`,
+          targetIdentifier: ngPhone,
+          packageName: `${plan.dataAllowance} (${plan.validity})`,
+          tokenCode: '',
+          note: cleanNote || `${plan.name} sent to ${ngPhone}`,
+          amount: plan.price,
+        };
+      } else if (txType === 'electricity') {
+        const disco = ELECTRICITY_DISCOS.find((d) => d.code === body.disco);
+        const meter = (body.meterNumber || '').replace(/\D/g, '');
+        const meterType = body.meterType === 'postpaid' ? 'postpaid' : body.meterType === 'prepaid' ? 'prepaid' : null;
+        if (!disco) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Select an electricity distribution company (DisCo).' });
+          return;
+        }
+        if (!/^\d{10,13}$/.test(meter)) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Enter a valid 10 to 13-digit electricity meter number.' });
+          return;
+        }
+        if (!meterType) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Select Prepaid or Postpaid meter type.' });
+          return;
+        }
+        if (amount < 500) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Minimum electricity payment is ₦500.00.' });
+          return;
+        }
+
+        const vtResult = await callVtpassPay({
+          requestId: reference,
+          serviceID: disco.vtpassServiceId,
+          billersCode: meter,
+          variationCode: meterType,
+          amount,
+          phone: normalizeNgPhone(body.phoneNumber) || '08000000000',
+        });
+        if (!vtResult.ok) {
+          res.status(vtResult.status).json({ gatewayStatus: vtResult.gatewayStatus, error: vtResult.error });
+          return;
+        }
+
+        result = {
+          ok: true,
+          sandboxMode: false,
+          reference: vtResult.reference,
+          idempotencyKey,
+          provider: `${disco.name} (VTpass)`,
+          title: `${disco.code} ${meterType === 'prepaid' ? 'Prepaid' : 'Postpaid'} · ${meter}`.slice(0, 120),
+          counterpartyName: disco.name,
+          counterpartyHandle: `${disco.code.toLowerCase()}_power`,
+          targetIdentifier: `Meter ${meter}`,
+          packageName: meterType === 'prepaid' ? 'Prepaid Token' : 'Postpaid Bill',
+          tokenCode: vtResult.tokenCode,
+          note: cleanNote || `${disco.code} ${meterType} bill payment`,
+          amount: Number(amount.toFixed(2)),
+        };
+      } else if (txType === 'cable_tv') {
+        const pkg = CABLE_PACKAGES.find((p) => p.id === body.packageId && p.provider === body.cableProvider);
+        const smartcard = (body.smartcardNumber || '').replace(/\D/g, '');
+        if (!pkg) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Select DStv, GOtv, or StarTimes and a valid package.' });
+          return;
+        }
+        if (!/^\d{10,12}$/.test(smartcard)) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Enter a valid 10 to 12-digit Smartcard / IUC number.' });
+          return;
+        }
+        if (pkg.price > availableBalance) {
+          res.status(400).json({ gatewayStatus: 'failed', error: `Insufficient wallet balance for ${pkg.name}.` });
+          return;
+        }
+
+        const vtResult = await callVtpassPay({
+          requestId: reference,
+          serviceID: CABLE_VTPASS_SERVICE[pkg.provider],
+          billersCode: smartcard,
+          variationCode: pkg.vtpassVariation,
+          amount: pkg.price,
+          phone: normalizeNgPhone(body.phoneNumber) || '08000000000',
+        });
+        if (!vtResult.ok) {
+          res.status(vtResult.status).json({ gatewayStatus: vtResult.gatewayStatus, error: vtResult.error });
+          return;
+        }
+
+        result = {
+          ok: true,
+          sandboxMode: false,
+          reference: vtResult.reference,
+          idempotencyKey,
+          provider: `${pkg.provider} (VTpass)`,
+          title: `${pkg.name} · IUC ${smartcard}`.slice(0, 120),
+          counterpartyName: pkg.provider,
+          counterpartyHandle: `${pkg.provider.toLowerCase()}_tv`,
+          targetIdentifier: `IUC ${smartcard}`,
+          packageName: pkg.name,
+          tokenCode: '',
+          note: cleanNote || `${pkg.name} renewal for ${smartcard}`,
+          amount: pkg.price,
+        };
+      } else {
+        res.status(400).json({ error: 'Unsupported wallet transaction type.' });
+        return;
+      }
+
+      processedTransactions.set(dedupeKey, { createdAt: Date.now(), result });
+      if (processedTransactions.size > 2000) {
+        const oldestKey = processedTransactions.keys().next().value;
+        if (oldestKey) processedTransactions.delete(oldestKey);
+      }
+
+      res.status(200).json(result);
+    } finally {
+      inFlightTransactions.delete(dedupeKey);
+    }
+  });
+
+  // Chunked upload: Step 1 — Initialize session
+  app.post('/api/upload/init', express.json({ limit: '64kb' }), async (req, res) => {
+    const uid = await verifyFirebaseUser(req.headers.authorization);
+    if (!uid) {
+      res.status(401).json({ error: 'Please sign in again before uploading media.' });
+      return;
+    }
+
+    const { filename, mimeType, totalSize } = (req.body || {}) as {
+      filename?: string;
+      mimeType?: string;
+      totalSize?: number;
+    };
+
+    const resolved = resolveMediaExtension(mimeType, filename);
+    if (!resolved) {
+      res.status(400).json({
+        error: 'Unsupported file format. Please choose an MP4, MOV, WebM, M4V, 3GP, or JPEG/PNG image.',
+      });
+      return;
+    }
+
+    if (typeof totalSize !== 'number' || !Number.isFinite(totalSize) || totalSize <= 0) {
+      res.status(400).json({ error: 'Selected file appears to be empty.' });
+      return;
+    }
+
+    if (totalSize > MAX_UPLOAD_BYTES) {
+      res.status(413).json({
+        error: 'File exceeds the 100 MB upload limit. Please trim the video and try again.',
+      });
+      return;
+    }
+
+    const uploadId = crypto.randomBytes(16).toString('hex');
+    const tmpPath = path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
+    await fs.promises.writeFile(tmpPath, Buffer.alloc(0));
+
+    uploadSessions.set(uploadId, {
+      uid,
+      ext: resolved.ext,
+      mimeType: resolved.mimeType,
+      expectedSize: totalSize,
+      receivedBytes: 0,
+      createdAt: Date.now(),
+    });
+
+    res.status(201).json({ uploadId, maxChunkBytes: 4 * 1024 * 1024 });
+  });
+
+  // Chunked upload: Step 2 — Append chunk
+  app.post(
+    '/api/upload/chunk/:uploadId',
+    express.raw({
+      type: () => true,
+      limit: MAX_CHUNK_BYTES,
+    }),
+    async (req, res) => {
+      const uid = await verifyFirebaseUser(req.headers.authorization);
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication expired. Please sign in and retry.' });
+        return;
+      }
+
+      const { uploadId } = req.params;
+      if (!SAFE_UPLOAD_ID.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid upload session.' });
+        return;
+      }
+
+      const session = uploadSessions.get(uploadId);
+      if (!session || session.uid !== uid) {
+        res.status(404).json({ error: 'Upload session not found or expired. Please retry.' });
+        return;
+      }
+
+      const chunk = req.body as Buffer;
+      if (!Buffer.isBuffer(chunk) || chunk.length === 0) {
+        res.status(400).json({ error: 'Received an empty upload chunk.' });
+        return;
+      }
+
+      if (session.receivedBytes + chunk.length > MAX_UPLOAD_BYTES) {
+        uploadSessions.delete(uploadId);
+        await fs.promises.unlink(path.join(TMP_UPLOAD_DIR, `${uploadId}.part`)).catch(() => undefined);
+        res.status(413).json({ error: 'File exceeds the 100 MB upload limit.' });
+        return;
+      }
+
+      const tmpPath = path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
+      await fs.promises.appendFile(tmpPath, chunk);
+      session.receivedBytes += chunk.length;
+
+      res.status(200).json({ receivedBytes: session.receivedBytes });
+    }
+  );
+
+  // Chunked upload: Abort & clean up partial temp file
+  app.delete('/api/upload/abort/:uploadId', async (req, res) => {
+    const uid = await verifyFirebaseUser(req.headers.authorization);
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const { uploadId } = req.params;
+    if (!SAFE_UPLOAD_ID.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid upload session.' });
+      return;
+    }
+
+    const session = uploadSessions.get(uploadId);
+    if (!session || session.uid !== uid) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
+    uploadSessions.delete(uploadId);
+    const tmpPath = path.resolve(TMP_UPLOAD_DIR, `${uploadId}.part`);
+    if (tmpPath.startsWith(TMP_UPLOAD_DIR + path.sep)) {
+      await fs.promises.unlink(tmpPath).catch(() => undefined);
+    }
+    res.status(200).json({ ok: true });
+  });
+
+  // Chunked upload: Step 3 — Finalize upload
+  app.post('/api/upload/complete/:uploadId', async (req, res) => {
+    const uid = await verifyFirebaseUser(req.headers.authorization);
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication expired. Please sign in and retry.' });
+      return;
+    }
+
+    const { uploadId } = req.params;
+    if (!SAFE_UPLOAD_ID.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid upload session.' });
+      return;
+    }
+
+    const session = uploadSessions.get(uploadId);
+    if (!session || session.uid !== uid) {
+      res.status(404).json({ error: 'Upload session not found. Please try uploading again.' });
+      return;
+    }
+
+    const tmpPath = path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
+    if (!fs.existsSync(tmpPath) || session.receivedBytes === 0) {
+      uploadSessions.delete(uploadId);
+      res.status(400).json({ error: 'No video data was received by the server.' });
+      return;
+    }
+
+    const finalFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${session.ext}`;
+    const finalPath = path.join(UPLOAD_DIR, finalFilename);
+    await fs.promises.rename(tmpPath, finalPath);
+    uploadSessions.delete(uploadId);
+
+    res.status(201).json({
+      url: `/api/media/${finalFilename}`,
+      mimeType: session.mimeType,
+      size: session.receivedBytes,
+    });
+  });
+
+  // Single-request upload fallback for smaller files (<25 MB)
+  app.post(
+    '/api/upload',
+    express.raw({
+      type: () => true,
+      limit: '25mb',
+    }),
+    async (req, res) => {
+      const uid = await verifyFirebaseUser(req.headers.authorization);
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required for media upload.' });
+        return;
+      }
+
+      const rawFilename = typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : undefined;
+      const resolved = resolveMediaExtension(req.headers['content-type'], rawFilename);
+      if (!resolved) {
+        res.status(400).json({ error: 'Unsupported media format. Use MP4, WebM, MOV, M4V, 3GP, JPEG, PNG, or WebP.' });
+        return;
+      }
+
+      const body = req.body as Buffer;
+      if (!Buffer.isBuffer(body) || body.length === 0) {
+        res.status(400).json({ error: 'Empty upload payload.' });
+        return;
+      }
+
+      const filename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${resolved.ext}`;
+      const targetPath = path.join(UPLOAD_DIR, filename);
+      await fs.promises.writeFile(targetPath, body);
+
+      res.status(201).json({
+        url: `/api/media/${filename}`,
+        mimeType: resolved.mimeType,
+        size: body.length,
+      });
+    }
+  );
+
+  app.get('/api/media/:filename', (req, res) => {
+    const { filename } = req.params;
+    if (!SAFE_MEDIA_FILENAME.test(filename)) {
+      res.status(400).json({ error: 'Invalid media filename.' });
+      return;
+    }
+    const resolved = path.resolve(UPLOAD_DIR, filename);
+    if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    if (!fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Media not found.' });
+      return;
+    }
+
+    const ext = path.extname(filename).slice(1).toLowerCase();
+    if (ext in EXT_MIME_MAP) {
+      res.type(EXT_MIME_MAP[ext]);
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(resolved, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ error: 'Media unavailable.' });
+      }
+    });
+  });
+
+  app.delete('/api/media/:filename', async (req, res) => {
+    const auth = await verifyFirebaseAuth(req.headers.authorization);
+    if (!auth) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const { filename } = req.params;
+    if (!SAFE_MEDIA_FILENAME.test(filename)) {
+      res.status(400).json({ error: 'Invalid media filename.' });
+      return;
+    }
+
+    const postId = typeof req.query.postId === 'string' ? req.query.postId.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(postId)) {
+      res.status(400).json({ error: 'Valid postId is required.' });
+      return;
+    }
+
+    const postDoc = await getFirestoreDoc(`posts/${postId}`, auth.idToken);
+    if (postDoc.status !== 'found' || !postDoc.fields) {
+      res.status(postDoc.status === 'forbidden' ? 403 : 404).json({ error: 'Post not found.' });
+      return;
+    }
+
+    const authorUid = readFirestoreString(postDoc.fields, 'authorUid');
+    const postMediaUrl = readFirestoreString(postDoc.fields, 'mediaUrl');
+    if (authorUid !== auth.uid || postMediaUrl !== `/api/media/${filename}`) {
+      res.status(403).json({ error: 'You can only delete media from your own post.' });
+      return;
+    }
+
+    const resolved = path.resolve(UPLOAD_DIR, filename);
+    if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    await fs.promises.unlink(resolved).catch(() => undefined);
+    res.status(200).json({ ok: true });
+  });
+
+  // Owner-only project source export (excludes node_modules, build outputs, uploads, and secret files)
+  const PROJECT_OWNER_EMAIL = 'nmaju78@gmail.com';
+  const ZIP_EXCLUDED_DIRS = new Set([
+    'node_modules',
+    'dist',
+    'dev-dist',
+    '.git',
+    '.aistudio',
+    'uploads',
+    '.gradle',
+    '.idea',
+    'build',
+    '.tmp',
+  ]);
+  const ZIP_EXCLUDED_FILES = new Set([
+    'keystore.properties',
+    'local.properties',
+    'google-services.json',
+    '.DS_Store',
+  ]);
+
+  function shouldSkipZipEntry(fullPath: string, name: string, isDir: boolean): boolean {
+    if (path.resolve(fullPath) === UPLOAD_DIR) return true;
+    if (isDir) {
+      if (ZIP_EXCLUDED_DIRS.has(name)) return true;
+      if (/^(pk|sk)_(live|test)_/i.test(name)) return true;
+      return false;
+    }
+    if (ZIP_EXCLUDED_FILES.has(name)) return true;
+    if (name.startsWith('.env') && name !== '.env.example') return true;
+    if (/\.(jks|keystore|p12|log)$/i.test(name)) return true;
+    return false;
+  }
+
+  async function collectProjectZipEntries(
+    baseDir: string,
+    currentDir: string,
+    out: Array<{ name: string; data: Buffer; mode: number }>
+  ): Promise<void> {
+    const dirents = await fs.promises.readdir(currentDir, { withFileTypes: true });
+    for (const entry of dirents) {
+      const fullPath = path.join(currentDir, entry.name);
+      const isDir = entry.isDirectory();
+      if (entry.isSymbolicLink()) continue;
+      if (shouldSkipZipEntry(fullPath, entry.name, isDir)) continue;
+
+      if (isDir) {
+        await collectProjectZipEntries(baseDir, fullPath, out);
+        continue;
+      }
+
+      if (!entry.isFile()) continue;
+      const stat = await fs.promises.stat(fullPath).catch(() => null);
+      if (!stat || stat.size > 20 * 1024 * 1024) continue;
+
+      const relName = path.relative(baseDir, fullPath).split(path.sep).join('/');
+      const data = await fs.promises.readFile(fullPath);
+      const isExecutable = relName.endsWith('/gradlew') || relName === 'gradlew' || (stat.mode & 0o111) !== 0;
+      out.push({
+        name: relName,
+        data,
+        mode: isExecutable ? 0o100755 : 0o100644,
+      });
+    }
+  }
+
+  function buildZipArchive(entries: Array<{ name: string; data: Buffer; mode: number }>): Buffer {
+    const localParts: Buffer[] = [];
+    const centralParts: Buffer[] = [];
+    let offset = 0;
+
+    const now = new Date();
+    const dosTime =
+      ((now.getHours() & 0x1f) << 11) |
+      ((now.getMinutes() & 0x3f) << 5) |
+      ((now.getSeconds() >> 1) & 0x1f);
+    const dosDate =
+      (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+      (((now.getMonth() + 1) & 0x0f) << 5) |
+      (now.getDate() & 0x1f);
+
+    for (const entry of entries) {
+      const nameBuf = Buffer.from(entry.name, 'utf8');
+      const crc = zlib.crc32(entry.data) >>> 0;
+      const compressed = zlib.deflateRawSync(entry.data, { level: 6 });
+      const useDeflate = compressed.length < entry.data.length;
+      const payload = useDeflate ? compressed : entry.data;
+      const method = useDeflate ? 8 : 0;
+
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4); // version needed
+      localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+      localHeader.writeUInt16LE(method, 8);
+      localHeader.writeUInt16LE(dosTime, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(payload.length, 18);
+      localHeader.writeUInt32LE(entry.data.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      localParts.push(localHeader, nameBuf, payload);
+
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE((3 << 8) | 20, 4); // UNIX + version 2.0
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(0x0800, 8);
+      centralHeader.writeUInt16LE(method, 10);
+      centralHeader.writeUInt16LE(dosTime, 12);
+      centralHeader.writeUInt16LE(dosDate, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(payload.length, 20);
+      centralHeader.writeUInt32LE(entry.data.length, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE((entry.mode << 16) >>> 0, 38);
+      centralHeader.writeUInt32LE(offset, 42);
+
+      centralParts.push(centralHeader, nameBuf);
+      offset += localHeader.length + nameBuf.length + payload.length;
+    }
+
+    const centralDir = Buffer.concat(centralParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(centralDir.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localParts, centralDir, eocd]);
+  }
+
+  app.get('/api/export/project-zip', async (req: Request, res: Response) => {
+    const auth = await verifyFirebaseAuth(req.headers.authorization);
+    if (!auth) {
+      res.status(401).json({ error: 'Authentication required to export project source.' });
+      return;
+    }
+    if (auth.email.toLowerCase() !== PROJECT_OWNER_EMAIL) {
+      res.status(403).json({ error: 'Only the project owner account can download the source ZIP.' });
+      return;
+    }
+
+    try {
+      const entries: Array<{ name: string; data: Buffer; mode: number }> = [];
+      await collectProjectZipEntries(__dirname, __dirname, entries);
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      const zipBuffer = buildZipArchive(entries);
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="jn-connect-project.zip"');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).send(zipBuffer);
+    } catch (err) {
+      console.error('Project ZIP export failed:', err);
+      res.status(500).json({ error: 'Unable to prepare project ZIP export.' });
+    }
+  });
+
+  // Always return JSON errors for /api routes
+  app.use('/api', (err: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    if (err.type === 'entity.too.large' || err.status === 413) {
+      res.status(413).json({ error: 'Upload chunk exceeded server size limit.' });
+      return;
+    }
+    res.status(err.status || 500).json({ error: err.message || 'Server upload error.' });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+      appType: 'spa',
+      plugins: [
+        {
+          name: 'disable-vite-client-ws',
+          enforce: 'post',
+          transform(code, id) {
+            const cleanId = id.split('?')[0].replace(/\\/g, '/');
+            if (!cleanId.endsWith('/vite/dist/client/client.mjs')) {
+              return null;
+            }
+            const startMarker = 'const transport = normalizeModuleRunnerTransport((() => {';
+            const endMarker = 'let willUnload = false;';
+            const startIdx = code.indexOf(startMarker);
+            const endIdx = code.indexOf(endMarker, startIdx);
+            if (startIdx === -1 || endIdx === -1) {
+              return null;
+            }
+            const stubTransport =
+              'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });\n';
+            return {
+              code: code.slice(0, startIdx) + stubTransport + code.slice(endIdx),
+              map: null,
+            };
+          },
+        },
+      ],
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`JN CONNECT server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

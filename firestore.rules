@@ -1,0 +1,839 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCompoundId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 260 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHandle(h) {
+      return h is string && h.size() >= 3 && h.size() <= 24 && h.matches('^[a-z0-9_]{3,24}$');
+    }
+
+    function isValidLookupKey(k) {
+      return k is string && k.size() >= 3 && k.size() <= 80 && k.matches('^[a-z0-9_]{3,80}$');
+    }
+
+    function isValidPrivacyLevel(v) {
+      return v is string && v in ['public', 'followers', 'only_me'];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'handle', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'handle', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && isValidHandle(data.handle)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHandleReservation(data, handle) {
+      return data.keys().hasAll(['handle', 'uid', 'createdAt'])
+        && data.keys().hasOnly(['handle', 'uid', 'createdAt'])
+        && isValidHandle(data.handle)
+        && data.handle == handle
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.createdAt == request.time;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'handle', 'displayName', 'bio', 'avatarUrl', 'location',
+          'isPublic', 'followersCount', 'followingCount', 'postsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'handle', 'displayName', 'bio', 'work', 'school', 'relationshipStatus',
+          'avatarUrl', 'coverUrl', 'location', 'accountNumber',
+          'privacyBio', 'privacyWork', 'privacySchool', 'privacyRelationship', 'privacyLocation',
+          'isPublic', 'followersCount', 'followingCount', 'postsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && isValidHandle(data.handle)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
+        && data.bio is string && data.bio.size() <= 240
+        && (!('work' in data) || (data.work is string && data.work.size() <= 80))
+        && (!('school' in data) || (data.school is string && data.school.size() <= 80))
+        && (!('relationshipStatus' in data) || (data.relationshipStatus is string && data.relationshipStatus in ['', 'Single', 'In a relationship', 'Engaged', 'Married', 'Complicated', 'Prefer not to say']))
+        && data.avatarUrl is string && data.avatarUrl.size() <= 400000
+        && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 480000))
+        && data.location is string && data.location.size() <= 60
+        && (!('accountNumber' in data) || (data.accountNumber is string && data.accountNumber.size() == 10 && data.accountNumber.matches('^[0-9]{10}$')))
+        && (!('privacyBio' in data) || isValidPrivacyLevel(data.privacyBio))
+        && (!('privacyWork' in data) || isValidPrivacyLevel(data.privacyWork))
+        && (!('privacySchool' in data) || isValidPrivacyLevel(data.privacySchool))
+        && (!('privacyRelationship' in data) || isValidPrivacyLevel(data.privacyRelationship))
+        && (!('privacyLocation' in data) || isValidPrivacyLevel(data.privacyLocation))
+        && data.isPublic is bool && data.isPublic == true
+        && data.followersCount is number && data.followersCount >= 0
+        && data.followingCount is number && data.followingCount >= 0
+        && data.postsCount is number && data.postsCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'notifyLikes', 'notifyComments', 'notifyMessages', 'notifyPayments',
+          'twoFactorPrompt', 'loginAlerts', 'biometricLock', 'profileDiscoverable',
+          'allowDmsFrom', 'privacyPhoneLookup', 'pinHash', 'pinSet', 'pinUpdatedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'notifyLikes', 'notifyComments', 'notifyMessages', 'notifyPayments',
+          'twoFactorPrompt', 'loginAlerts', 'biometricLock', 'profileDiscoverable',
+          'allowDmsFrom', 'privacyPhoneLookup', 'pinHash', 'pinSet', 'pinUpdatedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.notifyLikes is bool
+        && data.notifyComments is bool
+        && data.notifyMessages is bool
+        && data.notifyPayments is bool
+        && data.twoFactorPrompt is bool
+        && data.loginAlerts is bool
+        && data.biometricLock is bool
+        && data.profileDiscoverable is bool
+        && data.allowDmsFrom is string && data.allowDmsFrom in ['everyone', 'followers']
+        && data.privacyPhoneLookup is bool
+        && data.pinHash is string && data.pinHash.size() <= 256
+        && (data.pinHash == '' || data.pinHash.matches('^scrypt\\$[a-f0-9]{32}\\$[a-f0-9]{128}$'))
+        && data.pinSet is bool
+        && ((data.pinSet == false && data.pinHash == '') || (data.pinSet == true && data.pinHash != ''))
+        && data.pinUpdatedAt is string && data.pinUpdatedAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentDirectoryEntry(data, lookupKey) {
+      return data.keys().hasAll(['lookupKey', 'uid', 'handle', 'displayName', 'avatarUrl', 'accountNumber', 'updatedAt'])
+        && data.keys().hasOnly(['lookupKey', 'uid', 'handle', 'displayName', 'avatarUrl', 'accountNumber', 'updatedAt'])
+        && data.lookupKey == lookupKey
+        && isValidLookupKey(data.lookupKey)
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && isValidHandle(data.handle)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
+        && data.avatarUrl is string && data.avatarUrl.size() <= 400000
+        && data.accountNumber is string && data.accountNumber.size() == 10 && data.accountNumber.matches('^[0-9]{10}$')
+        && data.updatedAt == request.time;
+    }
+
+    function isValidBlockedUser(data, blockId) {
+      return data.keys().hasAll(['id', 'blockerUid', 'blockedUid', 'blockedName', 'blockedHandle', 'blockedAvatar', 'createdAt'])
+        && data.keys().hasOnly(['id', 'blockerUid', 'blockedUid', 'blockedName', 'blockedHandle', 'blockedAvatar', 'createdAt'])
+        && data.id == blockId
+        && isValidCompoundId(data.id)
+        && data.blockerUid == request.auth.uid
+        && isValidId(data.blockerUid)
+        && isValidId(data.blockedUid)
+        && data.blockerUid != data.blockedUid
+        && data.id == (data.blockerUid + '_' + data.blockedUid)
+        && data.blockedName is string && data.blockedName.size() >= 2 && data.blockedName.size() <= 60
+        && isValidHandle(data.blockedHandle)
+        && data.blockedAvatar is string && data.blockedAvatar.size() <= 400000
+        && data.createdAt == request.time;
+    }
+
+    function isValidSupportTicket(data, ticketId) {
+      return data.keys().hasAll(['id', 'uid', 'category', 'subject', 'message', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'category', 'subject', 'message', 'status', 'createdAt'])
+        && data.id == ticketId
+        && isValidId(data.id)
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.category in ['Wallet & Payments', 'Account & Security', 'Feed & Video', 'Other']
+        && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 100
+        && data.message is string && data.message.size() >= 5 && data.message.size() <= 1000
+        && data.status == 'submitted'
+        && data.createdAt == request.time;
+    }
+
+    function isValidPost(data, postId) {
+      return data.keys().hasAll([
+          'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
+          'visibility', 'mediaType', 'mediaUrl', 'caption', 'category',
+          'likesCount', 'commentsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
+          'visibility', 'mediaType', 'mediaUrl', 'caption', 'category',
+          'likesCount', 'commentsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.id == postId
+        && isValidId(data.id)
+        && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60
+        && isValidHandle(data.authorHandle)
+        && data.authorAvatar is string && data.authorAvatar.size() <= 400000
+        && data.visibility == 'public'
+        && data.mediaType in ['text', 'photo', 'video']
+        && data.mediaUrl is string && data.mediaUrl.size() <= 600000
+        && data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 2000
+        && data.category in ['Moment', 'Reel', 'Update']
+        && data.likesCount is number && data.likesCount >= 0
+        && data.commentsCount is number && data.commentsCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPostLike(data, postId, userId) {
+      return data.keys().hasAll(['uid', 'postId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'postId', 'createdAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.postId == postId
+        && isValidId(data.postId)
+        && data.createdAt == request.time;
+    }
+
+    function isValidPostComment(data, postId, commentId) {
+      return data.keys().hasAll([
+          'id', 'postId', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar', 'text', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'postId', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar', 'text', 'createdAt'
+        ])
+        && data.id == commentId
+        && isValidId(data.id)
+        && data.postId == postId
+        && isValidId(data.postId)
+        && data.authorUid == request.auth.uid
+        && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60
+        && isValidHandle(data.authorHandle)
+        && data.authorAvatar is string && data.authorAvatar.size() <= 400000
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.createdAt == request.time;
+    }
+
+    function isValidFollowRelation(data, followId) {
+      return data.keys().hasAll(['id', 'followerUid', 'followingUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'followerUid', 'followingUid', 'createdAt'])
+        && data.id == followId
+        && isValidCompoundId(data.id)
+        && data.followerUid == request.auth.uid
+        && isValidId(data.followerUid)
+        && isValidId(data.followingUid)
+        && data.followerUid != data.followingUid
+        && data.id == (data.followerUid + '_' + data.followingUid)
+        && data.createdAt == request.time;
+    }
+
+    function isValidConversation(data, conversationId) {
+      return data.keys().hasAll([
+          'id', 'participantUids', 'participantA', 'participantB',
+          'participantAName', 'participantBName', 'participantAHandle', 'participantBHandle',
+          'participantAAvatar', 'participantBAvatar', 'lastMessage', 'lastSenderUid',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'participantUids', 'participantA', 'participantB',
+          'participantAName', 'participantBName', 'participantAHandle', 'participantBHandle',
+          'participantAAvatar', 'participantBAvatar', 'lastMessage', 'lastSenderUid',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == conversationId
+        && isValidCompoundId(data.id)
+        && data.participantUids is list
+        && data.participantUids.size() == 2
+        && data.participantUids[0] is string
+        && data.participantUids[1] is string
+        && data.participantA != data.participantB
+        && data.participantA in data.participantUids
+        && data.participantB in data.participantUids
+        && data.participantAName is string && data.participantAName.size() >= 2 && data.participantAName.size() <= 60
+        && data.participantBName is string && data.participantBName.size() >= 2 && data.participantBName.size() <= 60
+        && isValidHandle(data.participantAHandle)
+        && isValidHandle(data.participantBHandle)
+        && data.participantAAvatar is string && data.participantAAvatar.size() <= 400000
+        && data.participantBAvatar is string && data.participantBAvatar.size() <= 400000
+        && data.lastMessage is string && data.lastMessage.size() <= 500
+        && isValidId(data.lastSenderUid)
+        && data.lastSenderUid in data.participantUids
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDirectMessage(data, conversationId, messageId) {
+      return data.keys().hasAll([
+          'id', 'conversationId', 'participantUids', 'senderUid', 'text', 'messageType', 'paymentAmount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'conversationId', 'participantUids', 'senderUid', 'text', 'messageType', 'paymentAmount', 'createdAt'
+        ])
+        && data.id == messageId
+        && isValidId(data.id)
+        && data.conversationId == conversationId
+        && isValidCompoundId(data.conversationId)
+        && data.participantUids is list
+        && data.participantUids.size() == 2
+        && data.participantUids[0] is string
+        && data.participantUids[1] is string
+        && data.senderUid == request.auth.uid
+        && data.senderUid in data.participantUids
+        && isValidId(data.senderUid)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+        && data.messageType in ['text', 'payment']
+        && data.paymentAmount is number && data.paymentAmount >= 0 && data.paymentAmount <= 1000000
+        && data.createdAt == request.time;
+    }
+
+    function isValidWallet(data, userId) {
+      return data.keys().hasAll(['uid', 'balance', 'currency', 'totalSent', 'totalReceived', 'lastTxId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'balance', 'currency', 'totalSent', 'totalReceived', 'lastTxId', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.balance is number && data.balance >= 0 && data.balance <= 50000000
+        && data.currency in ['NGN', 'USD']
+        && data.totalSent is number && data.totalSent >= 0
+        && data.totalReceived is number && data.totalReceived >= 0
+        && isValidId(data.lastTxId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWalletTransaction(data, txId) {
+      return data.keys().hasAll([
+          'id', 'senderUid', 'recipientUid', 'participantUids', 'type',
+          'amount', 'currency', 'title', 'note', 'counterpartyName',
+          'counterpartyHandle', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'senderUid', 'recipientUid', 'participantUids', 'type',
+          'amount', 'currency', 'title', 'note', 'counterpartyName',
+          'counterpartyHandle', 'status', 'reference', 'paystackReference',
+          'gatewayStatus', 'provider', 'targetIdentifier', 'packageName',
+          'tokenCode', 'sandboxMode', 'idempotencyKey', 'createdAt'
+        ])
+        && data.id == txId
+        && isValidId(data.id)
+        && data.senderUid == request.auth.uid
+        && isValidId(data.senderUid)
+        && data.recipientUid is string && data.recipientUid.size() <= 128
+        && data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 2
+        && data.participantUids[0] is string
+        && data.senderUid in data.participantUids
+        && data.type in ['transfer', 'topup', 'bill_pay', 'withdrawal', 'airtime', 'data', 'electricity', 'cable_tv']
+        && data.amount is number && data.amount > 0 && data.amount <= 1000000
+        && data.currency in ['NGN', 'USD']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.note is string && data.note.size() <= 200
+        && data.counterpartyName is string && data.counterpartyName.size() <= 80
+        && data.counterpartyHandle is string && data.counterpartyHandle.size() <= 30
+        && data.status in ['completed', 'pending', 'failed', 'cancelled']
+        && (!('reference' in data) || (data.reference is string && data.reference.size() <= 64))
+        && (!('paystackReference' in data) || (data.paystackReference is string && data.paystackReference.size() <= 100))
+        && (!('gatewayStatus' in data) || (data.gatewayStatus is string && data.gatewayStatus.size() <= 40))
+        && (!('provider' in data) || (data.provider is string && data.provider.size() <= 80))
+        && (!('targetIdentifier' in data) || (data.targetIdentifier is string && data.targetIdentifier.size() <= 80))
+        && (!('packageName' in data) || (data.packageName is string && data.packageName.size() <= 100))
+        && (!('tokenCode' in data) || (data.tokenCode is string && data.tokenCode.size() <= 64))
+        && (!('sandboxMode' in data) || (data.sandboxMode is bool))
+        && (!('idempotencyKey' in data) || (isValidId(data.idempotencyKey) && data.idempotencyKey == txId))
+        && data.createdAt == request.time;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Private User Accounts (PII isolated strictly to owner)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'phone', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Unique Handles (owner can release old handle when changing username)
+    match /handles/{handle} {
+      allow get: if isSignedIn() && isValidHandle(handle);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidHandle(handle)
+        && isValidHandleReservation(incoming(), handle);
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidHandle(handle)
+        && existing().uid == request.auth.uid;
+    }
+
+    // 3. Public Profiles (editable profile + per-field privacy)
+    match /publicProfiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().followersCount == 0
+        && incoming().followingCount == 0
+        && incoming().postsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/handles/$(incoming().handle))
+        && getAfter(/databases/$(database)/documents/handles/$(incoming().handle)).data.uid == userId;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Owner edits profile info & privacy settings (including handle transfer)
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'handle', 'bio', 'work', 'school', 'relationshipStatus',
+              'location', 'avatarUrl', 'coverUrl', 'accountNumber',
+              'privacyBio', 'privacyWork', 'privacySchool', 'privacyRelationship', 'privacyLocation',
+              'updatedAt'
+            ])
+            && (
+              incoming().handle == existing().handle ||
+              (
+                existsAfter(/databases/$(database)/documents/handles/$(incoming().handle))
+                && getAfter(/databases/$(database)/documents/handles/$(incoming().handle)).data.uid == userId
+              )
+            )
+          ) ||
+          // Action B: Owner publishes or deletes a post (+1/-1 postsCount)
+          (
+            isOwner(userId)
+            && incoming().handle == existing().handle
+            && incoming().diff(existing()).affectedKeys().hasOnly(['postsCount', 'updatedAt'])
+            && (
+              incoming().postsCount == existing().postsCount + 1 ||
+              incoming().postsCount == existing().postsCount - 1
+            )
+          ) ||
+          // Action C: Current user follows or unfollows target (+1/-1 followersCount atomically with follows doc)
+          (
+            incoming().handle == existing().handle
+            && incoming().diff(existing()).affectedKeys().hasOnly(['followersCount', 'updatedAt'])
+            && (
+              (
+                incoming().followersCount == existing().followersCount + 1
+                && existsAfter(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + userId))
+              ) ||
+              (
+                incoming().followersCount == existing().followersCount - 1
+                && exists(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + userId))
+                && !existsAfter(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + userId))
+              )
+            )
+          ) ||
+          // Action D: Owner follows or unfollows someone (+1/-1 followingCount)
+          (
+            isOwner(userId)
+            && incoming().handle == existing().handle
+            && incoming().diff(existing()).affectedKeys().hasOnly(['followingCount', 'updatedAt'])
+            && (
+              incoming().followingCount == existing().followingCount + 1 ||
+              incoming().followingCount == existing().followingCount - 1
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 3b. Owner-Only User Settings & Hashed Wallet PIN
+    match /userSettings/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'notifyLikes', 'notifyComments', 'notifyMessages', 'notifyPayments',
+          'twoFactorPrompt', 'loginAlerts', 'biometricLock', 'profileDiscoverable',
+          'allowDmsFrom', 'privacyPhoneLookup', 'pinHash', 'pinSet', 'pinUpdatedAt',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 3c. Payment Directory (exact-match recipient lookup only, zero list/scraping)
+    match /paymentDirectory/{lookupKey} {
+      allow get: if isSignedIn() && isValidLookupKey(lookupKey);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidLookupKey(lookupKey)
+        && isValidPaymentDirectoryEntry(incoming(), lookupKey);
+      allow update: if isSignedIn()
+        && isValidLookupKey(lookupKey)
+        && existing().uid == request.auth.uid
+        && isValidPaymentDirectoryEntry(incoming(), lookupKey)
+        && incoming().uid == existing().uid;
+      allow delete: if isSignedIn()
+        && isValidLookupKey(lookupKey)
+        && existing().uid == request.auth.uid;
+    }
+
+    // 3d. Blocked Users
+    match /blocks/{blockId} {
+      allow get: if isSignedIn()
+        && isValidCompoundId(blockId)
+        && existing().blockerUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().blockerUid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidCompoundId(blockId)
+        && isValidBlockedUser(incoming(), blockId);
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidCompoundId(blockId)
+        && existing().blockerUid == request.auth.uid;
+    }
+
+    // 3e. Support Tickets
+    match /supportTickets/{ticketId} {
+      allow get: if isSignedIn() && isValidId(ticketId) && existing().uid == request.auth.uid;
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(ticketId)
+        && isValidSupportTicket(incoming(), ticketId);
+      allow update, delete: if false;
+    }
+
+    // 4. Posts & Reels
+    match /posts/{postId} {
+      allow get: if isSignedIn() && isValidId(postId) && (existing().visibility == 'public' || existing().authorUid == request.auth.uid);
+      allow list: if isSignedIn() && (existing().visibility == 'public' || existing().authorUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(postId)
+        && isValidPost(incoming(), postId)
+        && incoming().authorUid == request.auth.uid
+        && incoming().likesCount == 0
+        && incoming().commentsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid));
+      allow update: if isSignedIn()
+        && isValidId(postId)
+        && isValidPost(incoming(), postId)
+        && incoming().id == existing().id
+        && incoming().authorUid == existing().authorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Author edits caption
+          (
+            isOwner(existing().authorUid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'updatedAt'])
+          ) ||
+          // Action B: Signed-in user likes or unlikes atomically
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            && (
+              (
+                incoming().likesCount == existing().likesCount + 1
+                && !exists(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+              ) ||
+              (
+                incoming().likesCount == existing().likesCount - 1
+                && exists(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+                && !existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+              )
+            )
+          ) ||
+          // Action C: Signed-in user adds comment (+1 commentsCount)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt'])
+            && incoming().commentsCount == existing().commentsCount + 1
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(postId) && existing().authorUid == request.auth.uid;
+
+      // Likes subcollection (owner-only read prevents race-condition denies on post create/delete; writes remain Master-Gated)
+      match /likes/{userId} {
+        allow get: if isOwner(userId) && isValidId(postId) && isValidId(userId);
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && isValidId(postId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/posts/$(postId))
+          && isValidPostLike(incoming(), postId, userId);
+        allow update: if false;
+        allow delete: if isOwner(userId)
+          && isValidId(postId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/posts/$(postId));
+      }
+
+      // Comments subcollection (Zero get/exists inside allow list)
+      match /comments/{commentId} {
+        allow get: if isSignedIn() && isValidId(postId) && isValidId(commentId) && exists(/databases/$(database)/documents/posts/$(postId));
+        allow list: if isSignedIn() && existing().postId == postId;
+        allow create: if isSignedIn()
+          && isValidId(postId)
+          && isValidId(commentId)
+          && exists(/databases/$(database)/documents/posts/$(postId))
+          && isValidPostComment(incoming(), postId, commentId);
+        allow update: if false;
+        allow delete: if isSignedIn()
+          && isValidId(postId)
+          && isValidId(commentId)
+          && existing().authorUid == request.auth.uid;
+      }
+    }
+
+    // 5. Follows
+    match /follows/{followId} {
+      allow get: if isSignedIn() && isValidCompoundId(followId) && (existing().followerUid == request.auth.uid || existing().followingUid == request.auth.uid);
+      allow list: if isSignedIn() && (existing().followerUid == request.auth.uid || existing().followingUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidCompoundId(followId)
+        && isValidFollowRelation(incoming(), followId)
+        && exists(/databases/$(database)/documents/publicProfiles/$(incoming().followingUid));
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidCompoundId(followId)
+        && existing().followerUid == request.auth.uid;
+    }
+
+    // 6. Private Conversations & Messages
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn()
+        && isValidCompoundId(conversationId)
+        && request.auth.uid in existing().participantUids;
+      allow list: if isSignedIn()
+        && request.auth.uid in existing().participantUids;
+      allow create: if isSignedIn()
+        && isValidCompoundId(conversationId)
+        && isValidConversation(incoming(), conversationId)
+        && request.auth.uid in incoming().participantUids
+        && incoming().lastSenderUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/publicProfiles/$(incoming().participantA))
+        && exists(/databases/$(database)/documents/publicProfiles/$(incoming().participantB));
+      allow update: if isSignedIn()
+        && isValidCompoundId(conversationId)
+        && request.auth.uid in existing().participantUids
+        && isValidConversation(incoming(), conversationId)
+        && incoming().id == existing().id
+        && incoming().participantUids == existing().participantUids
+        && incoming().participantA == existing().participantA
+        && incoming().participantB == existing().participantB
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastSenderUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'lastSenderUid', 'updatedAt']);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidCompoundId(conversationId)
+          && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids;
+        allow list: if isSignedIn()
+          && existing().conversationId == conversationId
+          && request.auth.uid in existing().participantUids;
+        allow create: if isSignedIn()
+          && isValidCompoundId(conversationId)
+          && isValidId(messageId)
+          && isValidDirectMessage(incoming(), conversationId, messageId)
+          && incoming().participantUids == get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids;
+        allow update, delete: if false;
+      }
+    }
+
+    // 7. Wallets (Nigerian Naira Mobile Wallet — ₦0.00 Default, Verified Ledger Only)
+    match /wallets/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidWallet(incoming(), userId)
+        && incoming().currency == 'NGN'
+        && incoming().balance == 0
+        && incoming().totalSent == 0
+        && incoming().totalReceived == 0
+        && incoming().lastTxId == 'init'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidWallet(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 0: One-time migration from legacy USD wallet resets unverified demo balance to ₦0.00
+          (
+            isOwner(userId)
+            && existing().currency == 'USD'
+            && incoming().currency == 'NGN'
+            && incoming().balance == 0
+            && incoming().totalSent == 0
+            && incoming().totalReceived == 0
+            && incoming().lastTxId == 'init'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['currency', 'balance', 'totalSent', 'totalReceived', 'lastTxId', 'updatedAt'])
+          ) ||
+          // Action 0b: One-time reset of legacy NGN demo/sandbox balances with zero verified real credits
+          (
+            isOwner(userId)
+            && existing().currency == 'NGN'
+            && existing().balance > 0
+            && incoming().currency == 'NGN'
+            && incoming().balance == 0
+            && incoming().totalSent == 0
+            && incoming().totalReceived == 0
+            && incoming().lastTxId == 'init'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalSent', 'totalReceived', 'lastTxId', 'updatedAt'])
+            && (
+              existing().lastTxId == 'init' ||
+              existing().totalReceived == 0 ||
+              !exists(/databases/$(database)/documents/walletTransactions/$(existing().lastTxId)) ||
+              !('sandboxMode' in get(/databases/$(database)/documents/walletTransactions/$(existing().lastTxId)).data) ||
+              get(/databases/$(database)/documents/walletTransactions/$(existing().lastTxId)).data.sandboxMode == true ||
+              get(/databases/$(database)/documents/walletTransactions/$(existing().lastTxId)).data.status != 'completed' ||
+              (
+                get(/databases/$(database)/documents/walletTransactions/$(existing().lastTxId)).data.type == 'topup' &&
+                (!('paystackReference' in get(/databases/$(database)/documents/walletTransactions/$(existing().lastTxId)).data) ||
+                 get(/databases/$(database)/documents/walletTransactions/$(existing().lastTxId)).data.paystackReference.size() < 6)
+              )
+            )
+          ) ||
+          (
+            incoming().currency == 'NGN'
+            && existing().currency == 'NGN'
+            && incoming().lastTxId != existing().lastTxId
+            && !exists(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId))
+            && existsAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId))
+            && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.status == 'completed'
+            && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.sandboxMode == false
+            && (
+              // Action A: Owner tops up own wallet atomically with Paystack-verified topup record
+              (
+                isOwner(userId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalReceived', 'lastTxId', 'updatedAt'])
+                && incoming().balance > existing().balance
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.type == 'topup'
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.senderUid == userId
+                && 'paystackReference' in getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.paystackReference.size() >= 6
+                && incoming().balance - existing().balance == getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.amount
+                && incoming().totalReceived == existing().totalReceived + (incoming().balance - existing().balance)
+              ) ||
+              // Action B: Owner spends/sends/pays bills atomically with verified completed debit ledger record
+              (
+                isOwner(userId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalSent', 'lastTxId', 'updatedAt'])
+                && incoming().balance >= 0
+                && incoming().balance < existing().balance
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.type in ['transfer', 'bill_pay', 'withdrawal', 'airtime', 'data', 'electricity', 'cable_tv']
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.senderUid == userId
+                && existing().balance - incoming().balance == getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.amount
+                && incoming().totalSent == existing().totalSent + (existing().balance - incoming().balance)
+              ) ||
+              // Action C: Sender credits recipient wallet atomically during verified P2P transfer
+              (
+                !isOwner(userId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalReceived', 'lastTxId', 'updatedAt'])
+                && incoming().balance > existing().balance
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.type == 'transfer'
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.senderUid == request.auth.uid
+                && getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.recipientUid == userId
+                && incoming().balance - existing().balance == getAfter(/databases/$(database)/documents/walletTransactions/$(incoming().lastTxId)).data.amount
+                && incoming().totalReceived == existing().totalReceived + (incoming().balance - existing().balance)
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 8. Wallet Transactions Ledger (Immutable — logs completed, pending, failed, and cancelled attempts)
+    match /walletTransactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId) && (resource == null || request.auth.uid in existing().participantUids);
+      allow list: if isSignedIn() && request.auth.uid in existing().participantUids;
+      allow create: if isSignedIn()
+        && isValidId(txId)
+        && isValidWalletTransaction(incoming(), txId)
+        && incoming().currency == 'NGN'
+        && (
+          (
+            incoming().status in ['pending', 'failed', 'cancelled']
+            && incoming().participantUids.size() == 1
+            && incoming().participantUids[0] == request.auth.uid
+          ) ||
+          (
+            incoming().status == 'completed'
+            && incoming().sandboxMode == false
+            && (
+              (
+                incoming().type == 'topup'
+                && 'paystackReference' in incoming()
+                && incoming().paystackReference.size() >= 6
+              ) ||
+              incoming().type in ['bill_pay', 'withdrawal', 'airtime', 'data', 'electricity', 'cable_tv'] ||
+              (
+                incoming().type == 'transfer'
+                && isValidId(incoming().recipientUid)
+                && incoming().recipientUid != request.auth.uid
+                && incoming().recipientUid in incoming().participantUids
+                && exists(/databases/$(database)/documents/wallets/$(incoming().recipientUid))
+              )
+            )
+          )
+        );
+      allow update, delete: if false;
+    }
+  }
+}

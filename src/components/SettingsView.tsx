@@ -1,0 +1,1027 @@
+import React, { useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  ArrowLeft,
+  Bell,
+  Check,
+  ChevronRight,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  HelpCircle,
+  Info,
+  KeyRound,
+  Loader2,
+  Lock,
+  LogOut,
+  Shield,
+  ShieldAlert,
+  User as UserIcon,
+  UserX,
+} from 'lucide-react';
+import type { ProfileUpdatePayload, SettingsUpdatePayload } from '../hooks/useAuthAndProfile';
+import { deriveAccountNumber } from '../lib/validation';
+import type {
+  BlockedUser,
+  PrivacyLevel,
+  PublicProfile,
+  SupportCategory,
+  UserAccount,
+  UserSettings,
+} from '../types';
+import { Avatar } from './Avatar';
+import { PWAInstallButton } from './PWAInstallButton';
+
+type SettingsSection =
+  | 'menu'
+  | 'account'
+  | 'password'
+  | 'privacy'
+  | 'notifications'
+  | 'security'
+  | 'wallet_pin'
+  | 'blocked'
+  | 'help'
+  | 'about';
+
+interface SettingsViewProps {
+  firebaseUser: User;
+  profile: PublicProfile;
+  account: UserAccount | null;
+  settings: UserSettings;
+  blockedUsers: BlockedUser[];
+  initialSection?: SettingsSection;
+  onBackToProfile: () => void;
+  onEditProfile: () => void;
+  onUpdateProfile: (payload: ProfileUpdatePayload) => Promise<void>;
+  onSaveSettings: (partial: SettingsUpdatePayload) => Promise<void>;
+  onUpdatePhone: (phone: string) => Promise<void>;
+  onSetOrChangePin: (newPin: string, currentPin?: string) => Promise<void>;
+  onChangePassword: (currentPassword: string, newPassword: string) => Promise<string>;
+  onUnblockUser: (blockedUid: string) => Promise<void>;
+  onSubmitSupport: (input: {
+    category: SupportCategory;
+    subject: string;
+    message: string;
+  }) => Promise<void>;
+  onSignOut: () => Promise<void>;
+}
+
+export function SettingsView({
+  firebaseUser,
+  profile,
+  account,
+  settings,
+  blockedUsers,
+  initialSection = 'menu',
+  onBackToProfile,
+  onEditProfile,
+  onUpdateProfile,
+  onSaveSettings,
+  onUpdatePhone,
+  onSetOrChangePin,
+  onChangePassword,
+  onUnblockUser,
+  onSubmitSupport,
+  onSignOut,
+}: SettingsViewProps) {
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Account info
+  const [phoneInput, setPhoneInput] = useState(account?.phone || '');
+  const [copiedAcct, setCopiedAcct] = useState(false);
+
+  // Change password
+  const hasPasswordProvider = firebaseUser.providerData.some((p) => p.providerId === 'password');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPasswords, setShowPasswords] = useState(false);
+
+  // Wallet PIN
+  const [currentPin, setCurrentPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
+
+  // Help & Support
+  const [supportCategory, setSupportCategory] = useState<SupportCategory>('Wallet & Payments');
+  const [supportSubject, setSupportSubject] = useState('');
+  const [supportMessage, setSupportMessage] = useState('');
+
+  // Project source ZIP export (owner only)
+  const isProjectOwner = firebaseUser.email?.toLowerCase() === 'nmaju78@gmail.com';
+  const [downloadingZip, setDownloadingZip] = useState(false);
+
+  const accountNumber = profile.accountNumber || deriveAccountNumber(profile.uid);
+
+  const openSection = (next: SettingsSection) => {
+    setStatusMessage(null);
+    setErrorMessage(null);
+    setSection(next);
+  };
+
+  const handleToggleSetting = async (key: keyof SettingsUpdatePayload, value: boolean) => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      await onSaveSettings({ [key]: value });
+      setStatusMessage('Preference updated.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save preference.');
+    }
+  };
+
+  const handleSavePhone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      await onUpdatePhone(phoneInput);
+      setStatusMessage('Phone number saved and synced.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update phone number.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setStatusMessage(null);
+    if (newPassword !== confirmPassword) {
+      setErrorMessage('New password and confirmation do not match.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const msg = await onChangePassword(currentPassword, newPassword);
+      setStatusMessage(msg);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Password update failed.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setStatusMessage(null);
+    if (!/^\d{4}$/.test(newPin)) {
+      setErrorMessage('New Wallet PIN must be exactly 4 numeric digits.');
+      return;
+    }
+    if (newPin !== confirmPin) {
+      setErrorMessage('New PIN and confirmation do not match.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSetOrChangePin(newPin, settings.pinSet ? currentPin : undefined);
+      setStatusMessage(
+        settings.pinSet
+          ? 'Wallet PIN changed and secured with salted scrypt hash.'
+          : '4-digit Wallet PIN created and secured.'
+      );
+      setCurrentPin('');
+      setNewPin('');
+      setConfirmPin('');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to update Wallet PIN.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePrivacyFieldChange = async (
+    field:
+      | 'privacyBio'
+      | 'privacyWork'
+      | 'privacySchool'
+      | 'privacyRelationship'
+      | 'privacyLocation',
+    value: PrivacyLevel
+  ) => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      await onUpdateProfile({
+        displayName: profile.displayName,
+        handle: profile.handle,
+        bio: profile.bio || '',
+        work: profile.work || '',
+        school: profile.school || '',
+        relationshipStatus: profile.relationshipStatus || '',
+        location: profile.location || '',
+        avatarUrl: profile.avatarUrl || '',
+        coverUrl: profile.coverUrl || '',
+        privacyBio: profile.privacyBio || 'public',
+        privacyWork: profile.privacyWork || 'public',
+        privacySchool: profile.privacySchool || 'public',
+        privacyRelationship: profile.privacyRelationship || 'followers',
+        privacyLocation: profile.privacyLocation || 'public',
+        [field]: value,
+      });
+      setStatusMessage('Profile privacy updated.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to update privacy setting.');
+    }
+  };
+
+  const handleSupportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setSaving(true);
+    try {
+      await onSubmitSupport({
+        category: supportCategory,
+        subject: supportSubject,
+        message: supportMessage,
+      });
+      setStatusMessage('Support request submitted. Our team will review it shortly.');
+      setSupportSubject('');
+      setSupportMessage('');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to submit support request.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDownloadProjectZip = async () => {
+    if (!isProjectOwner || downloadingZip) return;
+    setDownloadingZip(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const idToken = await firebaseUser.getIdToken();
+      const resp = await fetch('/api/export/project-zip', {
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      if (!resp.ok) {
+        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errBody?.error || 'Failed to generate project ZIP.');
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'jn-connect-project.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      setStatusMessage('jn-connect-project.zip downloaded to your device Downloads folder.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to download project ZIP.');
+    } finally {
+      setDownloadingZip(false);
+    }
+  };
+
+  const sectionTitleMap: Record<SettingsSection, string> = {
+    menu: 'Settings',
+    account: 'Account Information',
+    password: hasPasswordProvider ? 'Change Password' : 'Create Account Password',
+    privacy: 'Privacy Settings',
+    notifications: 'Notification Settings',
+    security: 'Security Settings',
+    wallet_pin: 'Wallet PIN Settings',
+    blocked: 'Blocked Users',
+    help: 'Help & Support',
+    about: 'About JN CONNECT',
+  };
+
+  const renderFeedback = () => (
+    <>
+      {statusMessage && (
+        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+          {statusMessage}
+        </div>
+      )}
+      {errorMessage && (
+        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
+          {errorMessage}
+        </div>
+      )}
+    </>
+  );
+
+  return (
+    <div className="space-y-4 pb-24 lg:pb-10">
+      <div className="bg-white rounded-3xl border border-slate-200/85 overflow-hidden shadow-xs">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => (section === 'menu' ? onBackToProfile() : openSection('menu'))}
+            aria-label="Back"
+            className="min-h-[44px] min-w-[44px] -ml-2 rounded-xl hover:bg-slate-100 flex items-center justify-center text-slate-700 cursor-pointer"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <h1 className="font-display text-lg font-bold text-slate-900 truncate">
+            {sectionTitleMap[section]}
+          </h1>
+        </div>
+
+        {/* Main Settings Directory */}
+        {section === 'menu' && (
+          <>
+            <PWAInstallButton variant="card" className="mx-4 mt-4 mb-1" />
+            {isProjectOwner && (
+              <div className="mx-4 mt-3 mb-2 p-4 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-2.5">
+                {renderFeedback()}
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-emerald-950">
+                      Download Complete Project (.zip)
+                    </p>
+                    <p className="text-xs text-emerald-800 mt-0.5 leading-relaxed">
+                      Includes the full web app, server.ts, Firebase rules, GitHub Actions workflow, and native /android Kotlin project (without secret keys).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadProjectZip()}
+                  disabled={downloadingZip}
+                  className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {downloadingZip ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>{downloadingZip ? 'Preparing ZIP…' : 'Download jn-connect-project.zip'}</span>
+                </button>
+              </div>
+            )}
+            <div className="divide-y divide-slate-100">
+              <SettingsRow
+                icon={UserIcon}
+                title="Edit Profile"
+                subtitle="Name, username, bio, work, school, photos"
+                onClick={onEditProfile}
+              />
+              <SettingsRow
+                icon={Info}
+                title="Account Information"
+                subtitle={`@${profile.handle} · Wallet Acct ${accountNumber}`}
+                onClick={() => openSection('account')}
+              />
+              <SettingsRow
+                icon={KeyRound}
+                title="Change Password"
+                subtitle={hasPasswordProvider ? 'Update your sign-in password' : 'Set a password alongside Google Sign-In'}
+                onClick={() => openSection('password')}
+              />
+              <SettingsRow
+                icon={Lock}
+                title="Privacy Settings"
+                subtitle="Profile field visibility, DMs & phone lookup"
+                onClick={() => openSection('privacy')}
+              />
+              <SettingsRow
+                icon={Bell}
+                title="Notification Settings"
+                subtitle="Likes, comments, chat & payment alerts"
+                onClick={() => openSection('notifications')}
+              />
+              <SettingsRow
+                icon={Shield}
+                title="Security Settings"
+                subtitle="Verification, login alerts & payment confirmation"
+                onClick={() => openSection('security')}
+              />
+              <SettingsRow
+                icon={ShieldAlert}
+                title="Wallet PIN Settings"
+                subtitle={settings.pinSet ? '4-digit PIN active (hashed)' : 'Required before transfers & bill payments'}
+                onClick={() => openSection('wallet_pin')}
+              />
+              <SettingsRow
+                icon={UserX}
+                title="Blocked Users"
+                subtitle={`${blockedUsers.length} blocked account(s)`}
+                onClick={() => openSection('blocked')}
+              />
+              <SettingsRow
+                icon={HelpCircle}
+                title="Help and Support"
+                subtitle="FAQs, payment verification & support tickets"
+                onClick={() => openSection('help')}
+              />
+              <SettingsRow
+                icon={Info}
+                title="About JN CONNECT"
+                subtitle="Platform overview & payment architecture"
+                onClick={() => openSection('about')}
+              />
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                className="w-full px-5 py-4 flex items-center justify-between gap-3 hover:bg-rose-50 text-left cursor-pointer min-h-[60px]"
+              >
+                <div className="flex items-center gap-3.5 text-rose-600">
+                  <div className="w-10 h-10 rounded-xl bg-rose-50 flex items-center justify-center shrink-0">
+                    <LogOut className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold">Logout</p>
+                    <p className="text-xs text-rose-500">Sign out of this device</p>
+                  </div>
+                </div>
+              </button>
+            </div>
+          </>
+        )}
+
+        {/* 1. Account Information */}
+        {section === 'account' && (
+          <div className="p-5 sm:p-6 space-y-4">
+            {renderFeedback()}
+            <div className="space-y-3 text-sm">
+              <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
+                <span className="text-xs text-slate-500">Email</span>
+                <span className="font-medium text-slate-900 truncate">
+                  {account?.email || firebaseUser.email}
+                </span>
+              </div>
+              <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
+                <span className="text-xs text-slate-500">Username</span>
+                <span className="font-mono text-slate-900">@{profile.handle}</span>
+              </div>
+              <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
+                <span className="text-xs text-slate-500">JN Wallet Account No.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(accountNumber);
+                    setCopiedAcct(true);
+                    setTimeout(() => setCopiedAcct(false), 1600);
+                  }}
+                  className="inline-flex items-center gap-1.5 font-mono-num font-bold text-emerald-700 cursor-pointer"
+                >
+                  <span>{accountNumber}</span>
+                  {copiedAcct ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
+                <span className="text-xs text-slate-500">User ID</span>
+                <span className="font-mono text-xs text-slate-600 truncate max-w-[200px]">
+                  {profile.uid}
+                </span>
+              </div>
+            </div>
+
+            <form onSubmit={handleSavePhone} className="space-y-3 pt-2">
+              <label className="block text-xs font-semibold text-slate-700">
+                Phone Number (Private · Optional for Naira Transfers)
+              </label>
+              <input
+                type="tel"
+                value={phoneInput}
+                onChange={(e) => setPhoneInput(e.target.value)}
+                placeholder="e.g. 0803 123 4567"
+                maxLength={32}
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-900"
+              />
+              <button
+                type="submit"
+                disabled={saving}
+                className="w-full min-h-[44px] rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Save Phone Number</span>
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* 2. Change Password */}
+        {section === 'password' && (
+          <form onSubmit={handlePasswordSubmit} className="p-5 sm:p-6 space-y-4">
+            {renderFeedback()}
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {hasPasswordProvider
+                ? 'Verify your current password before setting a new password (minimum 8 characters).'
+                : 'Your account currently signs in via Google. Creating a password links an email/password credential to your existing account.'}
+            </p>
+
+            {hasPasswordProvider && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Current Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPasswords ? 'text' : 'password'}
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 pr-11 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPasswords((v) => !v)}
+                    aria-label="Toggle password visibility"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 cursor-pointer"
+                  >
+                    {showPasswords ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                New Password
+              </label>
+              <input
+                type={showPasswords ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="At least 8 characters"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Confirm New Password
+              </label>
+              <input
+                type={showPasswords ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+            >
+              {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{hasPasswordProvider ? 'Update Password' : 'Create & Link Password'}</span>
+            </button>
+          </form>
+        )}
+
+        {/* 3. Privacy Settings */}
+        {section === 'privacy' && (
+          <div className="p-5 sm:p-6 space-y-5">
+            {renderFeedback()}
+            <div>
+              <h2 className="text-xs font-semibold text-slate-500 mb-3">
+                Profile Field Visibility
+              </h2>
+              <div className="space-y-3">
+                {(
+                  [
+                    { key: 'privacyBio', label: 'Bio / About Me', value: profile.privacyBio || 'public' },
+                    { key: 'privacyWork', label: 'Work / Occupation', value: profile.privacyWork || 'public' },
+                    { key: 'privacySchool', label: 'College / School', value: profile.privacySchool || 'public' },
+                    {
+                      key: 'privacyRelationship',
+                      label: 'Relationship Status',
+                      value: profile.privacyRelationship || 'followers',
+                    },
+                    { key: 'privacyLocation', label: 'City / Location', value: profile.privacyLocation || 'public' },
+                  ] as const
+                ).map((item) => (
+                  <div
+                    key={item.key}
+                    className="flex items-center justify-between gap-3 py-2 border-b border-slate-100"
+                  >
+                    <span className="text-sm font-medium text-slate-800">{item.label}</span>
+                    <select
+                      value={item.value}
+                      onChange={(e) =>
+                        void handlePrivacyFieldChange(item.key, e.target.value as PrivacyLevel)
+                      }
+                      className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                    >
+                      <option value="public">Public</option>
+                      <option value="followers">Followers</option>
+                      <option value="only_me">Only Me</option>
+                    </select>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-3 pt-2">
+              <h2 className="text-xs font-semibold text-slate-500">Messaging & Discovery</h2>
+              <div className="flex items-center justify-between gap-3 py-2 border-b border-slate-100">
+                <div>
+                  <p className="text-sm font-medium text-slate-800">Allow Direct Messages From</p>
+                  <p className="text-xs text-slate-500">Choose who can initiate private chats</p>
+                </div>
+                <select
+                  value={settings.allowDmsFrom}
+                  onChange={(e) =>
+                    void onSaveSettings({
+                      allowDmsFrom: e.target.value as 'everyone' | 'followers',
+                    })
+                  }
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                >
+                  <option value="everyone">Everyone</option>
+                  <option value="followers">Followers Only</option>
+                </select>
+              </div>
+
+              <ToggleRow
+                label="Allow Payment Lookup by Phone Number"
+                description="Lets friends find your wallet via hashed phone match without exposing your number"
+                checked={settings.privacyPhoneLookup}
+                onChange={(v) => void handleToggleSetting('privacyPhoneLookup', v)}
+              />
+              <ToggleRow
+                label="Show Profile in Friend Discovery"
+                description="Include your profile card in suggested members"
+                checked={settings.profileDiscoverable}
+                onChange={(v) => void handleToggleSetting('profileDiscoverable', v)}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* 4. Notification Settings */}
+        {section === 'notifications' && (
+          <div className="p-5 sm:p-6 space-y-3">
+            {renderFeedback()}
+            <ToggleRow
+              label="Post Likes"
+              description="Notify when friends like your photos or reels"
+              checked={settings.notifyLikes}
+              onChange={(v) => void handleToggleSetting('notifyLikes', v)}
+            />
+            <ToggleRow
+              label="Comments & Replies"
+              description="Notify when someone comments on your posts"
+              checked={settings.notifyComments}
+              onChange={(v) => void handleToggleSetting('notifyComments', v)}
+            />
+            <ToggleRow
+              label="Private Messages"
+              description="Alert on new direct messages and chat payment cards"
+              checked={settings.notifyMessages}
+              onChange={(v) => void handleToggleSetting('notifyMessages', v)}
+            />
+            <ToggleRow
+              label="Wallet & Bill Receipts"
+              description="Alert on Naira transfers, airtime, data, and utility payments"
+              checked={settings.notifyPayments}
+              onChange={(v) => void handleToggleSetting('notifyPayments', v)}
+            />
+          </div>
+        )}
+
+        {/* 5. Security Settings */}
+        {section === 'security' && (
+          <div className="p-5 sm:p-6 space-y-4">
+            {renderFeedback()}
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Email Verification</span>
+                <span className="font-semibold text-emerald-700">
+                  {firebaseUser.emailVerified ? 'Verified' : 'Pending'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Wallet PIN Protection</span>
+                <span className="font-semibold text-slate-900">
+                  {settings.pinSet ? 'Enabled (scrypt salted hash)' : 'Not Set'}
+                </span>
+              </div>
+            </div>
+
+            <ToggleRow
+              label="Two-Step Confirmation Prompt"
+              description="Require explicit review summary before finalizing transfers or bills"
+              checked={settings.twoFactorPrompt}
+              onChange={(v) => void handleToggleSetting('twoFactorPrompt', v)}
+            />
+            <ToggleRow
+              label="Sign-In Security Alerts"
+              description="Track authentication changes on your account"
+              checked={settings.loginAlerts}
+              onChange={(v) => void handleToggleSetting('loginAlerts', v)}
+            />
+            <ToggleRow
+              label="Device Quick-Lock Preference"
+              description="Prompt PIN verification when switching into sensitive wallet actions"
+              checked={settings.biometricLock}
+              onChange={(v) => void handleToggleSetting('biometricLock', v)}
+            />
+
+            <button
+              type="button"
+              onClick={() => openSection('wallet_pin')}
+              className="w-full min-h-[44px] rounded-2xl bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+            >
+              Manage 4-Digit Wallet PIN
+            </button>
+          </div>
+        )}
+
+        {/* 6. Wallet PIN Settings */}
+        {section === 'wallet_pin' && (
+          <form onSubmit={handlePinSubmit} className="p-5 sm:p-6 space-y-4">
+            {renderFeedback()}
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Your 4-digit Wallet PIN authorizes transfers, withdrawals, airtime, data, electricity, and cable TV payments. PINs are hashed on the backend using salted <span className="font-mono">scrypt</span> and are never stored as plain text.
+            </p>
+
+            {settings.pinSet && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Current 4-Digit PIN
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  pattern="\d{4}"
+                  maxLength={4}
+                  required
+                  value={currentPin}
+                  onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-lg tracking-widest"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                {settings.pinSet ? 'New 4-Digit PIN' : 'Create 4-Digit PIN'}
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="\d{4}"
+                maxLength={4}
+                required
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="••••"
+                className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-lg tracking-widest"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Confirm 4-Digit PIN
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="\d{4}"
+                maxLength={4}
+                required
+                value={confirmPin}
+                onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="••••"
+                className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-lg tracking-widest"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+            >
+              {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{settings.pinSet ? 'Update Wallet PIN' : 'Create Wallet PIN'}</span>
+            </button>
+          </form>
+        )}
+
+        {/* 7. Blocked Users */}
+        {section === 'blocked' && (
+          <div className="p-5 sm:p-6 space-y-4">
+            {renderFeedback()}
+            {blockedUsers.length === 0 ? (
+              <div className="py-8 text-center">
+                <p className="text-sm font-semibold text-slate-800">No blocked users</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  You can block any member from their profile page to hide their posts and messages.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {blockedUsers.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="py-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Avatar src={entry.blockedAvatar} name={entry.blockedName} size="sm" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 truncate">
+                          {entry.blockedName}
+                        </p>
+                        <p className="text-xs text-slate-500 truncate">@{entry.blockedHandle}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onUnblockUser(entry.blockedUid)}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-800 cursor-pointer shrink-0"
+                    >
+                      Unblock
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 8. Help & Support */}
+        {section === 'help' && (
+          <div className="p-5 sm:p-6 space-y-5">
+            {renderFeedback()}
+            <div className="space-y-3 text-xs text-slate-600 leading-relaxed bg-slate-50 rounded-2xl p-4 border border-slate-200/80">
+              <p className="font-semibold text-slate-900">Frequently Asked Questions</p>
+              <p>
+                <span className="font-semibold text-slate-800">Verified Naira Wallet:</span> Every new wallet starts at ₦0.00. Wallet balances increase only after server-verified Paystack deposits or confirmed incoming JN transfers. Failed, pending, or cancelled transactions never alter your balance.
+              </p>
+              <p>
+                <span className="font-semibold text-slate-800">Video Uploads:</span> Select videos up to 100 MB directly from your iPhone or Android gallery using the + Create button.
+              </p>
+            </div>
+
+            <form onSubmit={handleSupportSubmit} className="space-y-3">
+              <p className="text-xs font-semibold text-slate-800">Send a Support Request</p>
+              <select
+                value={supportCategory}
+                onChange={(e) => setSupportCategory(e.target.value as SupportCategory)}
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+              >
+                <option value="Wallet & Payments">Wallet & Payments</option>
+                <option value="Account & Security">Account & Security</option>
+                <option value="Feed & Video">Feed & Video</option>
+                <option value="Other">Other</option>
+              </select>
+              <input
+                type="text"
+                required
+                minLength={3}
+                maxLength={100}
+                value={supportSubject}
+                onChange={(e) => setSupportSubject(e.target.value)}
+                placeholder="Subject"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+              />
+              <textarea
+                rows={3}
+                required
+                minLength={5}
+                maxLength={1000}
+                value={supportMessage}
+                onChange={(e) => setSupportMessage(e.target.value)}
+                placeholder="Describe what happened..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-sm resize-none"
+              />
+              <button
+                type="submit"
+                disabled={saving}
+                className="w-full min-h-[44px] rounded-2xl bg-slate-900 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Submit Support Request</span>
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* 9. About JN CONNECT */}
+        {section === 'about' && (
+          <div className="p-5 sm:p-6 space-y-4 text-sm text-slate-700 leading-relaxed">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">JN CONNECT</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Social Networking, Short Video Reels & Nigerian Naira Mobile Wallet
+              </p>
+            </div>
+            <p className="text-xs leading-relaxed">
+              JN CONNECT unifies community social posts, vertical mobile video reels, private direct messaging, and OPay-inspired Nigerian Naira (₦) peer transfers and bill payments on Android, iPhone, and desktop browsers.
+            </p>
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 text-xs space-y-1.5">
+              <p className="font-semibold text-slate-900">Payment Security & Provider Architecture</p>
+              <p className="text-slate-600">
+                JN CONNECT wallets start at ₦0.00 with zero simulated balances. Deposits require server-side Paystack verification, outgoing payments require Wallet PIN verification and sufficient available balance, and live bank payouts/bills use server-configured Paystack and VTpass credentials.
+              </p>
+            </div>
+            {isProjectOwner && (
+              <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-2.5">
+                {renderFeedback()}
+                <p className="text-xs font-bold text-emerald-950">Project Source Export</p>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadProjectZip()}
+                  disabled={downloadingZip}
+                  className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {downloadingZip ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>{downloadingZip ? 'Preparing ZIP…' : 'Download Complete Project ZIP'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SettingsRow({
+  icon: Icon,
+  title,
+  subtitle,
+  onClick,
+}: {
+  icon: typeof UserIcon;
+  title: string;
+  subtitle: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors text-left cursor-pointer min-h-[64px]"
+    >
+      <div className="flex items-center gap-3.5 min-w-0">
+        <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+          <Icon className="w-5 h-5" />
+        </div>
+        <div className="min-w-0">
+          <p className="text-sm font-semibold text-slate-900 truncate">{title}</p>
+          <p className="text-xs text-slate-500 truncate">{subtitle}</p>
+        </div>
+      </div>
+      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+    </button>
+  );
+}
+
+function ToggleRow({
+  label,
+  description,
+  checked,
+  onChange,
+}: {
+  label: string;
+  description: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-2 border-b border-slate-100 last:border-0">
+      <div className="min-w-0">
+        <p className="text-sm font-medium text-slate-900">{label}</p>
+        <p className="text-xs text-slate-500 mt-0.5">{description}</p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        onClick={() => onChange(!checked)}
+        className={`relative w-12 h-7 rounded-full transition-colors shrink-0 cursor-pointer ${
+          checked ? 'bg-emerald-600' : 'bg-slate-300'
+        }`}
+      >
+        <span
+          className={`absolute top-0.5 left-0.5 w-6 h-6 rounded-full bg-white shadow-xs transition-transform ${
+            checked ? 'translate-x-5' : 'translate-x-0'
+          }`}
+        />
+      </button>
+    </div>
+  );
+}

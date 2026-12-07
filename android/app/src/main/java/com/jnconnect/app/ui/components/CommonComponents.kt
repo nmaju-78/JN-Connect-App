@@ -1,0 +1,142 @@
+package com.jnconnect.app.ui.components
+
+import android.util.Base64
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.jnconnect.app.BuildConfig
+import com.jnconnect.app.ui.theme.CardWhite
+import com.jnconnect.app.ui.theme.Emerald50
+import com.jnconnect.app.ui.theme.Emerald600
+import com.jnconnect.app.ui.theme.Emerald700
+import com.jnconnect.app.ui.theme.Slate200
+import com.jnconnect.app.ui.theme.Slate900
+import com.jnconnect.app.util.Validation
+
+@Composable
+fun rememberImageModel(rawUrl: String?): Any? {
+    val clean = rawUrl?.trim().orEmpty()
+    return remember(clean) {
+        when {
+            clean.isBlank() -> null
+            clean.startsWith("data:image/") && clean.contains(";base64,") -> {
+                val b64 = clean.substringAfter(";base64,")
+                runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+            }
+            else -> Validation.resolveMediaUrl(clean, BuildConfig.API_BASE_URL)
+        }
+    }
+}
+
+@Composable
+fun UserAvatar(
+    avatarUrl: String?,
+    name: String,
+    size: Dp = 40.dp,
+    modifier: Modifier = Modifier
+) {
+    val model = rememberImageModel(avatarUrl)
+    val initials = name.trim().split(Regex("\\s+"))
+        .filter { it.isNotEmpty() }
+        .take(2)
+        .joinToString("") { it.first().uppercase() }
+        .ifBlank { "JN" }
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Emerald50),
+        contentAlignment = Alignment.Center
+    ) {
+        if (model != null) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(model)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = initials,
+                color = Emerald700,
+                fontWeight = FontWeight.Bold,
+                fontSize = (size.value * 0.36f).sp
+            )
+        }
+    }
+}
+
+@Composable
+fun JnCard(
+    modifier: Modifier = Modifier,
+    backgroundColor: Color = CardWhite,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = backgroundColor,
+        border = BorderStroke(1.dp, Slate200)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), content = content)
+    }
+}
+
+@Composable
+fun JnPrimaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    containerColor: Color = Emerald600
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = containerColor,
+            contentColor = Color.White,
+            disabledContainerColor = Slate200,
+            disabledContentColor = Slate900.copy(alpha = 0.45f)
+        ),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Text(text = text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+    }
+}

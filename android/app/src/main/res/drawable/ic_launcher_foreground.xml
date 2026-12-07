@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle safe-zone frame -->
+    <path
+        android:pathData="M24,24 L84,24 Q90,24 90,30 L90,78 Q90,84 84,84 L24,84 Q18,84 18,78 L18,30 Q18,24 24,24 Z"
+        android:strokeWidth="2.5"
+        android:strokeColor="#2EFFFFFF"
+        android:fillColor="#00000000" />
+    <!-- Emerald accent dot -->
+    <path
+        android:pathData="M78,34 m-4.5,0 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0"
+        android:fillColor="#34D399" />
+    <!-- Letter J -->
+    <path
+        android:pathData="M31,41 L46,41 M42,41 L42,61 C42,67 35,69 31,64"
+        android:strokeWidth="5.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeColor="#FFFFFF"
+        android:fillColor="#00000000" />
+    <!-- Letter N -->
+    <path
+        android:pathData="M56,66 L56,41 L73,66 L73,41"
+        android:strokeWidth="5.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeColor="#FFFFFF"
+        android:fillColor="#00000000" />
+</vector>

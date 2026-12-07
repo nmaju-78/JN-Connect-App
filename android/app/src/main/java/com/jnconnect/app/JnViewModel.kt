@@ -213,7 +213,35 @@ class JnViewModel(
 
     suspend fun signInWithGoogleToken(idToken: String) {
         repository.signInWithGoogleIdToken(idToken)
-    }
+    }suspend fun signUpWithEmail(
+    email: String,
+    password: String
+): FirebaseUser {
+    val result = auth.createUserWithEmailAndPassword(
+        email.trim(),
+        password
+    ).await()
+
+    return result.user
+        ?: throw IllegalStateException("Account creation failed.")
+}
+
+suspend fun signInWithEmail(
+    email: String,
+    password: String
+): FirebaseUser {
+    val result = auth.signInWithEmailAndPassword(
+        email.trim(),
+        password
+    ).await()
+
+    return result.user
+        ?: throw IllegalStateException("Login failed.")
+}
+
+suspend fun resetEmailPassword(email: String) {
+    auth.sendPasswordResetEmail(email.trim()).await()
+}
 
     fun signOut() {
         repository.signOut()

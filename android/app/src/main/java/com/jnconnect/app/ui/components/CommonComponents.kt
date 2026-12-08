@@ -23,6 +23,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -40,6 +42,60 @@ import com.jnconnect.app.ui.theme.Emerald700
 import com.jnconnect.app.ui.theme.Slate200
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.util.Validation
+
+@Composable
+fun JnOfficialLogo(
+    size: Dp = 96.dp,
+    modifier: Modifier = Modifier
+) {
+    val outerCorner = size * 0.22f
+    val innerInset = size * 0.125f
+    val innerCorner = size * 0.165f
+    val dotSize = size * 0.095f
+    val gradient = Brush.linearGradient(
+        colors = listOf(Emerald600, Emerald700, Slate900),
+        start = Offset.Zero,
+        end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)
+    )
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(outerCorner))
+            .background(gradient),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerInset)
+                .clip(RoundedCornerShape(innerCorner))
+                .background(Color.Transparent)
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(innerCorner),
+                color = Color.Transparent,
+                border = BorderStroke((size.value * 0.02f).coerceAtLeast(1.5f).dp, Color.White.copy(alpha = 0.20f))
+            ) {}
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = size * 0.10f, end = size * 0.10f)
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(Color(0xFF34D399))
+            )
+        }
+        Text(
+            text = "JN",
+            color = Color.White,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = (size.value * 0.37f).sp,
+            letterSpacing = (-1.5f).sp
+        )
+    }
+}
 
 @Composable
 fun rememberImageModel(rawUrl: String?): Any? {

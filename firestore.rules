@@ -9,7 +9,11 @@ service cloud.firestore {
 
     // --- Primitive Helpers ---
     function isSignedIn() {
-      return request.auth != null && request.auth.token.email_verified == true;
+      return request.auth != null && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'phone' ||
+        request.auth.token.firebase.sign_in_provider == 'password'
+      );
     }
 
     function isOwner(uid) {
@@ -51,7 +55,8 @@ service cloud.firestore {
         && data.uid == userId
         && data.uid == request.auth.uid
         && isValidId(data.uid)
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.email is string && data.email.size() <= 160
+        && (data.email.size() >= 3 || ('phone' in data && data.phone is string && data.phone.size() >= 7))
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
         && isValidHandle(data.handle)
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60

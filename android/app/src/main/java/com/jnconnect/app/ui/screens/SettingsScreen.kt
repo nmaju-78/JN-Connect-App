@@ -206,9 +206,39 @@ fun SettingsScreen(
                 SettingsSection.ACCOUNT -> {
                     item {
                         JnCard {
-                            InfoLine("Email", account?.email ?: firebaseUser.email.orEmpty())
+                            val displayEmail = (account?.email?.takeIf { it.isNotBlank() } ?: firebaseUser.email.orEmpty())
+                            val verifiedPhone = firebaseUser.phoneNumber.orEmpty()
+                            InfoLine("Email", displayEmail.ifBlank { "Not added (Phone Auth account)" })
+                            if (displayEmail.isNotBlank()) {
+                                InfoLine(
+                                    "Email Status",
+                                    if (firebaseUser.isEmailVerified) "Verified" else "Pending verification"
+                                )
+                            }
+                            if (verifiedPhone.isNotBlank()) {
+                                InfoLine("Verified Phone", "$verifiedPhone (SMS OTP)")
+                            }
                             InfoLine("Username", "@${profile.handle}")
                             InfoLine("Wallet Account No.", acctNum)
+                            if (displayEmail.isNotBlank() && !firebaseUser.isEmailVerified) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true; errorMsg = null; statusMsg = null
+                                            runCatching { repository.sendEmailVerificationLink() }
+                                                .onSuccess { statusMsg = "Verification email sent to $displayEmail." }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    enabled = !busy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Send Email Verification Link", fontSize = 12.sp)
+                                }
+                            }
                             Spacer(modifier = Modifier.height(10.dp))
                             OutlinedTextField(
                                 value = phoneInput,

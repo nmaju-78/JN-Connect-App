@@ -1,12 +1,25 @@
 package com.jnconnect.app.data
 
+import android.app.Activity
 import android.content.Context
 import android.net.Uri
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.EmailAuthProvider
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.PhoneAuthCredential
+import com.google.firebase.auth.PhoneAuthOptions
+import com.google.firebase.auth.PhoneAuthProvider
+import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.ListenerRegistration
+import java.util.concurrent.TimeUnit
 import com.jnconnect.app.model.BlockedUser
 import com.jnconnect.app.model.Conversation
 import com.jnconnect.app.model.DirectMessage
@@ -51,6 +64,92 @@ class JnRepository(
         return result.user ?: throw IllegalStateException("Google Sign-In failed.")
     }
 
+    suspend fun registerWithEmail(emailRaw: String, password: String): FirebaseUser {
+        val email = emailRaw.trim()
+        Validation.validateEmail(email)?.let { throw IllegalArgumentException(it) }
+        Validation.validatePassword(password)?.let { throw IllegalArgumentException(it) }
+        val result = auth.createUserWithEmailAndPassword(email, password).await()
+        val user = result.user ?: throw IllegalStateException("Could not create account.")
+        runCatching { user.sendEmailVerification().await() }
+        return user
+    }
+
+    suspend fun signInWithEmail(emailRaw: String, password: String): FirebaseUser {
+        val email = emailRaw.trim()
+        Validation.validateEmail(email)?.let { throw IllegalArgumentException(it) }
+        if (password.isBlank()) throw IllegalArgumentException("Enter your password.")
+        val result = auth.signInWithEmailAndPassword(email, password).await()
+        return result.user ?: throw IllegalStateException("Email sign-in failed.")
+    }
+
+    suspend fun sendPasswordResetEmail(emailRaw: String) {
+        val email = emailRaw.trim()
+        Validation.validateEmail(email)?.let { throw IllegalArgumentException(it) }
+        auth.sendPasswordResetEmail(email).await()
+    }
+
+    suspend fun sendEmailVerificationLink() {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in first.")
+        user.sendEmailVerification().await()
+    }
+
+    fun sendPhoneVerificationCode(
+        activity: Activity,
+        e164Phone: String,
+        resendToken: PhoneAuthProvider.ForceResendingToken?,
+        callbacks: PhoneAuthProvider.OnVerificationStateChangedCallbacks
+    ) {
+        val builder = PhoneAuthOptions.newBuilder(auth)
+            .setPhoneNumber(e164Phone)
+            .setTimeout(60L, TimeUnit.SECONDS)
+            .setActivity(activity)
+            .setCallbacks(callbacks)
+        if (resendToken != null) {
+            builder.setForceResendingToken(resendToken)
+        }
+        PhoneAuthProvider.verifyPhoneNumber(builder.build())
+    }
+
+    suspend fun signInWithPhoneCredential(credential: PhoneAuthCredential): FirebaseUser {
+        val result = auth.signInWithCredential(credential).await()
+        return result.user ?: throw IllegalStateException("Phone verification sign-in failed.")
+    }
+
+    suspend fun verifyPhoneOtp(verificationId: String, smsCode: String): FirebaseUser {
+        val cleanCode = smsCode.trim().filter { it.isDigit() }
+        if (cleanCode.length != 6) {
+            throw IllegalArgumentException("Enter the 6-digit OTP code sent via SMS.")
+        }
+        val credential = PhoneAuthProvider.getCredential(verificationId, cleanCode)
+        return signInWithPhoneCredential(credential)
+    }
+
+    fun mapAuthError(err: Throwable): String {
+        return when (err) {
+            is IllegalArgumentException -> err.message ?: "Check your details and try again."
+            is FirebaseNetworkException -> "Network connection error. Please check your internet and try again."
+            is FirebaseTooManyRequestsException -> "Too many verification attempts. Please wait a few minutes before trying again."
+            is FirebaseAuthUserCollisionException -> "An account with these details already exists. Try logging in instead."
+            is FirebaseAuthWeakPasswordException -> "Password is too weak. Use at least 8 characters with letters and numbers."
+            is FirebaseAuthInvalidUserException -> "No JN CONNECT account was found with these details."
+            is FirebaseAuthInvalidCredentialsException -> when (err.errorCode) {
+                "ERROR_INVALID_VERIFICATION_CODE" -> "Incorrect OTP code. Check the SMS code and try again."
+                "ERROR_SESSION_EXPIRED" -> "This OTP code has expired. Tap Resend OTP for a fresh code."
+                "ERROR_INVALID_PHONE_NUMBER" -> "Enter a valid mobile phone number with country code."
+                "ERROR_INVALID_EMAIL" -> "Enter a valid email address."
+                else -> "Incorrect email, password, or verification code."
+            }
+            is FirebaseAuthException -> when (err.errorCode) {
+                "ERROR_OPERATION_NOT_ALLOWED" -> "This sign-in method needs to be enabled in Firebase Console."
+                "ERROR_INVALID_VERIFICATION_CODE" -> "Incorrect OTP code. Check the SMS code and try again."
+                "ERROR_SESSION_EXPIRED" -> "This OTP code has expired. Tap Resend OTP for a fresh code."
+                "ERROR_QUOTA_EXCEEDED" -> "SMS verification limit reached temporarily. Please try again later."
+                else -> err.localizedMessage ?: "Authentication failed. Please try again."
+            }
+            else -> err.localizedMessage ?: "Authentication failed. Please try again."
+        }
+    }
+
     fun signOut() {
         auth.signOut()
     }
@@ -71,6 +170,13 @@ class JnRepository(
         avatarUrl: String,
         phoneRaw: String
     ) {
+        val existingProfileSnap = db.collection("publicProfiles").document(user.uid).get().await()
+        val existingWalletSnap = db.collection("wallets").document(user.uid).get().await()
+        if (existingProfileSnap.exists() && existingWalletSnap.exists()) {
+            // Existing user already has a profile and wallet — preserve their account and data
+            return
+        }
+
         val handle = Validation.sanitizeHandle(handleRaw)
         Validation.validateHandle(handle)?.let { throw IllegalArgumentException(it) }
         val displayName = displayNameRaw.trim()
@@ -81,8 +187,20 @@ class JnRepository(
             throw IllegalStateException("This @handle is already taken. Choose another one.")
         }
 
+        if (user.displayName.isNullOrBlank()) {
+            runCatching {
+                val updates = UserProfileChangeRequest.Builder()
+                    .setDisplayName(displayName)
+                    .build()
+                user.updateProfile(updates).await()
+            }
+        }
+
         val acctNum = Validation.deriveAccountNumber(user.uid)
-        val cleanPhone = phoneRaw.trim().take(Validation.PHONE_MAX)
+        val verifiedPhone = user.phoneNumber?.trim().orEmpty()
+        val cleanPhone = (if (verifiedPhone.isNotBlank()) verifiedPhone else phoneRaw.trim())
+            .take(Validation.PHONE_MAX)
+        val cleanEmail = (user.email ?: "").trim().take(160)
         val now = FieldValue.serverTimestamp()
         val batch = db.batch()
 
@@ -95,83 +213,91 @@ class JnRepository(
             )
         )
 
-        batch.set(
-            db.collection("users").document(user.uid),
-            mapOf(
-                "uid" to user.uid,
-                "email" to (user.email ?: ""),
-                "phone" to cleanPhone,
-                "handle" to handle,
-                "displayName" to displayName,
-                "createdAt" to now,
-                "updatedAt" to now
+        if (!db.collection("users").document(user.uid).get().await().exists()) {
+            batch.set(
+                db.collection("users").document(user.uid),
+                mapOf(
+                    "uid" to user.uid,
+                    "email" to cleanEmail,
+                    "phone" to cleanPhone,
+                    "handle" to handle,
+                    "displayName" to displayName,
+                    "createdAt" to now,
+                    "updatedAt" to now
+                )
             )
-        )
+        }
 
-        batch.set(
-            db.collection("publicProfiles").document(user.uid),
-            mapOf(
-                "uid" to user.uid,
-                "handle" to handle,
-                "displayName" to displayName,
-                "bio" to bioRaw.trim().take(Validation.BIO_MAX),
-                "work" to "",
-                "school" to "",
-                "relationshipStatus" to "",
-                "avatarUrl" to avatarUrl,
-                "coverUrl" to "",
-                "location" to locationRaw.trim().take(Validation.LOCATION_MAX),
-                "accountNumber" to acctNum,
-                "privacyBio" to "public",
-                "privacyWork" to "public",
-                "privacySchool" to "public",
-                "privacyRelationship" to "followers",
-                "privacyLocation" to "public",
-                "isPublic" to true,
-                "followersCount" to 0L,
-                "followingCount" to 0L,
-                "postsCount" to 0L,
-                "createdAt" to now,
-                "updatedAt" to now
+        if (!existingProfileSnap.exists()) {
+            batch.set(
+                db.collection("publicProfiles").document(user.uid),
+                mapOf(
+                    "uid" to user.uid,
+                    "handle" to handle,
+                    "displayName" to displayName,
+                    "bio" to bioRaw.trim().take(Validation.BIO_MAX),
+                    "work" to "",
+                    "school" to "",
+                    "relationshipStatus" to "",
+                    "avatarUrl" to avatarUrl,
+                    "coverUrl" to "",
+                    "location" to locationRaw.trim().take(Validation.LOCATION_MAX),
+                    "accountNumber" to acctNum,
+                    "privacyBio" to "public",
+                    "privacyWork" to "public",
+                    "privacySchool" to "public",
+                    "privacyRelationship" to "followers",
+                    "privacyLocation" to "public",
+                    "isPublic" to true,
+                    "followersCount" to 0L,
+                    "followingCount" to 0L,
+                    "postsCount" to 0L,
+                    "createdAt" to now,
+                    "updatedAt" to now
+                )
             )
-        )
+        }
 
-        // New user wallets ALWAYS start at ₦0.00 (no demo/starting credit)
-        batch.set(
-            db.collection("wallets").document(user.uid),
-            mapOf(
-                "uid" to user.uid,
-                "balance" to 0.0,
-                "currency" to "NGN",
-                "totalSent" to 0.0,
-                "totalReceived" to 0.0,
-                "lastTxId" to "init",
-                "createdAt" to now,
-                "updatedAt" to now
+        // New user wallets ALWAYS start at ₦0.00 (no demo/starting credit); existing wallets are never overwritten
+        if (!existingWalletSnap.exists()) {
+            batch.set(
+                db.collection("wallets").document(user.uid),
+                mapOf(
+                    "uid" to user.uid,
+                    "balance" to 0.0,
+                    "currency" to "NGN",
+                    "totalSent" to 0.0,
+                    "totalReceived" to 0.0,
+                    "lastTxId" to "init",
+                    "createdAt" to now,
+                    "updatedAt" to now
+                )
             )
-        )
+        }
 
-        batch.set(
-            db.collection("userSettings").document(user.uid),
-            mapOf(
-                "uid" to user.uid,
-                "notifyLikes" to true,
-                "notifyComments" to true,
-                "notifyMessages" to true,
-                "notifyPayments" to true,
-                "twoFactorPrompt" to false,
-                "loginAlerts" to true,
-                "biometricLock" to false,
-                "profileDiscoverable" to true,
-                "allowDmsFrom" to "everyone",
-                "privacyPhoneLookup" to true,
-                "pinHash" to "",
-                "pinSet" to false,
-                "pinUpdatedAt" to "",
-                "createdAt" to now,
-                "updatedAt" to now
+        if (!db.collection("userSettings").document(user.uid).get().await().exists()) {
+            batch.set(
+                db.collection("userSettings").document(user.uid),
+                mapOf(
+                    "uid" to user.uid,
+                    "notifyLikes" to true,
+                    "notifyComments" to true,
+                    "notifyMessages" to true,
+                    "notifyPayments" to true,
+                    "twoFactorPrompt" to false,
+                    "loginAlerts" to true,
+                    "biometricLock" to false,
+                    "profileDiscoverable" to true,
+                    "allowDmsFrom" to "everyone",
+                    "privacyPhoneLookup" to true,
+                    "pinHash" to "",
+                    "pinSet" to false,
+                    "pinUpdatedAt" to "",
+                    "createdAt" to now,
+                    "updatedAt" to now
+                )
             )
-        )
+        }
 
         val dirData = mapOf(
             "uid" to user.uid,

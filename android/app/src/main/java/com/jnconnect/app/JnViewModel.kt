@@ -1,10 +1,14 @@
 package com.jnconnect.app
 
+import android.app.Activity
 import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.FirebaseException
 import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.PhoneAuthCredential
+import com.google.firebase.auth.PhoneAuthProvider
 import com.jnconnect.app.data.JnRepository
 import com.jnconnect.app.model.AppTab
 import com.jnconnect.app.model.BlockedUser
@@ -20,6 +24,7 @@ import com.jnconnect.app.model.UserSettings
 import com.jnconnect.app.model.Wallet
 import com.jnconnect.app.model.WalletTransaction
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,7 +52,12 @@ data class JnUiState(
     val selectedChatTarget: PublicProfile? = null,
     val pendingPaystackRef: String? = null,
     val globalSoundOn: Boolean = false,
-    val authError: String? = null
+    val authError: String? = null,
+    val authInfo: String? = null,
+    val authBusy: Boolean = false,
+    val phoneE164Pending: String = "",
+    val phoneVerificationId: String? = null,
+    val phoneCooldownSeconds: Int = 0
 )
 
 class JnViewModel(
@@ -58,6 +68,8 @@ class JnViewModel(
     val state: StateFlow<JnUiState> = _state.asStateFlow()
 
     private var userJobs: List<Job> = emptyList()
+    private var cooldownJob: Job? = null
+    private var phoneResendToken: PhoneAuthProvider.ForceResendingToken? = null
 
     init {
         viewModelScope.launch {
@@ -89,7 +101,20 @@ class JnViewModel(
                         )
                     }
                 } else {
-                    _state.update { it.copy(authReady = true, firebaseUser = user, loadingProfile = true, authError = null) }
+                    _state.update {
+                        it.copy(
+                            authReady = true,
+                            firebaseUser = user,
+                            loadingProfile = true,
+                            authError = null,
+                            authInfo = null,
+                            authBusy = false,
+                            phoneVerificationId = null,
+                            phoneE164Pending = ""
+                        )
+                    }
+                    cooldownJob?.cancel()
+                    phoneResendToken = null
                     attachUserStreams(user.uid)
                 }
             }
@@ -97,10 +122,22 @@ class JnViewModel(
     }
 
     private fun attachUserStreams(uid: String) {
+        var profileLoaded = false
+        var walletLoaded = false
+        var settingsLoaded = false
+
+        fun updateLoadedFlag() {
+            if (profileLoaded && walletLoaded && settingsLoaded) {
+                _state.update { it.copy(loadingProfile = false) }
+            }
+        }
+
         userJobs = listOf(
             viewModelScope.launch {
                 repository.observeProfile(uid).collect { prof ->
-                    _state.update { it.copy(profile = prof, loadingProfile = false) }
+                    profileLoaded = true
+                    _state.update { it.copy(profile = prof) }
+                    updateLoadedFlag()
                 }
             },
             viewModelScope.launch {
@@ -110,7 +147,9 @@ class JnViewModel(
             },
             viewModelScope.launch {
                 repository.observeWallet(uid).collect { wallet ->
+                    walletLoaded = true
                     _state.update { it.copy(wallet = wallet) }
+                    updateLoadedFlag()
                     val txs = _state.value.transactions
                     if (wallet != null && txs.isNotEmpty()) {
                         repository.resetUnverifiedLegacyWalletIfNeeded(uid, wallet, txs)
@@ -119,7 +158,9 @@ class JnViewModel(
             },
             viewModelScope.launch {
                 repository.observeSettings(uid).collect { settings ->
+                    settingsLoaded = true
                     _state.update { it.copy(settings = settings) }
+                    updateLoadedFlag()
                 }
             },
             viewModelScope.launch {
@@ -208,42 +249,184 @@ class JnViewModel(
     }
 
     fun setAuthError(msg: String?) {
-        _state.update { it.copy(authError = msg) }
+        _state.update { it.copy(authError = msg, authInfo = null) }
+    }
+
+    fun clearAuthFeedback() {
+        _state.update { it.copy(authError = null, authInfo = null) }
+    }
+
+    private fun startOtpCooldown(seconds: Int = 60) {
+        cooldownJob?.cancel()
+        cooldownJob = viewModelScope.launch {
+            var remaining = seconds
+            while (remaining >= 0) {
+                _state.update { it.copy(phoneCooldownSeconds = remaining) }
+                if (remaining == 0) break
+                delay(1000L)
+                remaining--
+            }
+        }
+    }
+
+    fun startPhoneVerification(activity: Activity, e164Phone: String, isResend: Boolean = false) {
+        if (_state.value.authBusy) return
+        if (isResend && _state.value.phoneCooldownSeconds > 0) return
+
+        _state.update {
+            it.copy(
+                authBusy = true,
+                authError = null,
+                authInfo = null,
+                phoneE164Pending = e164Phone
+            )
+        }
+
+        val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+            override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+                viewModelScope.launch {
+                    _state.update { it.copy(authBusy = true, authError = null, authInfo = "Phone verified automatically...") }
+                    runCatching { repository.signInWithPhoneCredential(credential) }
+                        .onFailure { err ->
+                            _state.update {
+                                it.copy(authBusy = false, authError = repository.mapAuthError(err))
+                            }
+                        }
+                }
+            }
+
+            override fun onVerificationFailed(e: FirebaseException) {
+                _state.update {
+                    it.copy(
+                        authBusy = false,
+                        authError = repository.mapAuthError(e)
+                    )
+                }
+            }
+
+            override fun onCodeSent(
+                verificationId: String,
+                token: PhoneAuthProvider.ForceResendingToken
+            ) {
+                phoneResendToken = token
+                _state.update {
+                    it.copy(
+                        authBusy = false,
+                        authError = null,
+                        authInfo = "6-digit OTP code sent to $e164Phone.",
+                        phoneVerificationId = verificationId,
+                        phoneE164Pending = e164Phone
+                    )
+                }
+                startOtpCooldown(60)
+            }
+        }
+
+        runCatching {
+            repository.sendPhoneVerificationCode(
+                activity = activity,
+                e164Phone = e164Phone,
+                resendToken = if (isResend) phoneResendToken else null,
+                callbacks = callbacks
+            )
+        }.onFailure { err ->
+            _state.update {
+                it.copy(authBusy = false, authError = repository.mapAuthError(err))
+            }
+        }
+    }
+
+    fun submitPhoneOtp(smsCode: String) {
+        val verificationId = _state.value.phoneVerificationId
+        if (verificationId.isNullOrBlank()) {
+            _state.update { it.copy(authError = "Request a new OTP verification code first.") }
+            return
+        }
+        if (_state.value.authBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(authBusy = true, authError = null, authInfo = null) }
+            runCatching { repository.verifyPhoneOtp(verificationId, smsCode) }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(authBusy = false, authError = repository.mapAuthError(err))
+                    }
+                }
+        }
+    }
+
+    fun resetPhoneVerification() {
+        cooldownJob?.cancel()
+        phoneResendToken = null
+        _state.update {
+            it.copy(
+                authBusy = false,
+                authError = null,
+                authInfo = null,
+                phoneVerificationId = null,
+                phoneE164Pending = "",
+                phoneCooldownSeconds = 0
+            )
+        }
+    }
+
+    fun registerWithEmail(email: String, password: String, confirmPassword: String) {
+        if (_state.value.authBusy) return
+        if (password != confirmPassword) {
+            _state.update { it.copy(authError = "Passwords do not match.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(authBusy = true, authError = null, authInfo = null) }
+            runCatching { repository.registerWithEmail(email, password) }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(authBusy = false, authError = repository.mapAuthError(err))
+                    }
+                }
+        }
+    }
+
+    fun signInWithEmail(email: String, password: String) {
+        if (_state.value.authBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(authBusy = true, authError = null, authInfo = null) }
+            runCatching { repository.signInWithEmail(email, password) }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(authBusy = false, authError = repository.mapAuthError(err))
+                    }
+                }
+        }
+    }
+
+    fun sendPasswordReset(email: String) {
+        if (_state.value.authBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(authBusy = true, authError = null, authInfo = null) }
+            runCatching { repository.sendPasswordResetEmail(email) }
+                .onSuccess {
+                    _state.update {
+                        it.copy(
+                            authBusy = false,
+                            authInfo = "Password reset link sent to ${email.trim()}. Check your inbox or spam folder."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(authBusy = false, authError = repository.mapAuthError(err))
+                    }
+                }
+        }
     }
 
     suspend fun signInWithGoogleToken(idToken: String) {
         repository.signInWithGoogleIdToken(idToken)
-    }suspend fun signUpWithEmail(
-    email: String,
-    password: String
-): FirebaseUser {
-    val result = auth.createUserWithEmailAndPassword(
-        email.trim(),
-        password
-    ).await()
-
-    return result.user
-        ?: throw IllegalStateException("Account creation failed.")
-}
-
-suspend fun signInWithEmail(
-    email: String,
-    password: String
-): FirebaseUser {
-    val result = auth.signInWithEmailAndPassword(
-        email.trim(),
-        password
-    ).await()
-
-    return result.user
-        ?: throw IllegalStateException("Login failed.")
-}
-
-suspend fun resetEmailPassword(email: String) {
-    auth.sendPasswordResetEmail(email.trim()).await()
-}
+    }
 
     fun signOut() {
+        cooldownJob?.cancel()
+        phoneResendToken = null
         repository.signOut()
     }
 

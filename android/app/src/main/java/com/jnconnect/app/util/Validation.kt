@@ -74,6 +74,70 @@ object Validation {
         return null
     }
 
+    data class CountryDialCode(
+        val code: String,
+        val name: String,
+        val dialCode: String,
+        val flag: String
+    )
+
+    val SUPPORTED_COUNTRIES = listOf(
+        CountryDialCode("NG", "Nigeria", "+234", "🇳🇬"),
+        CountryDialCode("GH", "Ghana", "+233", "🇬🇭"),
+        CountryDialCode("KE", "Kenya", "+254", "🇰🇪"),
+        CountryDialCode("ZA", "South Africa", "+27", "🇿🇦"),
+        CountryDialCode("GB", "United Kingdom", "+44", "🇬🇧"),
+        CountryDialCode("US", "United States / Canada", "+1", "🇺🇸"),
+        CountryDialCode("IN", "India", "+91", "🇮🇳"),
+        CountryDialCode("DE", "Germany", "+49", "🇩🇪")
+    )
+
+    private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
+
+    fun validateEmail(rawEmail: String): String? {
+        val clean = rawEmail.trim()
+        if (clean.isEmpty()) return "Enter your email address."
+        if (clean.length > 160 || !EMAIL_REGEX.matches(clean)) {
+            return "Enter a valid email address (for example, name@example.com)."
+        }
+        return null
+    }
+
+    fun validatePassword(password: String): String? {
+        if (password.length < 8) return "Password must be at least 8 characters."
+        if (password.length > 128) return "Password is too long."
+        if (!password.any { it.isLetter() } || !password.any { it.isDigit() }) {
+            return "Password must include at least one letter and one number."
+        }
+        return null
+    }
+
+    fun formatToE164(dialCode: String, rawLocalPhone: String): String? {
+        val dialDigits = dialCode.replace(Regex("\\D"), "")
+        if (dialDigits.isEmpty()) return null
+        var digits = rawLocalPhone.trim().replace(Regex("\\D"), "")
+        if (digits.isEmpty()) return null
+
+        if (rawLocalPhone.trim().startsWith("+") && digits.startsWith(dialDigits)) {
+            digits = digits.removePrefix(dialDigits)
+        } else if (digits.startsWith(dialDigits) && digits.length >= dialDigits.length + 7) {
+            digits = digits.removePrefix(dialDigits)
+        }
+
+        if (dialCode in setOf("+234", "+233", "+254", "+27", "+44") && digits.startsWith("0")) {
+            digits = digits.drop(1)
+        }
+
+        if (dialCode == "+234") {
+            if (digits.length != 10) return null
+        } else {
+            val totalLen = dialDigits.length + digits.length
+            if (digits.length < 6 || totalLen !in 8..15) return null
+        }
+
+        return "+$dialDigits$digits"
+    }
+
     fun normalizeNigerianPhone(raw: String): String? {
         val digits = raw.replace(Regex("\\D"), "")
         return when {

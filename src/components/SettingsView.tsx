@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
@@ -115,6 +115,18 @@ export function SettingsView({
   // Project source ZIP export (owner only)
   const isProjectOwner = firebaseUser.email?.toLowerCase() === 'nmaju78@gmail.com';
   const [downloadingZip, setDownloadingZip] = useState(false);
+  const [zipBlob, setZipBlob] = useState<Blob | null>(null);
+  const [zipBlobUrl, setZipBlobUrl] = useState<string | null>(null);
+  const [directDownloadUrl, setDirectDownloadUrl] = useState<string | null>(null);
+  const downloadIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (zipBlobUrl) {
+        URL.revokeObjectURL(zipBlobUrl);
+      }
+    };
+  }, [zipBlobUrl]);
 
   const accountNumber = profile.accountNumber || deriveAccountNumber(profile.uid);
 
@@ -258,6 +270,40 @@ export function SettingsView({
     }
   };
 
+  const triggerHiddenIframeDownload = (url: string) => {
+    if (downloadIframeRef.current) {
+      downloadIframeRef.current.src = url;
+    }
+  };
+
+  const handleShareOrSaveZip = async () => {
+    if (!zipBlob) return;
+    setErrorMessage(null);
+    try {
+      const zipFile = new File([zipBlob], 'jn-connect-project.zip', { type: 'application/zip' });
+      if (typeof navigator.share === 'function' && navigator.canShare?.({ files: [zipFile] })) {
+        await navigator.share({
+          title: 'jn-connect-project.zip',
+          files: [zipFile],
+        });
+        setStatusMessage('ZIP shared/saved successfully.');
+        return;
+      }
+      if (zipBlobUrl) {
+        const link = document.createElement('a');
+        link.href = zipBlobUrl;
+        link.download = 'jn-connect-project.zip';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setStatusMessage('Triggered download of jn-connect-project.zip.');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save ZIP file.');
+    }
+  };
+
   const handleDownloadProjectZip = async () => {
     if (!isProjectOwner || downloadingZip) return;
     setDownloadingZip(true);
@@ -265,25 +311,55 @@ export function SettingsView({
     setStatusMessage(null);
     try {
       const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch('/api/export/project-zip', {
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-        },
-      });
-      if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+      const [zipResp, ticketResp] = await Promise.all([
+        fetch('/api/export/project-zip', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        }),
+        fetch('/api/export/project-zip-ticket', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}` },
+        }),
+      ]);
+
+      if (!zipResp.ok) {
+        const errBody = (await zipResp.json().catch(() => null)) as { error?: string } | null;
         throw new Error(errBody?.error || 'Failed to generate project ZIP.');
       }
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
+
+      const contentType = zipResp.headers.get('content-type') || '';
+      if (!contentType.includes('zip') && !contentType.includes('octet-stream')) {
+        throw new Error('Unexpected response received instead of ZIP archive.');
+      }
+
+      const blob = await zipResp.blob();
+      if (zipBlobUrl) {
+        URL.revokeObjectURL(zipBlobUrl);
+      }
+      const nextBlobUrl = URL.createObjectURL(blob);
+      setZipBlob(blob);
+      setZipBlobUrl(nextBlobUrl);
+
+      let ticketUrl: string | null = null;
+      if (ticketResp.ok) {
+        const ticketData = (await ticketResp.json().catch(() => null)) as { downloadPath?: string } | null;
+        if (ticketData?.downloadPath) {
+          ticketUrl = new URL(ticketData.downloadPath, window.location.origin).toString();
+          setDirectDownloadUrl(ticketUrl);
+        }
+      }
+
+      // Same-document anchor download (never target=_blank so Android PWA won't reopen the app)
       const link = document.createElement('a');
-      link.href = url;
+      link.href = nextBlobUrl;
       link.download = 'jn-connect-project.zip';
       document.body.appendChild(link);
       link.click();
       link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
-      setStatusMessage('jn-connect-project.zip downloaded to your device Downloads folder.');
+
+      const sizeMb = (blob.size / (1024 * 1024)).toFixed(2);
+      setStatusMessage(
+        `jn-connect-project.zip ready (${sizeMb} MB). Check your Downloads folder, or use "Save / Share ZIP to Phone Files" below.`
+      );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to download project ZIP.');
     } finally {
@@ -366,6 +442,26 @@ export function SettingsView({
                   )}
                   <span>{downloadingZip ? 'Preparing ZIP…' : 'Download jn-connect-project.zip'}</span>
                 </button>
+                {zipBlob && (
+                  <button
+                    type="button"
+                    onClick={() => void handleShareOrSaveZip()}
+                    className="w-full min-h-[44px] rounded-xl bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100/60 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Save / Share ZIP to Phone Files</span>
+                  </button>
+                )}
+                {directDownloadUrl && (
+                  <button
+                    type="button"
+                    onClick={() => triggerHiddenIframeDownload(directDownloadUrl)}
+                    className="w-full min-h-[40px] rounded-xl bg-emerald-100/80 text-emerald-900 hover:bg-emerald-200/70 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Alternative Direct Download (No New Tab)</span>
+                  </button>
+                )}
               </div>
             )}
             <div className="divide-y divide-slate-100">
@@ -950,11 +1046,36 @@ export function SettingsView({
                   )}
                   <span>{downloadingZip ? 'Preparing ZIP…' : 'Download Complete Project ZIP'}</span>
                 </button>
+                {zipBlob && (
+                  <button
+                    type="button"
+                    onClick={() => void handleShareOrSaveZip()}
+                    className="w-full min-h-[44px] rounded-xl bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100/60 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Save / Share ZIP to Phone Files</span>
+                  </button>
+                )}
+                {directDownloadUrl && (
+                  <button
+                    type="button"
+                    onClick={() => triggerHiddenIframeDownload(directDownloadUrl)}
+                    className="w-full min-h-[40px] rounded-xl bg-emerald-100/80 text-emerald-900 hover:bg-emerald-200/70 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Alternative Direct Download (No New Tab)</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
         )}
       </div>
+      <iframe
+        ref={downloadIframeRef}
+        title="Project ZIP download frame"
+        className="hidden"
+      />
     </div>
   );
 }

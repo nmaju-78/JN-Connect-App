@@ -33,7 +33,10 @@ class MainActivity : ComponentActivity() {
                 JnConnectRoot(
                     viewModel = viewModel,
                     signingIn = signingIn,
-                    onGoogleSignInClick = { startGoogleSignIn() }
+                    onGoogleSignInClick = { startGoogleSignIn() },
+                    onSendPhoneOtp = { e164Phone, isResend ->
+                        viewModel.startPhoneVerification(this@MainActivity, e164Phone, isResend)
+                    }
                 )
             }
         }

@@ -28,4 +28,23 @@ class ValidationTest {
         assertNotNull(Validation.validateAmount(6000.0, 5000.0))
         assertNull(Validation.validateAmount(1500.0, 5000.0))
     }
+
+    @Test
+    fun formatToE164_supportsNigeriaDefaultAndOtherCountries() {
+        assertEquals("+2348031234567", Validation.formatToE164("+234", "0803 123 4567"))
+        assertEquals("+2348031234567", Validation.formatToE164("+234", "8031234567"))
+        assertEquals("+2348031234567", Validation.formatToE164("+234", "+2348031234567"))
+        assertEquals("+447911123456", Validation.formatToE164("+44", "07911 123456"))
+        assertEquals("+14155552671", Validation.formatToE164("+1", "415 555 2671"))
+        assertNull(Validation.formatToE164("+234", "12345"))
+    }
+
+    @Test
+    fun validateEmailAndPassword_rejectWeakOrInvalidInputs() {
+        assertNull(Validation.validateEmail("member@jnconnect.app"))
+        assertNotNull(Validation.validateEmail("not-an-email"))
+        assertNull(Validation.validatePassword("Connect2026"))
+        assertNotNull(Validation.validatePassword("short1"))
+        assertNotNull(Validation.validatePassword("onlyletters"))
+    }
 }

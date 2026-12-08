@@ -29,6 +29,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,8 +48,9 @@ import com.jnconnect.app.model.AppTab
 import com.jnconnect.app.model.Post
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.ui.components.UserAvatar
-import com.jnconnect.app.ui.screens.AuthWelcomeScreen
+import com.jnconnect.app.ui.screens.AuthPortalScreen
 import com.jnconnect.app.ui.screens.CommentsBottomSheet
+import com.jnconnect.app.ui.screens.JnOpeningLogoScreen
 import com.jnconnect.app.ui.screens.ComposeBottomSheet
 import com.jnconnect.app.ui.screens.FeedScreen
 import com.jnconnect.app.ui.screens.MessagesScreen
@@ -67,13 +69,15 @@ import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.ui.theme.SurfaceBg
 import com.jnconnect.app.util.Validation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
 fun JnConnectRoot(
     viewModel: JnViewModel,
     signingIn: Boolean,
-    onGoogleSignInClick: () -> Unit
+    onGoogleSignInClick: () -> Unit,
+    onSendPhoneOtp: (e164Phone: String, isResend: Boolean) -> Unit
 ) {
     val state by viewModel.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -85,30 +89,50 @@ fun JnConnectRoot(
     var walletInitialRecipient by remember { mutableStateOf<PublicProfile?>(null) }
     var settingsSection by remember { mutableStateOf(SettingsSection.MENU) }
     var openProfileEditor by remember { mutableStateOf(false) }
+    var splashCompleted by remember { mutableStateOf(false) }
 
-    if (!state.authReady || (state.firebaseUser != null && state.loadingProfile)) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(SurfaceBg),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator(color = Emerald600)
-                Spacer(modifier = Modifier.height(12.dp))
-                Text("Loading JN CONNECT...", fontWeight = FontWeight.SemiBold, color = Slate500)
-            }
+    val firebaseUser = state.firebaseUser
+    LaunchedEffect(state.authReady, firebaseUser?.uid) {
+        if (state.authReady && firebaseUser == null) {
+            splashCompleted = false
+            delay(1000L)
+            splashCompleted = true
+        } else if (firebaseUser != null) {
+            splashCompleted = true
         }
+    }
+
+    if (!state.authReady || (firebaseUser != null && state.loadingProfile)) {
+        JnOpeningLogoScreen(
+            showSpinner = firebaseUser != null,
+            statusLabel = if (firebaseUser != null) "Signing into your JN CONNECT account..." else null
+        )
         return
     }
 
-    val firebaseUser = state.firebaseUser
     if (firebaseUser == null) {
-        AuthWelcomeScreen(
-            authError = state.authError,
-            signingIn = signingIn,
-            onGoogleSignInClick = onGoogleSignInClick
-        )
+        if (!splashCompleted) {
+            JnOpeningLogoScreen()
+        } else {
+            AuthPortalScreen(
+                authError = state.authError,
+                authInfo = state.authInfo,
+                authBusy = state.authBusy,
+                googleSigningIn = signingIn,
+                phoneE164Pending = state.phoneE164Pending,
+                phoneVerificationId = state.phoneVerificationId,
+                phoneCooldownSeconds = state.phoneCooldownSeconds,
+                onGoogleSignInClick = onGoogleSignInClick,
+                onSendPhoneOtp = onSendPhoneOtp,
+                onVerifyPhoneOtp = { code -> viewModel.submitPhoneOtp(code) },
+                onResetPhoneOtp = { viewModel.resetPhoneVerification() },
+                onRegisterWithEmail = { email, pw, confirm -> viewModel.registerWithEmail(email, pw, confirm) },
+                onSignInWithEmail = { email, pw -> viewModel.signInWithEmail(email, pw) },
+                onSendPasswordReset = { email -> viewModel.sendPasswordReset(email) },
+                onSetLocalError = { msg -> viewModel.setAuthError(msg) },
+                onClearFeedback = { viewModel.clearAuthFeedback() }
+            )
+        }
         return
     }
 

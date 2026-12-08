@@ -3,15 +3,19 @@ package com.jnconnect.app.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -20,16 +24,28 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -40,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,11 +64,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.firebase.auth.FirebaseUser
 import com.jnconnect.app.data.JnRepository
 import com.jnconnect.app.ui.components.JnCard
+import com.jnconnect.app.ui.components.JnOfficialLogo
 import com.jnconnect.app.ui.components.JnPrimaryButton
 import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.ui.theme.Emerald50
@@ -59,7 +81,7 @@ import com.jnconnect.app.ui.theme.Emerald600
 import com.jnconnect.app.ui.theme.Emerald700
 import com.jnconnect.app.ui.theme.Rose50
 import com.jnconnect.app.ui.theme.Rose600
-import com.jnconnect.app.ui.theme.Slate100
+import com.jnconnect.app.ui.theme.Slate200
 import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate700
 import com.jnconnect.app.ui.theme.Slate900
@@ -67,80 +89,184 @@ import com.jnconnect.app.ui.theme.SurfaceBg
 import com.jnconnect.app.util.Validation
 import kotlinx.coroutines.launch
 
+private enum class AuthScreenMode {
+    REGISTER_MENU,
+    LOGIN_MENU,
+    PHONE_AUTH,
+    EMAIL_REGISTER,
+    EMAIL_LOGIN,
+    FORGOT_PASSWORD
+}
+
 @Composable
-fun AuthWelcomeScreen(
-    authError: String?,
-    signingIn: Boolean,
-    onGoogleSignInClick: () -> Unit
+fun JnOpeningLogoScreen(
+    showSpinner: Boolean = false,
+    statusLabel: String? = null
 ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SurfaceBg)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 24.dp)
+        ) {
+            JnOfficialLogo(size = 112.dp)
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                text = "JN CONNECT",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 26.sp,
+                letterSpacing = 1.sp,
+                color = Slate900
+            )
+            if (showSpinner || !statusLabel.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(18.dp))
+                if (showSpinner) {
+                    CircularProgressIndicator(
+                        color = Emerald600,
+                        modifier = Modifier.size(26.dp),
+                        strokeWidth = 2.5.dp
+                    )
+                }
+                if (!statusLabel.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = statusLabel,
+                        fontSize = 13.sp,
+                        color = Slate500,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AuthPortalScreen(
+    authError: String?,
+    authInfo: String?,
+    authBusy: Boolean,
+    googleSigningIn: Boolean,
+    phoneE164Pending: String,
+    phoneVerificationId: String?,
+    phoneCooldownSeconds: Int,
+    onGoogleSignInClick: () -> Unit,
+    onSendPhoneOtp: (e164Phone: String, isResend: Boolean) -> Unit,
+    onVerifyPhoneOtp: (smsCode: String) -> Unit,
+    onResetPhoneOtp: () -> Unit,
+    onRegisterWithEmail: (email: String, password: String, confirmPassword: String) -> Unit,
+    onSignInWithEmail: (email: String, password: String) -> Unit,
+    onSendPasswordReset: (email: String) -> Unit,
+    onSetLocalError: (String?) -> Unit,
+    onClearFeedback: () -> Unit
+) {
+    var mode by rememberSaveable { mutableStateOf(AuthScreenMode.REGISTER_MENU) }
+    var isLoginPhoneFlow by rememberSaveable { mutableStateOf(false) }
+
+    // Phone auth inputs
+    var selectedCountryIndex by rememberSaveable { mutableStateOf(0) }
+    var countryDropdownOpen by remember { mutableStateOf(false) }
+    var localPhoneInput by rememberSaveable { mutableStateOf("") }
+    var otpCodeInput by rememberSaveable { mutableStateOf("") }
+
+    // Email auth inputs
+    var emailInput by rememberSaveable { mutableStateOf("") }
+    var passwordInput by rememberSaveable { mutableStateOf("") }
+    var confirmPasswordInput by rememberSaveable { mutableStateOf("") }
+    var showPassword by rememberSaveable { mutableStateOf(false) }
+    var showConfirmPassword by rememberSaveable { mutableStateOf(false) }
+
+    val selectedCountry = Validation.SUPPORTED_COUNTRIES.getOrElse(selectedCountryIndex) {
+        Validation.SUPPORTED_COUNTRIES.first()
+    }
+    val busy = authBusy || googleSigningIn
+
+    fun navigateTo(next: AuthScreenMode) {
+        onClearFeedback()
+        if (next != AuthScreenMode.PHONE_AUTH && !phoneVerificationId.isNullOrBlank()) {
+            onResetPhoneOtp()
+        }
+        otpCodeInput = ""
+        mode = next
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(SurfaceBg)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        verticalArrangement = Arrangement.Center
+            .padding(horizontal = 20.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        JnOfficialLogo(size = 64.dp)
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "JN CONNECT",
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 20.sp,
+            color = Slate900
+        )
+
+        Spacer(modifier = Modifier.height(20.dp))
+
         JnCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "JN CONNECT",
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 22.sp,
-                    color = Slate900
-                )
-                Text(
-                    text = "Social · Reels · Pay",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = Slate500
-                )
+            if (mode != AuthScreenMode.REGISTER_MENU && mode != AuthScreenMode.LOGIN_MENU) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = {
+                            if (mode == AuthScreenMode.PHONE_AUTH && !phoneVerificationId.isNullOrBlank()) {
+                                otpCodeInput = ""
+                                onResetPhoneOtp()
+                            } else if (mode == AuthScreenMode.FORGOT_PASSWORD) {
+                                navigateTo(AuthScreenMode.EMAIL_LOGIN)
+                            } else if (mode == AuthScreenMode.EMAIL_LOGIN || (mode == AuthScreenMode.PHONE_AUTH && isLoginPhoneFlow)) {
+                                navigateTo(AuthScreenMode.LOGIN_MENU)
+                            } else {
+                                navigateTo(AuthScreenMode.REGISTER_MENU)
+                            }
+                        },
+                        enabled = !busy,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = Slate900
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = when (mode) {
+                            AuthScreenMode.PHONE_AUTH -> when {
+                                !phoneVerificationId.isNullOrBlank() -> "Verify OTP Code"
+                                isLoginPhoneFlow -> "Log In With Phone Number"
+                                else -> "Create Account With Phone Number"
+                            }
+                            AuthScreenMode.EMAIL_REGISTER -> "Create Account With Email"
+                            AuthScreenMode.EMAIL_LOGIN -> "Log In With Email"
+                            AuthScreenMode.FORGOT_PASSWORD -> "Reset Password"
+                            else -> ""
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                        color = Slate900
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
             }
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Text(
-                text = "Your social feed, video reels, and Naira wallet in one place.",
-                fontSize = 24.sp,
-                lineHeight = 30.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = Slate900
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = "Sign in with your Google account to sync your existing JN CONNECT profile, reels, messages, and wallet.",
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                color = Slate700
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            FeatureHighlight(
-                icon = Icons.Default.PhoneAndroid,
-                title = "Moments & Friend Feed",
-                subtitle = "Post updates, upload photos, follow friends, and join live threads."
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            FeatureHighlight(
-                icon = Icons.Default.Movie,
-                title = "Full-Screen Vertical Reels",
-                subtitle = "Smooth video playback with single-active-audio scroll control."
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            FeatureHighlight(
-                icon = Icons.Default.AccountBalanceWallet,
-                title = "JN Naira Wallet (₦0.00 Default)",
-                subtitle = "Starts at ₦0.00 with verified Paystack deposits, transfers, airtime, data & bills."
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
 
             if (!authError.isNullOrBlank()) {
                 Surface(
@@ -152,28 +278,511 @@ fun AuthWelcomeScreen(
                         text = authError,
                         color = Rose600,
                         fontSize = 12.sp,
+                        lineHeight = 17.sp,
                         modifier = Modifier.padding(12.dp)
                     )
                 }
                 Spacer(modifier = Modifier.height(12.dp))
             }
 
-            JnPrimaryButton(
-                text = if (signingIn) "Connecting Account..." else "Continue with Google",
-                enabled = !signingIn,
-                onClick = onGoogleSignInClick
-            )
-            Spacer(modifier = Modifier.height(10.dp))
+            if (!authInfo.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Emerald50,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = authInfo,
+                        color = Emerald700,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            when (mode) {
+                AuthScreenMode.REGISTER_MENU -> {
+                    Text(
+                        text = "CREATE ACCOUNT WITH",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.8.sp,
+                        color = Slate900,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    AuthMethodButton(
+                        text = "Create Account With Phone Number",
+                        icon = Icons.Default.Phone,
+                        isPrimary = true,
+                        enabled = !busy,
+                        onClick = {
+                            isLoginPhoneFlow = false
+                            navigateTo(AuthScreenMode.PHONE_AUTH)
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    AuthMethodButton(
+                        text = "Create Account With Email",
+                        icon = Icons.Default.Email,
+                        isPrimary = false,
+                        enabled = !busy,
+                        onClick = { navigateTo(AuthScreenMode.EMAIL_REGISTER) }
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    AuthMethodButton(
+                        text = if (googleSigningIn) "Connecting Google..." else "Create Account With Google",
+                        icon = Icons.Default.AccountCircle,
+                        isPrimary = false,
+                        enabled = !busy,
+                        onClick = onGoogleSignInClick
+                    )
+
+                    Spacer(modifier = Modifier.height(18.dp))
+                    HorizontalDivider(color = Slate200)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) { navigateTo(AuthScreenMode.LOGIN_MENU) }
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Already have an account? ",
+                            fontSize = 14.sp,
+                            color = Slate700
+                        )
+                        Text(
+                            text = "Log In",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Emerald600
+                        )
+                    }
+                }
+
+                AuthScreenMode.LOGIN_MENU -> {
+                    Text(
+                        text = "LOG IN TO JN CONNECT",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.8.sp,
+                        color = Slate900,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    AuthMethodButton(
+                        text = "Log In With Phone Number",
+                        icon = Icons.Default.Phone,
+                        isPrimary = true,
+                        enabled = !busy,
+                        onClick = {
+                            isLoginPhoneFlow = true
+                            navigateTo(AuthScreenMode.PHONE_AUTH)
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    AuthMethodButton(
+                        text = "Log In With Email",
+                        icon = Icons.Default.Email,
+                        isPrimary = false,
+                        enabled = !busy,
+                        onClick = { navigateTo(AuthScreenMode.EMAIL_LOGIN) }
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    AuthMethodButton(
+                        text = if (googleSigningIn) "Signing In With Google..." else "Log In With Google",
+                        icon = Icons.Default.AccountCircle,
+                        isPrimary = false,
+                        enabled = !busy,
+                        onClick = onGoogleSignInClick
+                    )
+
+                    Spacer(modifier = Modifier.height(18.dp))
+                    HorizontalDivider(color = Slate200)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) { navigateTo(AuthScreenMode.REGISTER_MENU) }
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "New to JN CONNECT? ",
+                            fontSize = 14.sp,
+                            color = Slate700
+                        )
+                        Text(
+                            text = "Create Account",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Emerald600
+                        )
+                    }
+                }
+
+                AuthScreenMode.PHONE_AUTH -> {
+                    if (phoneVerificationId.isNullOrBlank()) {
+                        Text(
+                            text = if (isLoginPhoneFlow) {
+                                "Enter your registered phone number to receive a 6-digit SMS login code."
+                            } else {
+                                "Enter your mobile number to verify via Firebase SMS OTP."
+                            },
+                            fontSize = 13.sp,
+                            color = Slate700,
+                            lineHeight = 18.sp
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box {
+                                OutlinedButton(
+                                    onClick = { countryDropdownOpen = true },
+                                    enabled = !busy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.heightIn(min = 54.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp)
+                                ) {
+                                    Text(
+                                        text = "${selectedCountry.flag} ${selectedCountry.dialCode}",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        color = Slate900
+                                    )
+                                    Icon(
+                                        Icons.Default.ArrowDropDown,
+                                        contentDescription = "Select country code",
+                                        tint = Slate700
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = countryDropdownOpen,
+                                    onDismissRequest = { countryDropdownOpen = false }
+                                ) {
+                                    Validation.SUPPORTED_COUNTRIES.forEachIndexed { idx, country ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text("${country.flag} ${country.name} (${country.dialCode})")
+                                            },
+                                            onClick = {
+                                                selectedCountryIndex = idx
+                                                countryDropdownOpen = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            OutlinedTextField(
+                                value = localPhoneInput,
+                                onValueChange = { raw ->
+                                    localPhoneInput = raw.filter { it.isDigit() || it == '+' || it == ' ' }.take(18)
+                                },
+                                label = { Text("Phone Number") },
+                                placeholder = {
+                                    Text(if (selectedCountry.dialCode == "+234") "0803 123 4567" else "Phone number")
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                singleLine = true,
+                                enabled = !busy,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        JnPrimaryButton(
+                            text = if (authBusy) "Sending OTP..." else "Send OTP Code",
+                            enabled = !busy && localPhoneInput.isNotBlank(),
+                            onClick = {
+                                val formatted = Validation.formatToE164(selectedCountry.dialCode, localPhoneInput)
+                                if (formatted == null) {
+                                    onSetLocalError(
+                                        if (selectedCountry.dialCode == "+234") {
+                                            "Enter a valid 10- or 11-digit Nigerian phone number (e.g. 08031234567)."
+                                        } else {
+                                            "Enter a valid mobile phone number for ${selectedCountry.name}."
+                                        }
+                                    )
+                                } else {
+                                    onSendPhoneOtp(formatted, false)
+                                }
+                            }
+                        )
+                    } else {
+                        Text(
+                            text = "Enter the 6-digit SMS code sent to $phoneE164Pending",
+                            fontSize = 13.sp,
+                            color = Slate700,
+                            lineHeight = 18.sp
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        OutlinedTextField(
+                            value = otpCodeInput,
+                            onValueChange = { raw ->
+                                otpCodeInput = raw.filter { it.isDigit() }.take(6)
+                            },
+                            label = { Text("6-Digit OTP Code") },
+                            placeholder = { Text("123456") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            singleLine = true,
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        JnPrimaryButton(
+                            text = if (authBusy) "Verifying OTP..." else "Verify OTP & Continue",
+                            enabled = !busy && otpCodeInput.length == 6,
+                            onClick = { onVerifyPhoneOtp(otpCodeInput) }
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    otpCodeInput = ""
+                                    onResetPhoneOtp()
+                                },
+                                enabled = !busy
+                            ) {
+                                Text("Change Number", color = Slate700, fontSize = 12.sp)
+                            }
+
+                            TextButton(
+                                onClick = {
+                                    if (phoneE164Pending.isNotBlank()) {
+                                        onSendPhoneOtp(phoneE164Pending, true)
+                                    }
+                                },
+                                enabled = !busy && phoneCooldownSeconds == 0
+                            ) {
+                                Text(
+                                    text = if (phoneCooldownSeconds > 0) {
+                                        "Resend OTP (${phoneCooldownSeconds}s)"
+                                    } else {
+                                        "Resend OTP"
+                                    },
+                                    color = if (phoneCooldownSeconds == 0) Emerald600 else Slate500,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                AuthScreenMode.EMAIL_REGISTER -> {
+                    OutlinedTextField(
+                        value = emailInput,
+                        onValueChange = { emailInput = it.take(160) },
+                        label = { Text("Email Address") },
+                        placeholder = { Text("you@example.com") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it.take(128) },
+                        label = { Text("Password") },
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = "Toggle password visibility"
+                                )
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = confirmPasswordInput,
+                        onValueChange = { confirmPasswordInput = it.take(128) },
+                        label = { Text("Confirm Password") },
+                        visualTransformation = if (showConfirmPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showConfirmPassword = !showConfirmPassword }) {
+                                Icon(
+                                    if (showConfirmPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = "Toggle confirm password visibility"
+                                )
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Use at least 8 characters with both letters and numbers.",
+                        fontSize = 11.sp,
+                        color = Slate500
+                    )
+
+                    Spacer(modifier = Modifier.height(16.dp))
+                    JnPrimaryButton(
+                        text = if (authBusy) "Creating Account..." else "Create Account",
+                        enabled = !busy,
+                        onClick = {
+                            onRegisterWithEmail(emailInput, passwordInput, confirmPasswordInput)
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) { navigateTo(AuthScreenMode.EMAIL_LOGIN) }
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text("Already have an account? ", fontSize = 13.sp, color = Slate700)
+                        Text("Log In", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Emerald600)
+                    }
+                }
+
+                AuthScreenMode.EMAIL_LOGIN -> {
+                    OutlinedTextField(
+                        value = emailInput,
+                        onValueChange = { emailInput = it.take(160) },
+                        label = { Text("Email Address") },
+                        placeholder = { Text("you@example.com") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it.take(128) },
+                        label = { Text("Password") },
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = "Toggle password visibility"
+                                )
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                        TextButton(
+                            onClick = { navigateTo(AuthScreenMode.FORGOT_PASSWORD) },
+                            enabled = !busy
+                        ) {
+                            Text("Forgot Password?", color = Emerald600, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    JnPrimaryButton(
+                        text = if (authBusy) "Logging In..." else "Log In",
+                        enabled = !busy,
+                        onClick = { onSignInWithEmail(emailInput, passwordInput) }
+                    )
+                }
+
+                AuthScreenMode.FORGOT_PASSWORD -> {
+                    Text(
+                        text = "Enter the email address for your JN CONNECT account and we will send you a Firebase password reset link.",
+                        fontSize = 13.sp,
+                        color = Slate700,
+                        lineHeight = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedTextField(
+                        value = emailInput,
+                        onValueChange = { emailInput = it.take(160) },
+                        label = { Text("Account Email Address") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(16.dp))
+                    JnPrimaryButton(
+                        text = if (authBusy) "Sending Reset Email..." else "Send Password Reset Email",
+                        enabled = !busy,
+                        onClick = { onSendPasswordReset(emailInput) }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.Lock, contentDescription = null, tint = Slate500, modifier = Modifier.size(14.dp))
+                Icon(Icons.Default.Lock, contentDescription = null, tint = Slate500, modifier = Modifier.size(13.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Synced with your JN CONNECT account",
-                    fontSize = 12.sp,
+                    text = "Protected by Firebase Authentication",
+                    fontSize = 11.sp,
                     color = Slate500
                 )
             }
@@ -182,20 +791,51 @@ fun AuthWelcomeScreen(
 }
 
 @Composable
-private fun FeatureHighlight(icon: ImageVector, title: String, subtitle: String) {
-    Row(verticalAlignment = Alignment.Top) {
-        Box(
+private fun AuthMethodButton(
+    text: String,
+    icon: ImageVector,
+    isPrimary: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    if (isPrimary) {
+        Button(
+            onClick = onClick,
+            enabled = enabled,
             modifier = Modifier
-                .size(40.dp)
-                .background(Emerald50, RoundedCornerShape(12.dp)),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .heightIn(min = 52.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Emerald600,
+                contentColor = Color.White,
+                disabledContainerColor = Slate200,
+                disabledContentColor = Slate500
+            ),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(text = text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, Slate200),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = Color.White,
+                contentColor = Slate900
+            ),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
         ) {
             Icon(icon, contentDescription = null, tint = Emerald700, modifier = Modifier.size(20.dp))
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        Column {
-            Text(text = title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Slate900)
-            Text(text = subtitle, fontSize = 12.sp, color = Slate500)
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(text = text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
         }
     }
 }
@@ -208,17 +848,23 @@ fun ProfileSetupScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val verifiedPhone = user.phoneNumber?.trim().orEmpty()
+    val verifiedEmail = user.email?.trim().orEmpty()
+
     val defaultHandle = remember(user.uid) {
-        Validation.sanitizeHandle((user.displayName ?: user.email?.substringBefore("@") ?: "member").replace(" ", "_"))
-            .let { if (it.length >= 3) it else "jn_member" }
+        val seed = user.displayName
+            ?: verifiedEmail.substringBefore("@").takeIf { it.isNotBlank() }
+            ?: verifiedPhone.takeLast(6).takeIf { it.isNotBlank() }?.let { "jn_$it" }
+            ?: "member"
+        Validation.sanitizeHandle(seed.replace(" ", "_")).let { if (it.length >= 3) it else "jn_member" }
     }
 
-    var displayName by remember { mutableStateOf(user.displayName ?: "") }
-    var handle by remember { mutableStateOf(defaultHandle) }
+    var displayName by remember(user.uid) { mutableStateOf(user.displayName ?: "") }
+    var handle by remember(user.uid) { mutableStateOf(defaultHandle) }
     var location by remember { mutableStateOf("") }
-    var phone by remember { mutableStateOf("") }
+    var phone by remember(user.uid) { mutableStateOf(verifiedPhone) }
     var bio by remember { mutableStateOf("") }
-    var avatarUrl by remember { mutableStateOf(user.photoUrl?.toString() ?: "") }
+    var avatarUrl by remember(user.uid) { mutableStateOf(user.photoUrl?.toString() ?: "") }
     var handleAvailable by remember { mutableStateOf<Boolean?>(null) }
     var checkingHandle by remember { mutableStateOf(false) }
     var uploadingAvatar by remember { mutableStateOf(false) }
@@ -257,12 +903,54 @@ fun ProfileSetupScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(text = "Step 2 of 2 · Create Profile", fontSize = 12.sp, color = Emerald700, fontWeight = FontWeight.SemiBold)
-                    Text(text = "Set up your JN CONNECT ID", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Slate900)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Step 2 of 2 · Complete Profile",
+                        fontSize = 12.sp,
+                        color = Emerald700,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Set up your JN CONNECT ID",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Slate900
+                    )
                 }
                 TextButton(onClick = onSignOut) {
-                    Text("Switch", color = Slate500, fontSize = 12.sp)
+                    Text("Switch Account", color = Slate500, fontSize = 12.sp)
+                }
+            }
+
+            if (verifiedPhone.isNotBlank() || verifiedEmail.isNotBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Emerald50,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.VerifiedUser,
+                            contentDescription = null,
+                            tint = Emerald700,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                verifiedPhone.isNotBlank() -> "Verified phone: $verifiedPhone"
+                                user.isEmailVerified -> "Verified email: $verifiedEmail"
+                                else -> "Account email: $verifiedEmail"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Emerald700
+                        )
+                    }
                 }
             }
 
@@ -338,8 +1026,11 @@ fun ProfileSetupScreen(
             Spacer(modifier = Modifier.height(10.dp))
             OutlinedTextField(
                 value = phone,
-                onValueChange = { phone = it.take(Validation.PHONE_MAX) },
-                label = { Text("Phone (Private, Optional)") },
+                onValueChange = { if (verifiedPhone.isBlank()) phone = it.take(Validation.PHONE_MAX) },
+                label = {
+                    Text(if (verifiedPhone.isNotBlank()) "Verified Phone Number" else "Phone (Private, Optional)")
+                },
+                readOnly = verifiedPhone.isNotBlank(),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp)

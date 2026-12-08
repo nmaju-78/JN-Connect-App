@@ -124,6 +124,8 @@ interface ProcessedWalletResponse {
 interface AuthenticatedUser {
   uid: string;
   email: string;
+  emailVerified: boolean;
+  phoneNumber: string;
   idToken: string;
 }
 
@@ -318,11 +320,29 @@ async function verifyFirebaseAuth(authHeader: string | undefined): Promise<Authe
     );
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
-      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        phoneNumber?: string;
+        providerUserInfo?: Array<{ providerId?: string }>;
+      }>;
     };
     const user = data.users?.[0];
-    if (!user?.localId || !user.emailVerified) return null;
-    return { uid: user.localId, email: user.email || '', idToken };
+    if (!user?.localId) return null;
+    const hasVerifiedEmail = Boolean(user.emailVerified);
+    const hasVerifiedPhone = Boolean(user.phoneNumber && user.phoneNumber.trim().length >= 7);
+    const hasPasswordProvider = Boolean(
+      user.providerUserInfo?.some((p) => p.providerId === 'password')
+    );
+    if (!hasVerifiedEmail && !hasVerifiedPhone && !hasPasswordProvider) return null;
+    return {
+      uid: user.localId,
+      email: user.email || '',
+      emailVerified: hasVerifiedEmail,
+      phoneNumber: user.phoneNumber || '',
+      idToken,
+    };
   } catch {
     return null;
   }
@@ -1702,7 +1722,7 @@ async function startServer() {
   function shouldSkipZipEntry(fullPath: string, name: string, isDir: boolean): boolean {
     if (path.resolve(fullPath) === UPLOAD_DIR) return true;
     if (isDir) {
-      if (ZIP_EXCLUDED_DIRS.has(name)) return true;
+      if (ZIP_EXCLUDED_DIRS.has(name) || name === 'aistudio') return true;
       if (/^(pk|sk)_(live|test)_/i.test(name)) return true;
       return false;
     }
@@ -1819,15 +1839,68 @@ async function startServer() {
     return Buffer.concat([...localParts, centralDir, eocd]);
   }
 
-  app.get('/api/export/project-zip', async (req: Request, res: Response) => {
+  const exportZipTickets = new Map<string, { expiresAt: number; usesLeft: number }>();
+
+  function cleanupExpiredExportTickets() {
+    const now = Date.now();
+    for (const [token, info] of exportZipTickets.entries()) {
+      if (info.expiresAt <= now || info.usesLeft <= 0) {
+        exportZipTickets.delete(token);
+      }
+    }
+  }
+
+  app.post('/api/export/project-zip-ticket', async (req: Request, res: Response) => {
     const auth = await verifyFirebaseAuth(req.headers.authorization);
     if (!auth) {
       res.status(401).json({ error: 'Authentication required to export project source.' });
       return;
     }
-    if (auth.email.toLowerCase() !== PROJECT_OWNER_EMAIL) {
+    if (!auth.emailVerified || auth.email.toLowerCase() !== PROJECT_OWNER_EMAIL) {
       res.status(403).json({ error: 'Only the project owner account can download the source ZIP.' });
       return;
+    }
+
+    cleanupExpiredExportTickets();
+    const ticket = crypto.randomBytes(32).toString('hex');
+    exportZipTickets.set(ticket, {
+      expiresAt: Date.now() + 2 * 60 * 1000,
+      usesLeft: 3,
+    });
+
+    res.status(200).json({
+      ok: true,
+      downloadPath: `/api/export/project-zip?ticket=${encodeURIComponent(ticket)}`,
+    });
+  });
+
+  async function handleExportProjectZip(req: Request, res: Response) {
+    cleanupExpiredExportTickets();
+    const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+
+    if (rawTicket) {
+      const entry = exportZipTickets.get(rawTicket);
+      if (!entry || entry.expiresAt <= Date.now() || entry.usesLeft <= 0) {
+        exportZipTickets.delete(rawTicket);
+        res.status(401).json({ error: 'Download link expired. Tap Download again inside Settings.' });
+        return;
+      }
+      if (req.method === 'GET') {
+        entry.usesLeft -= 1;
+        if (entry.usesLeft <= 0) {
+          exportZipTickets.delete(rawTicket);
+        }
+      }
+    } else {
+      const auth = await verifyFirebaseAuth(req.headers.authorization);
+      if (!auth) {
+        res.status(401).json({ error: 'Authentication required to export project source.' });
+        return;
+      }
+      if (!auth.emailVerified || auth.email.toLowerCase() !== PROJECT_OWNER_EMAIL) {
+        res.status(403).json({ error: 'Only the project owner account can download the source ZIP.' });
+        return;
+      }
     }
 
     try {
@@ -1839,12 +1912,25 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="jn-connect-project.zip"');
       res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');
+      if (req.method === 'HEAD') {
+        res.status(200).end();
+        return;
+      }
       res.status(200).send(zipBuffer);
     } catch (err) {
       console.error('Project ZIP export failed:', err);
       res.status(500).json({ error: 'Unable to prepare project ZIP export.' });
     }
+  }
+
+  app.head('/api/export/project-zip', (req: Request, res: Response) => {
+    void handleExportProjectZip(req, res);
+  });
+
+  app.get('/api/export/project-zip', (req: Request, res: Response) => {
+    void handleExportProjectZip(req, res);
   });
 
   // Always return JSON errors for /api routes

@@ -54,3 +54,4 @@ steps:
     with:
       name: jn-connect-release-aab
       path: app/build/outputs/bundle/release/*.aab
+      

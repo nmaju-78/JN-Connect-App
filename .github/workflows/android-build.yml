@@ -52,4 +52,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: jn-connect-release-aab
-          path: android/app/build/outputs/bundle/releas
+          path: android/app/build/outputs/bundle/releas/*.aab

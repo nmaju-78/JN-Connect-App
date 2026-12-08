@@ -1,6 +1,6 @@
 name: Build JN CONNECT Android APK & AAB
 
-on:
+'on':
 workflow_dispatch:
 push:
 branches: [main, master]

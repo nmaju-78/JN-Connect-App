@@ -30,6 +30,8 @@ jobs:
 
       - name: Make gradlew executable
         run: chmod +x gradlew
+            - name: Show SHA fingerprints
+              run: ./gradlew signingReport
 
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --no-daemon

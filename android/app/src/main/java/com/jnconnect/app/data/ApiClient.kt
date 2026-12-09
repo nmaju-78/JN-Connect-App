@@ -88,7 +88,7 @@ class ApiClient(
         }
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/pin/set")
-            .header("Authorization", "Bearer $idToken")
+            .header("X-Firebase-Auth", "Bearer $idToken")
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -114,7 +114,7 @@ class ApiClient(
         }
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/paystack/initialize")
-            .header("Authorization", "Bearer $idToken")
+            .header("X-Firebase-Auth", "Bearer $idToken")
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -142,7 +142,7 @@ class ApiClient(
         }
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/paystack/verify")
-            .header("Authorization", "Bearer $idToken")
+            .header("X-Firebase-Auth", "Bearer $idToken")
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -171,7 +171,7 @@ class ApiClient(
     ): ServerProcessResult = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/process")
-            .header("Authorization", "Bearer $idToken")
+            .header("X-Firebase-Auth", "Bearer $idToken")
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -211,20 +211,26 @@ class ApiClient(
         context: Context,
         idToken: String,
         uri: Uri,
+        isVideo: Boolean = true,
         onProgress: (Float) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val cr = context.contentResolver
-        val mimeType = cr.getType(uri) ?: "video/mp4"
-        var fileName = "upload_${System.currentTimeMillis()}"
+        val defaultMime = if (isVideo) "video/mp4" else "image/jpeg"
+        val defaultExt = if (isVideo) "mp4" else "jpg"
+        val mimeType = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: defaultMime
+        var fileName = "upload_${System.currentTimeMillis()}.$defaultExt"
         var fileSize = -1L
 
         cr.query(uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIdx >= 0) fileName = cursor.getString(nameIdx) ?: fileName
+                if (nameIdx >= 0) fileName = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: fileName
                 if (sizeIdx >= 0) fileSize = cursor.getLong(sizeIdx)
             }
+        }
+        if (!fileName.contains('.')) {
+            fileName = "$fileName.$defaultExt"
         }
 
         if (fileSize <= 0L) {
@@ -246,7 +252,7 @@ class ApiClient(
         }
         val initReq = Request.Builder()
             .url("$baseUrl/api/upload/init")
-            .header("Authorization", "Bearer $idToken")
+            .header("X-Firebase-Auth", "Bearer $idToken")
             .post(initBody.toString().toRequestBody(jsonMedia))
             .build()
 
@@ -283,7 +289,7 @@ class ApiClient(
                         currentCoroutineContext().ensureActive()
                         val chunkReq = Request.Builder()
                             .url("$baseUrl/api/upload/chunk/$uploadId")
-                            .header("Authorization", "Bearer $idToken")
+                            .header("X-Firebase-Auth", "Bearer $idToken")
                             .post(chunkBody)
                             .build()
                         try {
@@ -314,7 +320,7 @@ class ApiClient(
             currentCoroutineContext().ensureActive()
             val completeReq = Request.Builder()
                 .url("$baseUrl/api/upload/complete/$uploadId")
-                .header("Authorization", "Bearer $idToken")
+                .header("X-Firebase-Auth", "Bearer $idToken")
                 .post(ByteArray(0).toRequestBody(octetMedia))
                 .build()
 
@@ -340,7 +346,7 @@ class ApiClient(
         runCatching {
             val req = Request.Builder()
                 .url("$baseUrl/api/upload/abort/${URLEncoder.encode(uploadId, "UTF-8")}")
-                .header("Authorization", "Bearer $idToken")
+                .header("X-Firebase-Auth", "Bearer $idToken")
                 .delete()
                 .build()
             client.newCall(req).execute().close()
@@ -360,7 +366,7 @@ class ApiClient(
             val encodedPost = URLEncoder.encode(postId, "UTF-8")
             val req = Request.Builder()
                 .url("$baseUrl/api/media/$encodedFile?postId=$encodedPost")
-                .header("Authorization", "Bearer $idToken")
+                .header("X-Firebase-Auth", "Bearer $idToken")
                 .delete()
                 .build()
             client.newCall(req).execute().close()

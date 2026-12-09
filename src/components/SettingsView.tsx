@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
@@ -52,6 +52,8 @@ interface SettingsViewProps {
   settings: UserSettings;
   blockedUsers: BlockedUser[];
   initialSection?: SettingsSection;
+  autoPrepareZip?: boolean;
+  onConsumeAutoPrepareZip?: () => void;
   onBackToProfile: () => void;
   onEditProfile: () => void;
   onUpdateProfile: (payload: ProfileUpdatePayload) => Promise<void>;
@@ -75,6 +77,8 @@ export function SettingsView({
   settings,
   blockedUsers,
   initialSection = 'menu',
+  autoPrepareZip = false,
+  onConsumeAutoPrepareZip,
   onBackToProfile,
   onEditProfile,
   onUpdateProfile,
@@ -118,7 +122,7 @@ export function SettingsView({
   const [zipBlob, setZipBlob] = useState<Blob | null>(null);
   const [zipBlobUrl, setZipBlobUrl] = useState<string | null>(null);
   const [directDownloadUrl, setDirectDownloadUrl] = useState<string | null>(null);
-  const downloadIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [copiedZipLink, setCopiedZipLink] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -127,6 +131,15 @@ export function SettingsView({
       }
     };
   }, [zipBlobUrl]);
+
+  useEffect(() => {
+    if (!autoPrepareZip) return;
+    onConsumeAutoPrepareZip?.();
+    if (isProjectOwner && !zipBlob && !downloadingZip) {
+      void handleDownloadProjectZip();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoPrepareZip, isProjectOwner]);
 
   const accountNumber = profile.accountNumber || deriveAccountNumber(profile.uid);
 
@@ -270,9 +283,17 @@ export function SettingsView({
     }
   };
 
-  const triggerHiddenIframeDownload = (url: string) => {
-    if (downloadIframeRef.current) {
-      downloadIframeRef.current.src = url;
+  const handleCopyDirectZipLink = async () => {
+    if (!directDownloadUrl) return;
+    try {
+      await navigator.clipboard.writeText(directDownloadUrl);
+      setCopiedZipLink(true);
+      setStatusMessage(
+        'Direct download link copied (valid for 10 minutes). Paste it into a normal Chrome tab if your PWA intercepts links.'
+      );
+      setTimeout(() => setCopiedZipLink(false), 2500);
+    } catch {
+      setErrorMessage('Could not copy link automatically. Use "Save / Share ZIP to Phone Files" instead.');
     }
   };
 
@@ -310,25 +331,72 @@ export function SettingsView({
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      const idToken = await firebaseUser.getIdToken();
-      const [zipResp, ticketResp] = await Promise.all([
-        fetch('/api/export/project-zip', {
-          headers: { Authorization: `Bearer ${idToken}` },
-        }),
-        fetch('/api/export/project-zip-ticket', {
+      let idToken = await firebaseUser.getIdToken();
+
+      // Step 1: Request a 10-minute ticket via JSON body (zero Bearer headers that proxies could intercept)
+      let ticketPath: string | null = null;
+      let ticketResp = await fetch('/api/export/project-zip-ticket', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      });
+      if (ticketResp.status === 401) {
+        idToken = await firebaseUser.getIdToken(true);
+        ticketResp = await fetch('/api/export/project-zip-ticket', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${idToken}` },
-        }),
-      ]);
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken }),
+        });
+      }
+
+      if (ticketResp.ok) {
+        const ticketData = (await ticketResp.json().catch(() => null)) as { downloadPath?: string } | null;
+        if (ticketData?.downloadPath) {
+          ticketPath = ticketData.downloadPath;
+          const ticketUrl = new URL(ticketData.downloadPath, window.location.origin).toString();
+          setDirectDownloadUrl(ticketUrl);
+        }
+      } else if (ticketResp.status !== 403 && ticketResp.status !== 405) {
+        const rawErr = await ticketResp.text().catch(() => '');
+        let parsedMsg: string | undefined;
+        try {
+          parsedMsg = (JSON.parse(rawErr) as { error?: string })?.error;
+        } catch {
+          parsedMsg = undefined;
+        }
+        if (parsedMsg) {
+          throw new Error(parsedMsg);
+        }
+      }
+
+      // Step 2: Fetch ZIP via ticket (or GET with raw X-Jn-Token header if POST ticket was blocked by proxy)
+      const zipResp = await fetch(ticketPath || '/api/export/project-zip', {
+        cache: 'no-store',
+        headers: ticketPath ? { Accept: 'application/zip' } : { 'X-Jn-Token': idToken },
+      });
 
       if (!zipResp.ok) {
-        const errBody = (await zipResp.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errBody?.error || 'Failed to generate project ZIP.');
+        const rawErr = await zipResp.text().catch(() => '');
+        let parsedMsg: string | undefined;
+        try {
+          parsedMsg = (JSON.parse(rawErr) as { error?: string })?.error;
+        } catch {
+          parsedMsg = undefined;
+        }
+        const snippet = rawErr.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+        throw new Error(
+          parsedMsg ||
+            `Could not download ZIP (HTTP ${zipResp.status}${snippet ? `: ${snippet}` : ''}).`
+        );
       }
 
       const contentType = zipResp.headers.get('content-type') || '';
       if (!contentType.includes('zip') && !contentType.includes('octet-stream')) {
-        throw new Error('Unexpected response received instead of ZIP archive.');
+        throw new Error(
+          `Unexpected response (${contentType || 'unknown'}). Use Copy Direct Link below and open it in a normal Chrome tab.`
+        );
       }
 
       const blob = await zipResp.blob();
@@ -338,15 +406,6 @@ export function SettingsView({
       const nextBlobUrl = URL.createObjectURL(blob);
       setZipBlob(blob);
       setZipBlobUrl(nextBlobUrl);
-
-      let ticketUrl: string | null = null;
-      if (ticketResp.ok) {
-        const ticketData = (await ticketResp.json().catch(() => null)) as { downloadPath?: string } | null;
-        if (ticketData?.downloadPath) {
-          ticketUrl = new URL(ticketData.downloadPath, window.location.origin).toString();
-          setDirectDownloadUrl(ticketUrl);
-        }
-      }
 
       // Same-document anchor download (never target=_blank so Android PWA won't reopen the app)
       const link = document.createElement('a');
@@ -358,7 +417,7 @@ export function SettingsView({
 
       const sizeMb = (blob.size / (1024 * 1024)).toFixed(2);
       setStatusMessage(
-        `jn-connect-project.zip ready (${sizeMb} MB). Check your Downloads folder, or use "Save / Share ZIP to Phone Files" below.`
+        `jn-connect-project.zip ready (${sizeMb} MB). Check your Downloads folder, or tap "Save / Share ZIP to Phone Files" below.`
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to download project ZIP.');
@@ -453,15 +512,33 @@ export function SettingsView({
                   </button>
                 )}
                 {directDownloadUrl && (
-                  <button
-                    type="button"
-                    onClick={() => triggerHiddenIframeDownload(directDownloadUrl)}
-                    className="w-full min-h-[40px] rounded-xl bg-emerald-100/80 text-emerald-900 hover:bg-emerald-200/70 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Alternative Direct Download (No New Tab)</span>
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <a
+                      href={directDownloadUrl}
+                      download="jn-connect-project.zip"
+                      target="_top"
+                      className="w-full min-h-[40px] rounded-xl bg-emerald-100/80 text-emerald-900 hover:bg-emerald-200/70 text-xs font-semibold flex items-center justify-center gap-2"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Direct Download Link</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDirectZipLink()}
+                      className="w-full min-h-[40px] rounded-xl bg-white border border-emerald-200 text-emerald-900 hover:bg-emerald-100/60 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {copiedZipLink ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedZipLink ? 'Link Copied!' : 'Copy Direct Link'}</span>
+                    </button>
+                  </div>
                 )}
+                <p className="text-[11px] text-emerald-800/85 leading-relaxed">
+                  On Android, if a download link re-opens the installed app, tap <strong>Save / Share ZIP to Phone Files</strong> above or tap <strong>Copy Direct Link</strong> and paste it into Chrome.
+                </p>
               </div>
             )}
             <div className="divide-y divide-slate-100">
@@ -480,7 +557,13 @@ export function SettingsView({
               <SettingsRow
                 icon={KeyRound}
                 title="Change Password"
-                subtitle={hasPasswordProvider ? 'Update your sign-in password' : 'Set a password alongside Google Sign-In'}
+                subtitle={
+                  !firebaseUser.email
+                    ? 'Phone OTP sign-in active (no password needed)'
+                    : hasPasswordProvider
+                    ? 'Update your sign-in password'
+                    : 'Set a password alongside Google Sign-In'
+                }
                 onClick={() => openSection('password')}
               />
               <SettingsRow
@@ -552,9 +635,17 @@ export function SettingsView({
               <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
                 <span className="text-xs text-slate-500">Email</span>
                 <span className="font-medium text-slate-900 truncate">
-                  {account?.email || firebaseUser.email}
+                  {account?.email || firebaseUser.email || 'Not linked (Phone Sign-In)'}
                 </span>
               </div>
+              {firebaseUser.phoneNumber && (
+                <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
+                  <span className="text-xs text-slate-500">Verified Phone</span>
+                  <span className="font-mono-num font-medium text-emerald-700 truncate">
+                    {firebaseUser.phoneNumber}
+                  </span>
+                </div>
+              )}
               <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
                 <span className="text-xs text-slate-500">Username</span>
                 <span className="font-mono text-slate-900">@{profile.handle}</span>
@@ -611,7 +702,9 @@ export function SettingsView({
           <form onSubmit={handlePasswordSubmit} className="p-5 sm:p-6 space-y-4">
             {renderFeedback()}
             <p className="text-xs text-slate-600 leading-relaxed">
-              {hasPasswordProvider
+              {!firebaseUser.email
+                ? 'You signed in with Phone Number SMS verification, so your account uses 6-digit OTP verification instead of a password.'
+                : hasPasswordProvider
                 ? 'Verify your current password before setting a new password (minimum 8 characters).'
                 : 'Your account currently signs in via Google. Creating a password links an email/password credential to your existing account.'}
             </p>
@@ -1057,25 +1150,35 @@ export function SettingsView({
                   </button>
                 )}
                 {directDownloadUrl && (
-                  <button
-                    type="button"
-                    onClick={() => triggerHiddenIframeDownload(directDownloadUrl)}
-                    className="w-full min-h-[40px] rounded-xl bg-emerald-100/80 text-emerald-900 hover:bg-emerald-200/70 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Alternative Direct Download (No New Tab)</span>
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <a
+                      href={directDownloadUrl}
+                      download="jn-connect-project.zip"
+                      target="_top"
+                      className="w-full min-h-[40px] rounded-xl bg-emerald-100/80 text-emerald-900 hover:bg-emerald-200/70 text-xs font-semibold flex items-center justify-center gap-2"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Direct Download Link</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDirectZipLink()}
+                      className="w-full min-h-[40px] rounded-xl bg-white border border-emerald-200 text-emerald-900 hover:bg-emerald-100/60 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {copiedZipLink ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedZipLink ? 'Link Copied!' : 'Copy Direct Link'}</span>
+                    </button>
+                  </div>
                 )}
               </div>
             )}
           </div>
         )}
       </div>
-      <iframe
-        ref={downloadIframeRef}
-        title="Project ZIP download frame"
-        className="hidden"
-      />
     </div>
   );
 }

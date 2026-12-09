@@ -615,7 +615,11 @@ fun ComposeBottomSheet(
         if (uri != null) {
             selectedUri = uri
             val mime = context.contentResolver.getType(uri).orEmpty()
-            mediaType = if (mime.startsWith("video/")) "video" else "photo"
+            if (mime.startsWith("video/")) {
+                mediaType = "video"
+            } else if (mime.startsWith("image/")) {
+                mediaType = "photo"
+            }
             category = if (mediaType == "video") "Reel" else "Moment"
             errorMsg = null
         }

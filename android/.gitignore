@@ -10,3 +10,4 @@ app/release/
 *.aab
 *.apk
 app/google-services.json
+sha-fingerprints.txt

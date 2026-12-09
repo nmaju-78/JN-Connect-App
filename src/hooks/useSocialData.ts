@@ -395,7 +395,7 @@ export function useSocialData(
       category: PostCategory;
     }) => {
       if (!uid || !profile) throw new Error('Complete your profile first.');
-      const capErr = validateCaption(input.caption);
+      const capErr = validateCaption(input.caption, input.mediaType);
       if (capErr) throw new Error(capErr);
 
       const postRef = doc(collection(db, 'posts'));
@@ -899,7 +899,7 @@ export function useSocialData(
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+          'X-Firebase-Auth': idToken,
         },
         body: JSON.stringify({
           amount: rounded,
@@ -983,7 +983,7 @@ export function useSocialData(
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+          'X-Firebase-Auth': idToken,
         },
         body: JSON.stringify({ reference }),
       });
@@ -1171,7 +1171,7 @@ export function useSocialData(
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+          'X-Firebase-Auth': idToken,
         },
         body: JSON.stringify({
           idempotencyKey: input.idempotencyKey,

@@ -65,6 +65,10 @@ const MIME_EXT_MAP: Record<string, string> = {
   'image/jpg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
 };
 
 const EXT_MIME_MAP: Record<string, string> = {
@@ -82,9 +86,13 @@ const EXT_MIME_MAP: Record<string, string> = {
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  heif: 'image/heif',
 };
 
-const SAFE_MEDIA_FILENAME = /^[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|jpg|jpeg|png|webp)$/;
+const SAFE_MEDIA_FILENAME = /^[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|jpg|jpeg|png|webp|gif|avif|heic|heif)$/;
 const SAFE_UPLOAD_ID = /^[a-zA-Z0-9_-]{8,64}$/;
 const SAFE_IDEMPOTENCY_KEY = /^[a-zA-Z0-9_-]{8,128}$/;
 const SAFE_PAYSTACK_REF = /^[a-zA-Z0-9_-]{6,100}$/;
@@ -125,6 +133,7 @@ interface AuthenticatedUser {
   uid: string;
   email: string;
   emailVerified: boolean;
+  hasPasswordProvider: boolean;
   phoneNumber: string;
   idToken: string;
 }
@@ -301,11 +310,28 @@ function resolveMediaExtension(rawMime: string | undefined, filename: string | u
   return null;
 }
 
+function extractFirebaseAuthHeader(req: Request, bodyToken?: unknown): string | undefined {
+  for (const key of ['x-jn-token', 'x-firebase-auth'] as const) {
+    const val = req.headers[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+    if (Array.isArray(val) && val[0]?.trim()) {
+      return val[0].trim();
+    }
+  }
+  if (typeof bodyToken === 'string' && bodyToken.trim()) {
+    return bodyToken.trim();
+  }
+  return req.headers.authorization;
+}
+
 async function verifyFirebaseAuth(authHeader: string | undefined): Promise<AuthenticatedUser | null> {
-  if (!authHeader || !authHeader.startsWith('Bearer ') || !firebaseApiKey) {
+  if (!authHeader || !firebaseApiKey) {
     return null;
   }
-  const idToken = authHeader.slice(7).trim();
+  const trimmed = authHeader.trim();
+  const idToken = /^Bearer\s+/i.test(trimmed) ? trimmed.replace(/^Bearer\s+/i, '').trim() : trimmed;
   if (!idToken || idToken.length > 4096) {
     return null;
   }
@@ -340,6 +366,7 @@ async function verifyFirebaseAuth(authHeader: string | undefined): Promise<Authe
       uid: user.localId,
       email: user.email || '',
       emailVerified: hasVerifiedEmail,
+      hasPasswordProvider,
       phoneNumber: user.phoneNumber || '',
       idToken,
     };
@@ -597,7 +624,7 @@ async function startServer() {
 
   // Create or update 4-digit Wallet PIN using salted scrypt hash (never stored plaintext)
   app.post('/api/wallet/pin/set', express.json({ limit: '16kb' }), async (req, res) => {
-    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ error: 'Authentication required to manage Wallet PIN.' });
       return;
@@ -646,7 +673,7 @@ async function startServer() {
 
   // Verify 4-digit Wallet PIN against stored scrypt hash
   app.post('/api/wallet/pin/verify', express.json({ limit: '16kb' }), async (req, res) => {
-    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -675,7 +702,7 @@ async function startServer() {
 
   // Step 1 for Wallet Funding: Initialize real Paystack NGN checkout (does NOT modify balance)
   app.post('/api/wallet/paystack/initialize', express.json({ limit: '16kb' }), async (req, res) => {
-    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ ok: false, error: 'Please sign in again before funding your wallet.' });
       return;
@@ -768,7 +795,7 @@ async function startServer() {
 
   // Step 2 for Wallet Funding: Verify Paystack payment server-side before crediting wallet
   app.post('/api/wallet/paystack/verify', express.json({ limit: '16kb' }), async (req, res) => {
-    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ ok: false, verified: false, gatewayStatus: 'failed', error: 'Authentication required.' });
       return;
@@ -964,7 +991,7 @@ async function startServer() {
 
   // Secure Nigerian Naira (NGN) Outgoing Transaction Processor (Zero simulated deductions)
   app.post('/api/wallet/process', express.json({ limit: '32kb' }), async (req, res) => {
-    const authUser = await verifyFirebaseAuth(req.headers.authorization);
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ error: 'Please sign in again before completing a transaction.' });
       return;
@@ -1426,7 +1453,7 @@ async function startServer() {
 
   // Chunked upload: Step 1 — Initialize session
   app.post('/api/upload/init', express.json({ limit: '64kb' }), async (req, res) => {
-    const uid = await verifyFirebaseUser(req.headers.authorization);
+    const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
     if (!uid) {
       res.status(401).json({ error: 'Please sign in again before uploading media.' });
       return;
@@ -1482,7 +1509,7 @@ async function startServer() {
       limit: MAX_CHUNK_BYTES,
     }),
     async (req, res) => {
-      const uid = await verifyFirebaseUser(req.headers.authorization);
+      const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
       if (!uid) {
         res.status(401).json({ error: 'Authentication expired. Please sign in and retry.' });
         return;
@@ -1523,7 +1550,7 @@ async function startServer() {
 
   // Chunked upload: Abort & clean up partial temp file
   app.delete('/api/upload/abort/:uploadId', async (req, res) => {
-    const uid = await verifyFirebaseUser(req.headers.authorization);
+    const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
     if (!uid) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -1551,7 +1578,7 @@ async function startServer() {
 
   // Chunked upload: Step 3 — Finalize upload
   app.post('/api/upload/complete/:uploadId', async (req, res) => {
-    const uid = await verifyFirebaseUser(req.headers.authorization);
+    const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
     if (!uid) {
       res.status(401).json({ error: 'Authentication expired. Please sign in and retry.' });
       return;
@@ -1578,7 +1605,17 @@ async function startServer() {
 
     const finalFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${session.ext}`;
     const finalPath = path.join(UPLOAD_DIR, finalFilename);
-    await fs.promises.rename(tmpPath, finalPath);
+    try {
+      await fs.promises.rename(tmpPath, finalPath);
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      if (code === 'EXDEV') {
+        await fs.promises.copyFile(tmpPath, finalPath);
+        await fs.promises.unlink(tmpPath).catch(() => undefined);
+      } else {
+        throw renameErr;
+      }
+    }
     uploadSessions.delete(uploadId);
 
     res.status(201).json({
@@ -1596,7 +1633,7 @@ async function startServer() {
       limit: '25mb',
     }),
     async (req, res) => {
-      const uid = await verifyFirebaseUser(req.headers.authorization);
+      const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
       if (!uid) {
         res.status(401).json({ error: 'Authentication required for media upload.' });
         return;
@@ -1648,6 +1685,7 @@ async function startServer() {
       res.type(EXT_MIME_MAP[ext]);
     }
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.sendFile(resolved, (err) => {
       if (err && !res.headersSent) {
@@ -1657,7 +1695,7 @@ async function startServer() {
   });
 
   app.delete('/api/media/:filename', async (req, res) => {
-    const auth = await verifyFirebaseAuth(req.headers.authorization);
+    const auth = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!auth) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -1840,6 +1878,9 @@ async function startServer() {
   }
 
   const exportZipTickets = new Map<string, { expiresAt: number; usesLeft: number }>();
+  let cachedZipBuffer: Buffer | null = null;
+  let cachedZipAt = 0;
+  const ZIP_CACHE_TTL_MS = 15 * 1000;
 
   function cleanupExpiredExportTickets() {
     const now = Date.now();
@@ -1850,22 +1891,28 @@ async function startServer() {
     }
   }
 
-  app.post('/api/export/project-zip-ticket', async (req: Request, res: Response) => {
-    const auth = await verifyFirebaseAuth(req.headers.authorization);
+  app.post('/api/export/project-zip-ticket', express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
+    const bodyToken = (req.body as { idToken?: unknown } | undefined)?.idToken;
+    const auth = await verifyFirebaseAuth(extractFirebaseAuthHeader(req, bodyToken));
     if (!auth) {
       res.status(401).json({ error: 'Authentication required to export project source.' });
       return;
     }
-    if (!auth.emailVerified || auth.email.toLowerCase() !== PROJECT_OWNER_EMAIL) {
-      res.status(403).json({ error: 'Only the project owner account can download the source ZIP.' });
+    const isOwnerAccount =
+      auth.email.toLowerCase() === PROJECT_OWNER_EMAIL &&
+      (auth.emailVerified || auth.hasPasswordProvider);
+    if (!isOwnerAccount) {
+      res.status(403).json({
+        error: 'Only the project owner account (Nmaju78@gmail.com) can download the source ZIP.',
+      });
       return;
     }
 
     cleanupExpiredExportTickets();
     const ticket = crypto.randomBytes(32).toString('hex');
     exportZipTickets.set(ticket, {
-      expiresAt: Date.now() + 2 * 60 * 1000,
-      usesLeft: 3,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      usesLeft: 10,
     });
 
     res.status(200).json({
@@ -1892,33 +1939,45 @@ async function startServer() {
         }
       }
     } else {
-      const auth = await verifyFirebaseAuth(req.headers.authorization);
+      const auth = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
       if (!auth) {
         res.status(401).json({ error: 'Authentication required to export project source.' });
         return;
       }
-      if (!auth.emailVerified || auth.email.toLowerCase() !== PROJECT_OWNER_EMAIL) {
-        res.status(403).json({ error: 'Only the project owner account can download the source ZIP.' });
+      const isOwnerAccount =
+        auth.email.toLowerCase() === PROJECT_OWNER_EMAIL &&
+        (auth.emailVerified || auth.hasPasswordProvider);
+      if (!isOwnerAccount) {
+        res.status(403).json({
+          error: 'Only the project owner account (Nmaju78@gmail.com) can download the source ZIP.',
+        });
         return;
       }
     }
 
     try {
-      const entries: Array<{ name: string; data: Buffer; mode: number }> = [];
-      await collectProjectZipEntries(__dirname, __dirname, entries);
-      entries.sort((a, b) => a.name.localeCompare(b.name));
-      const zipBuffer = buildZipArchive(entries);
+      const now = Date.now();
+      let zipBuffer = cachedZipBuffer;
+      if (!zipBuffer || now - cachedZipAt > ZIP_CACHE_TTL_MS) {
+        const entries: Array<{ name: string; data: Buffer; mode: number }> = [];
+        await collectProjectZipEntries(__dirname, __dirname, entries);
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        zipBuffer = buildZipArchive(entries);
+        cachedZipBuffer = zipBuffer;
+        cachedZipAt = now;
+      }
 
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="jn-connect-project.zip"');
       res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Content-Encoding', 'identity');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');
       if (req.method === 'HEAD') {
         res.status(200).end();
         return;
       }
-      res.status(200).send(zipBuffer);
+      res.status(200).end(zipBuffer);
     } catch (err) {
       console.error('Project ZIP export failed:', err);
       res.status(500).json({ error: 'Unable to prepare project ZIP export.' });

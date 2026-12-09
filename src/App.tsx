@@ -5,9 +5,11 @@ import {
   Loader2,
   MessageSquare,
   Plus,
+  Search,
   Settings,
   User,
   Wallet as WalletIcon,
+  X,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { Avatar } from './components/Avatar';
@@ -36,8 +38,21 @@ function JnConnectShell() {
     account,
     wallet,
     settings,
+    authBusy,
     authError,
+    authInfo,
+    phoneE164Pending,
+    phoneOtpSent,
+    phoneCooldownSeconds,
+    setAuthError,
+    clearAuthFeedback,
     signInWithGoogle,
+    signUpWithEmail,
+    signInWithEmail,
+    sendPasswordReset,
+    startPhoneOtp,
+    confirmPhoneOtp,
+    resetPhoneAuth,
     logout,
     checkHandleAvailable,
     registerProfile,
@@ -74,6 +89,7 @@ function JnConnectShell() {
   } = useSocialData(user?.uid, profile, wallet, settings);
 
   const [activeTab, setActiveTab] = useState<AppTab>('feed');
+  const [feedSearch, setFeedSearch] = useState('');
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeDefaultType, setComposeDefaultType] = useState<MediaType>('photo');
   const [commentsTarget, setCommentsTarget] = useState<{ postId: string; authorName: string } | null>(
@@ -88,15 +104,30 @@ function JnConnectShell() {
     recipient: PublicProfile | null;
   } | null>(null);
   const [returnPaystackRef, setReturnPaystackRef] = useState<string | null>(null);
+  const [autoPrepareZip, setAutoPrepareZip] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const psRef = params.get('reference') || params.get('trxref');
+    const wantsExportZip = params.get('export') === 'zip' || params.get('downloadZip') === '1';
+    let urlChanged = false;
+
     if (psRef && /^[a-zA-Z0-9_-]{6,100}$/.test(psRef)) {
       setReturnPaystackRef(psRef);
       setActiveTab('wallet');
       params.delete('reference');
       params.delete('trxref');
+      urlChanged = true;
+    } else if (wantsExportZip) {
+      setSettingsInitialSection('menu');
+      setActiveTab('settings');
+      setAutoPrepareZip(true);
+      params.delete('export');
+      params.delete('downloadZip');
+      urlChanged = true;
+    }
+
+    if (urlChanged) {
       const nextSearch = params.toString();
       const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
       window.history.replaceState({}, '', nextUrl);
@@ -105,10 +136,11 @@ function JnConnectShell() {
 
   if (!authReady || (user && profileLoading)) {
     return (
-      <div className="min-h-screen bg-[#F7F8FA] flex items-center justify-center">
+      <div className="min-h-screen bg-[#F0F2F5] flex items-center justify-center">
         <div className="flex flex-col items-center gap-3">
-          <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-          <p className="font-display text-sm font-semibold text-slate-600">Loading JN CONNECT...</p>
+          <img src="/icon.svg" alt="JN CONNECT" className="w-16 h-16 rounded-2xl shadow-sm" />
+          <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+          <p className="font-display text-sm font-bold text-slate-700">JN CONNECT</p>
         </div>
       </div>
     );
@@ -118,8 +150,21 @@ function JnConnectShell() {
     return (
       <AuthGate
         user={user}
+        authBusy={authBusy}
         authError={authError}
-        onSignIn={signInWithGoogle}
+        authInfo={authInfo}
+        phoneE164Pending={phoneE164Pending}
+        phoneOtpSent={phoneOtpSent}
+        phoneCooldownSeconds={phoneCooldownSeconds}
+        onSetAuthError={setAuthError}
+        onClearAuthFeedback={clearAuthFeedback}
+        onGoogleSignIn={signInWithGoogle}
+        onSignUpWithEmail={signUpWithEmail}
+        onSignInWithEmail={signInWithEmail}
+        onSendPasswordReset={sendPasswordReset}
+        onStartPhoneOtp={startPhoneOtp}
+        onConfirmPhoneOtp={confirmPhoneOtp}
+        onResetPhoneAuth={resetPhoneAuth}
         onSignOut={logout}
         onCheckHandle={checkHandleAvailable}
         onRegister={registerProfile}
@@ -156,27 +201,147 @@ function JnConnectShell() {
     setActiveTab('settings');
   };
 
+  const switchMainTab = (tabId: AppTab) => {
+    if (tabId === 'profile') setViewedProfile(null);
+    if (tabId !== 'messages') setChatTarget(null);
+    if (tabId === 'settings') setSettingsInitialSection('menu');
+    setActiveTab(tabId);
+  };
+
   const isReels = activeTab === 'reels';
-  const discoverRightRail = profiles.filter((p) => p.uid !== profile.uid).slice(0, 5);
+  const discoverRightRail = profiles.filter((p) => p.uid !== profile.uid).slice(0, 6);
   const activeProfileTarget =
     viewedProfile && viewedProfile.uid !== profile.uid
       ? profiles.find((p) => p.uid === viewedProfile.uid) || viewedProfile
       : profile;
 
+  const topTabs: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
+    { id: 'feed', label: 'Home', icon: Home },
+    { id: 'reels', label: 'Reels', icon: Clapperboard },
+    { id: 'messages', label: 'Messages', icon: MessageSquare },
+    { id: 'wallet', label: 'Wallet', icon: WalletIcon },
+    { id: 'profile', label: 'Profile', icon: User },
+  ];
+
   return (
-    <div className={`min-h-screen ${isReels ? 'bg-zinc-950 lg:bg-[#F7F8FA]' : 'bg-[#F7F8FA]'}`}>
-      {/* Mobile Top Bar (Compact 52px, hidden on Reels where overlay bar is used) */}
-      {!isReels && (
-        <header className="lg:hidden sticky top-0 z-30 h-[52px] px-4 bg-white/90 backdrop-blur-md border-b border-slate-200/80 flex items-center justify-between pt-safe">
+    <div className={`min-h-screen ${isReels ? 'bg-zinc-950 lg:bg-[#F0F2F5]' : 'bg-[#F0F2F5]'}`}>
+      {/* Desktop FB-Style Top Navigation Bar */}
+      <header className="hidden lg:flex sticky top-0 z-30 h-14 bg-white border-b border-slate-200 px-5 items-center justify-between gap-4 shadow-2xs">
+        {/* Left: Official Logo + Search */}
+        <div className="flex items-center gap-2.5 w-[290px] shrink-0">
           <button
             type="button"
-            onClick={() => {
-              setViewedProfile(null);
-              setActiveTab('feed');
-            }}
-            className="font-display text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => switchMainTab('feed')}
+            className="flex items-center gap-2 cursor-pointer shrink-0"
+            aria-label="JN CONNECT Home"
           >
-            JN CONNECT
+            <img src="/icon.svg" alt="JN CONNECT" className="w-9 h-9 rounded-xl" />
+          </button>
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={feedSearch}
+              onChange={(e) => {
+                setFeedSearch(e.target.value);
+                if (activeTab !== 'feed') setActiveTab('feed');
+              }}
+              placeholder="Search JN CONNECT..."
+              className="w-full h-9 pl-9 pr-8 rounded-xl bg-[#F0F2F5] focus:bg-white border border-transparent focus:border-emerald-600 focus:outline-none text-xs text-slate-900"
+            />
+            {feedSearch && (
+              <button
+                type="button"
+                onClick={() => setFeedSearch('')}
+                aria-label="Clear search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Center: FB-style Icon Tabs with Emerald Underline */}
+        <nav aria-label="Main navigation" className="flex items-center h-full max-w-xl flex-1 justify-center gap-1">
+          {topTabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => switchMainTab(tab.id)}
+                title={tab.label}
+                aria-label={tab.label}
+                className={`relative h-full flex-1 max-w-[112px] flex items-center justify-center border-b-[3px] transition-colors cursor-pointer ${
+                  active
+                    ? 'border-emerald-600 text-emerald-600'
+                    : 'border-transparent text-slate-500 hover:bg-slate-100 rounded-lg my-1 h-[calc(100%-8px)]'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Right: Create, Wallet, Settings, Profile */}
+        <div className="flex items-center justify-end gap-2 w-[290px] shrink-0">
+          <button
+            type="button"
+            onClick={() => openCompose('photo')}
+            className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Create</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => switchMainTab('wallet')}
+            className="h-9 px-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-mono-num text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <WalletIcon className="w-3.5 h-3.5" />
+            <span>{formatCurrency(wallet.balance)}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openSettings('menu')}
+            aria-label="Settings"
+            className={`h-9 w-9 rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
+              activeTab === 'settings'
+                ? 'bg-emerald-50 text-emerald-700'
+                : 'bg-[#F0F2F5] hover:bg-slate-200 text-slate-700'
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openProfileView(profile)}
+            aria-label="Your profile"
+            className="cursor-pointer rounded-full"
+          >
+            <Avatar src={profile.avatarUrl} name={profile.displayName} size="xs" />
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile Top Bar (Compact 52px, hidden on Reels) */}
+      {!isReels && (
+        <header className="lg:hidden sticky top-0 z-30 h-[52px] px-3.5 bg-white/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between pt-safe">
+          <button
+            type="button"
+            onClick={() => switchMainTab('feed')}
+            className="flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <img src="/icon.svg" alt="JN CONNECT" className="w-7 h-7 rounded-lg" />
+            <span className="font-display text-base font-extrabold tracking-tight text-emerald-700">
+              JN CONNECT
+            </span>
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -184,8 +349,8 @@ function JnConnectShell() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('wallet')}
-              className="min-h-[36px] px-2.5 rounded-xl bg-emerald-50 text-emerald-800 font-mono-num text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              onClick={() => switchMainTab('wallet')}
+              className="min-h-[36px] px-2.5 rounded-xl bg-emerald-50 text-emerald-800 font-mono-num text-xs font-bold flex items-center gap-1 cursor-pointer"
             >
               <WalletIcon className="w-3.5 h-3.5" />
               <span>{formatCurrency(wallet.balance)}</span>
@@ -212,33 +377,32 @@ function JnConnectShell() {
         </header>
       )}
 
-      {/* Main Responsive Shell: Mobile single column -> Desktop 3-column workspace */}
-      <div className="max-w-7xl mx-auto lg:px-6 lg:py-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Desktop Left Navigation Rail */}
-        <aside className="hidden lg:flex lg:col-span-3 flex-col justify-between sticky top-6 h-[calc(100dvh-48px)]">
-          <div className="space-y-6">
-            <div className="px-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setViewedProfile(null);
-                  setActiveTab('feed');
-                }}
-                className="font-display text-2xl font-extrabold tracking-tight text-slate-900 cursor-pointer"
-              >
-                JN CONNECT
-              </button>
-            </div>
+      {/* Main Responsive Shell: Mobile single column -> Desktop 3-column Facebook-style workspace */}
+      <div className="max-w-[1320px] mx-auto lg:px-5 lg:py-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Desktop Left Shortcut Rail */}
+        <aside className="hidden lg:flex lg:col-span-3 flex-col justify-between sticky top-[76px] h-[calc(100dvh-96px)]">
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => openProfileView(profile)}
+              className="w-full px-3 py-2.5 rounded-2xl hover:bg-white flex items-center gap-3 transition-colors text-left cursor-pointer"
+            >
+              <Avatar src={profile.avatarUrl} name={profile.displayName} size="sm" />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-bold text-slate-900 truncate">{profile.displayName}</p>
+                <p className="text-[11px] text-slate-500 truncate font-mono">@{profile.handle}</p>
+              </div>
+            </button>
 
-            <nav className="space-y-1">
+            <nav className="space-y-1 pt-1">
               {(
                 [
-                  { id: 'feed', label: 'Home Feed', icon: Home },
-                  { id: 'reels', label: 'Video Reels', icon: Clapperboard },
-                  { id: 'wallet', label: 'JN Wallet', icon: WalletIcon },
-                  { id: 'messages', label: 'Messages', icon: MessageSquare },
+                  { id: 'feed', label: 'News Feed', icon: Home },
+                  { id: 'reels', label: 'Video & Reels', icon: Clapperboard },
+                  { id: 'messages', label: 'Messenger', icon: MessageSquare },
+                  { id: 'wallet', label: 'JN Naira Wallet', icon: WalletIcon },
                   { id: 'profile', label: 'Profile', icon: User },
-                  { id: 'settings', label: 'Settings', icon: Settings },
+                  { id: 'settings', label: 'Settings & Privacy', icon: Settings },
                 ] as Array<{ id: AppTab; label: string; icon: typeof Home }>
               ).map((item) => {
                 const Icon = item.icon;
@@ -247,54 +411,41 @@ function JnConnectShell() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => {
-                      if (item.id === 'profile') setViewedProfile(null);
-                      if (item.id !== 'messages') setChatTarget(null);
-                      if (item.id === 'settings') setSettingsInitialSection('menu');
-                      setActiveTab(item.id);
-                    }}
-                    className={`w-full min-h-[48px] px-4 rounded-2xl flex items-center gap-3.5 text-sm font-semibold transition-colors cursor-pointer ${
+                    onClick={() => switchMainTab(item.id)}
+                    className={`w-full min-h-[46px] px-3.5 rounded-2xl flex items-center gap-3 text-sm font-semibold transition-colors cursor-pointer ${
                       active
-                        ? 'bg-slate-900 text-white'
+                        ? 'bg-emerald-600 text-white shadow-2xs'
                         : 'text-slate-700 hover:bg-white hover:text-slate-900'
                     }`}
                   >
-                    <Icon className="w-5 h-5" />
-                    <span>{item.label}</span>
+                    <Icon className="w-5 h-5 shrink-0" />
+                    <span className="truncate">{item.label}</span>
                   </button>
                 );
               })}
             </nav>
 
-            <button
-              type="button"
-              onClick={() => openCompose('photo')}
-              className="w-full min-h-[48px] px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
-            >
-              <Plus className="w-5 h-5" />
-              <span>Create Post or Reel</span>
-            </button>
-
-            <PWAInstallButton variant="button" />
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() => openCompose('photo')}
+                className="w-full min-h-[46px] px-4 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Create Post or Reel</span>
+              </button>
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => openProfileView(profile)}
-            className="bg-white rounded-3xl border border-slate-200/85 p-3.5 flex items-center gap-3 hover:border-slate-300 transition-colors text-left cursor-pointer"
-          >
-            <Avatar src={profile.avatarUrl} name={profile.displayName} size="md" />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-bold text-slate-900 truncate">{profile.displayName}</p>
-              <p className="text-xs text-slate-500 truncate font-mono">@{profile.handle}</p>
-            </div>
-          </button>
+          <div className="pt-3">
+            <PWAInstallButton variant="button" />
+          </div>
         </aside>
 
         {/* Center Main Stage */}
         <main
           className={`${
-            isReels ? 'lg:col-span-6 p-0' : 'lg:col-span-6 px-3 sm:px-4 lg:px-0 pt-3 lg:pt-0'
+            isReels ? 'lg:col-span-6 p-0' : 'lg:col-span-6 px-2.5 sm:px-4 lg:px-0 pt-3 lg:pt-0'
           }`}
         >
           {activeTab === 'feed' && (
@@ -305,6 +456,8 @@ function JnConnectShell() {
               followingIds={followingIds}
               likedPostIds={likedPostIds}
               loading={loadingFeed}
+              searchQuery={feedSearch}
+              onClearSearch={() => setFeedSearch('')}
               onOpenCompose={openCompose}
               onToggleLike={toggleLike}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
@@ -384,6 +537,7 @@ function JnConnectShell() {
                     }
                   : undefined
               }
+              onOpenCompose={openCompose}
               onOpenSettings={() => openSettings('menu')}
               onOpenWallet={() => setActiveTab('wallet')}
               onCheckHandle={checkHandleAvailable}
@@ -406,6 +560,8 @@ function JnConnectShell() {
               settings={settings}
               blockedUsers={blockedUsers}
               initialSection={settingsInitialSection}
+              autoPrepareZip={autoPrepareZip}
+              onConsumeAutoPrepareZip={() => setAutoPrepareZip(false)}
               onBackToProfile={() => openProfileView(profile)}
               onEditProfile={() => {
                 setViewedProfile(null);
@@ -424,14 +580,14 @@ function JnConnectShell() {
           )}
         </main>
 
-        {/* Desktop Right Utility Rail (Wallet Quick Card + Friend Discovery) */}
-        <aside className="hidden lg:flex lg:col-span-3 flex-col gap-4 sticky top-6 h-fit">
-          <div className="bg-white rounded-3xl border border-slate-200/85 p-5 shadow-xs">
-            <div className="flex items-center justify-between mb-2">
+        {/* Desktop Right Utility Rail (Wallet + Contacts / People You May Know) */}
+        <aside className="hidden lg:flex lg:col-span-3 flex-col gap-4 sticky top-[76px] h-fit">
+          <div className="bg-white rounded-2xl border border-slate-200/85 p-4 shadow-2xs">
+            <div className="flex items-center justify-between mb-1.5">
               <span className="text-xs font-semibold text-slate-500">JN Naira Wallet</span>
               <button
                 type="button"
-                onClick={() => setActiveTab('wallet')}
+                onClick={() => switchMainTab('wallet')}
                 className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
               >
                 Open Wallet
@@ -440,7 +596,7 @@ function JnConnectShell() {
             <p className="font-mono-num text-2xl font-bold text-slate-900">
               {formatCurrency(wallet.balance)}
             </p>
-            <div className="grid grid-cols-2 gap-2 mt-4">
+            <div className="grid grid-cols-2 gap-2 mt-3.5">
               <button
                 type="button"
                 onClick={() => {
@@ -457,27 +613,27 @@ function JnConnectShell() {
                   setWalletIntent({ mode: 'transfer', recipient: null });
                   setActiveTab('wallet');
                 }}
-                className="min-h-[40px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer transition-colors"
+                className="min-h-[40px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer transition-colors"
               >
                 Send Money
               </button>
             </div>
           </div>
 
-          <div className="bg-white rounded-3xl border border-slate-200/85 p-5 shadow-xs">
+          <div className="bg-white rounded-2xl border border-slate-200/85 p-4 shadow-2xs">
             <h2 className="font-display text-sm font-bold text-slate-900 mb-3">
-              People to Follow
+              People You May Know
             </h2>
             {discoverRightRail.length === 0 ? (
               <p className="text-xs text-slate-500 leading-relaxed">
-                You are the first member here! Share your JN CONNECT link to connect with friends.
+                Share JN CONNECT with friends to message, follow, and transfer Naira instantly.
               </p>
             ) : (
               <div className="space-y-3">
                 {discoverRightRail.map((person) => {
                   const isFollowing = followingIds.has(person.uid);
                   return (
-                    <div key={person.uid} className="flex items-center justify-between gap-2.5">
+                    <div key={person.uid} className="flex items-center justify-between gap-2">
                       <button
                         type="button"
                         onClick={() => openProfileView(person)}
@@ -497,7 +653,7 @@ function JnConnectShell() {
                         className={`min-h-[34px] px-3 rounded-xl text-xs font-semibold shrink-0 cursor-pointer transition-colors ${
                           isFollowing
                             ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                            : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                            : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
                         }`}
                       >
                         {isFollowing ? 'Following' : 'Follow'}
@@ -511,7 +667,7 @@ function JnConnectShell() {
         </aside>
       </div>
 
-      {/* Mobile Bottom Navigation Bar (5 thumb-zone items, <= 64px height) */}
+      {/* Mobile Bottom Navigation Bar (5 thumb-zone items, <= 60px height) */}
       <nav
         aria-label="Primary navigation"
         className={`lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t pb-safe backdrop-blur-md ${
@@ -520,14 +676,11 @@ function JnConnectShell() {
             : 'bg-white/95 border-slate-200 text-slate-500'
         }`}
       >
-        <div className="grid grid-cols-5 items-center h-16">
+        <div className="grid grid-cols-5 items-center h-[60px]">
           <button
             type="button"
-            onClick={() => {
-              setViewedProfile(null);
-              setActiveTab('feed');
-            }}
-            className={`min-h-[48px] flex flex-col items-center justify-center cursor-pointer ${
+            onClick={() => switchMainTab('feed')}
+            className={`min-h-[46px] flex flex-col items-center justify-center cursor-pointer ${
               activeTab === 'feed'
                 ? isReels
                   ? 'text-white'
@@ -536,51 +689,51 @@ function JnConnectShell() {
             }`}
           >
             <Home className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-1">Feed</span>
+            <span className="text-[10px] font-semibold mt-0.5">Home</span>
           </button>
 
           <button
             type="button"
-            onClick={() => setActiveTab('reels')}
-            className={`min-h-[48px] flex flex-col items-center justify-center cursor-pointer ${
+            onClick={() => switchMainTab('reels')}
+            className={`min-h-[46px] flex flex-col items-center justify-center cursor-pointer ${
               activeTab === 'reels' ? 'text-white' : ''
             }`}
           >
             <Clapperboard className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-1">Reels</span>
+            <span className="text-[10px] font-semibold mt-0.5">Reels</span>
           </button>
 
           <button
             type="button"
             onClick={() => openCompose(isReels ? 'video' : 'photo')}
             aria-label="Create post or reel"
-            className="min-h-[48px] flex items-center justify-center cursor-pointer"
+            className="min-h-[46px] flex items-center justify-center cursor-pointer"
           >
-            <span className="w-11 h-9 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-sm active:scale-95 transition-transform">
+            <span className="w-11 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-sm active:scale-95 transition-transform">
               <Plus className="w-5 h-5" />
             </span>
           </button>
 
           <button
             type="button"
-            onClick={() => setActiveTab('wallet')}
-            className={`min-h-[48px] flex flex-col items-center justify-center cursor-pointer ${
+            onClick={() => switchMainTab('wallet')}
+            className={`min-h-[46px] flex flex-col items-center justify-center cursor-pointer ${
               activeTab === 'wallet' ? 'text-emerald-600' : ''
             }`}
           >
             <WalletIcon className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-1">Wallet</span>
+            <span className="text-[10px] font-semibold mt-0.5">Wallet</span>
           </button>
 
           <button
             type="button"
-            onClick={() => setActiveTab('messages')}
-            className={`min-h-[48px] flex flex-col items-center justify-center cursor-pointer ${
+            onClick={() => switchMainTab('messages')}
+            className={`min-h-[46px] flex flex-col items-center justify-center cursor-pointer ${
               activeTab === 'messages' ? 'text-emerald-600' : ''
             }`}
           >
             <MessageSquare className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-1">Chat</span>
+            <span className="text-[10px] font-semibold mt-0.5">Chat</span>
           </button>
         </div>
       </nav>
@@ -590,6 +743,7 @@ function JnConnectShell() {
         <ComposeModal
           open={composeOpen}
           defaultMediaType={composeDefaultType}
+          currentUser={profile}
           onClose={() => setComposeOpen(false)}
           onPublish={publishPost}
         />

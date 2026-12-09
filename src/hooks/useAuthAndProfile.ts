@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  createUserWithEmailAndPassword,
   EmailAuthProvider,
   linkWithCredential,
   onAuthStateChanged,
   reauthenticateWithCredential,
   reauthenticateWithPopup,
+  RecaptchaVerifier,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPhoneNumber,
   signInWithPopup,
   signOut,
   updatePassword,
+  updateProfile as updateFirebaseAuthProfile,
+  type ConfirmationResult,
   type User,
 } from 'firebase/auth';
 import {
@@ -29,9 +37,12 @@ import {
 import {
   deriveAccountNumber,
   hashPhoneLookupKey,
+  mapFirebaseAuthError,
   sanitizeHandle,
   validateDisplayName,
+  validateEmail,
   validateHandle,
+  validatePassword,
   VALIDATION,
 } from '../lib/validation';
 import type {
@@ -112,8 +123,57 @@ export function useAuthAndProfile() {
   const [account, setAccount] = useState<UserAccount | null>(null);
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [settings, setSettings] = useState<UserSettings | null>(null);
+
+  const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authInfo, setAuthInfo] = useState<string | null>(null);
+  const [phoneE164Pending, setPhoneE164Pending] = useState('');
+  const [phoneOtpSent, setPhoneOtpSent] = useState(false);
+  const [phoneCooldownSeconds, setPhoneCooldownSeconds] = useState(0);
+
   const syncedLegacyRef = useRef<string | null>(null);
+  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
+  const confirmationRef = useRef<ConfirmationResult | null>(null);
+  const cooldownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const clearCooldownTimer = useCallback(() => {
+    if (cooldownTimerRef.current) {
+      clearInterval(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRecaptcha = useCallback(() => {
+    if (recaptchaRef.current) {
+      try {
+        recaptchaRef.current.clear();
+      } catch {
+        // Ignore already-cleared verifier
+      }
+      recaptchaRef.current = null;
+    }
+  }, []);
+
+  const resetPhoneAuth = useCallback(() => {
+    clearCooldownTimer();
+    clearRecaptcha();
+    confirmationRef.current = null;
+    setPhoneOtpSent(false);
+    setPhoneE164Pending('');
+    setPhoneCooldownSeconds(0);
+  }, [clearCooldownTimer, clearRecaptcha]);
+
+  const clearAuthFeedback = useCallback(() => {
+    setAuthError(null);
+    setAuthInfo(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearCooldownTimer();
+      clearRecaptcha();
+    };
+  }, [clearCooldownTimer, clearRecaptcha]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
@@ -126,10 +186,13 @@ export function useAuthAndProfile() {
         setSettings(null);
         syncedLegacyRef.current = null;
         setProfileLoading(false);
+      } else {
+        resetPhoneAuth();
+        setAuthBusy(false);
       }
     });
     return unsub;
-  }, []);
+  }, [resetPhoneAuth]);
 
   useEffect(() => {
     if (!authReady || !user) return;
@@ -269,39 +332,215 @@ export function useAuthAndProfile() {
     void syncLegacyAccount();
   }, [user, profile, wallet]);
 
+  const startOtpCountdown = useCallback(
+    (seconds = 60) => {
+      clearCooldownTimer();
+      setPhoneCooldownSeconds(seconds);
+      cooldownTimerRef.current = setInterval(() => {
+        setPhoneCooldownSeconds((prev) => {
+          if (prev <= 1) {
+            clearCooldownTimer();
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    },
+    [clearCooldownTimer]
+  );
+
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
+    setAuthInfo(null);
+    setAuthBusy(true);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Unable to sign in with Google.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
+      const mapped = mapFirebaseAuthError(error, 'Unable to sign in with Google.');
+      if (mapped) {
+        setAuthError(mapped);
       }
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const signUpWithEmail = useCallback(
+    async (emailRaw: string, password: string, confirmPassword: string) => {
+      setAuthError(null);
+      setAuthInfo(null);
+      const email = emailRaw.trim();
+      const emailErr = validateEmail(email);
+      if (emailErr) {
+        setAuthError(emailErr);
+        return;
+      }
+      const passErr = validatePassword(password);
+      if (passErr) {
+        setAuthError(passErr);
+        return;
+      }
+      if (password !== confirmPassword) {
+        setAuthError('Password and confirmation password do not match.');
+        return;
+      }
+
+      setAuthBusy(true);
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        await sendEmailVerification(cred.user).catch(() => undefined);
+      } catch (error) {
+        setAuthError(mapFirebaseAuthError(error, 'Could not create email account.'));
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    []
+  );
+
+  const signInWithEmail = useCallback(async (emailRaw: string, password: string) => {
+    setAuthError(null);
+    setAuthInfo(null);
+    const email = emailRaw.trim();
+    const emailErr = validateEmail(email);
+    if (emailErr) {
+      setAuthError(emailErr);
+      return;
+    }
+    if (!password) {
+      setAuthError('Enter your password.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      await signInWithEmailAndPassword(auth, email, password);
+    } catch (error) {
+      setAuthError(mapFirebaseAuthError(error, 'Unable to log in with email.'));
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const sendPasswordReset = useCallback(async (emailRaw: string) => {
+    setAuthError(null);
+    setAuthInfo(null);
+    const email = emailRaw.trim();
+    const emailErr = validateEmail(email);
+    if (emailErr) {
+      setAuthError(emailErr);
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+      setAuthInfo(
+        `Password reset email sent to ${email}. Check your Gmail inbox or spam folder.`
+      );
+    } catch (error) {
+      setAuthError(mapFirebaseAuthError(error, 'Unable to send password reset email.'));
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const startPhoneOtp = useCallback(
+    async (e164Phone: string, containerId: string, isResend = false) => {
+      if (authBusy) return;
+      if (isResend && phoneCooldownSeconds > 0) return;
+
+      setAuthError(null);
+      setAuthInfo(null);
+      setAuthBusy(true);
+
+      try {
+        clearRecaptcha();
+        const verifier = new RecaptchaVerifier(auth, containerId, {
+          size: 'invisible',
+        });
+        recaptchaRef.current = verifier;
+        const result = await signInWithPhoneNumber(auth, e164Phone, verifier);
+        confirmationRef.current = result;
+        setPhoneE164Pending(e164Phone);
+        setPhoneOtpSent(true);
+        setAuthInfo(`6-digit SMS verification code sent to ${e164Phone}.`);
+        startOtpCountdown(60);
+      } catch (error) {
+        clearRecaptcha();
+        setAuthError(mapFirebaseAuthError(error, 'Could not send SMS verification code.'));
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [authBusy, phoneCooldownSeconds, clearRecaptcha, startOtpCountdown]
+  );
+
+  const confirmPhoneOtp = useCallback(async (rawOtp: string) => {
+    const confirmation = confirmationRef.current;
+    if (!confirmation) {
+      setAuthError('Request a new OTP code first.');
+      return;
+    }
+    const cleanOtp = rawOtp.replace(/\D/g, '').slice(0, 6);
+    if (cleanOtp.length !== 6) {
+      setAuthError('Enter the 6-digit OTP code sent via SMS.');
+      return;
+    }
+
+    setAuthError(null);
+    setAuthInfo(null);
+    setAuthBusy(true);
+    try {
+      await confirmation.confirm(cleanOtp);
+    } catch (error) {
+      setAuthError(mapFirebaseAuthError(error, 'Could not verify OTP code.'));
+    } finally {
+      setAuthBusy(false);
     }
   }, []);
 
   const logout = useCallback(async () => {
     setAuthError(null);
+    setAuthInfo(null);
+    resetPhoneAuth();
     await signOut(auth);
-  }, []);
+  }, [resetPhoneAuth]);
 
-  const checkHandleAvailable = useCallback(async (rawHandle: string): Promise<boolean> => {
-    const clean = sanitizeHandle(rawHandle);
-    if (validateHandle(clean)) return false;
-    if (profile && profile.handle === clean) return true;
-    const path = `handles/${clean}`;
-    try {
-      const snap = await getDoc(doc(db, 'handles', clean));
-      return !snap.exists();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
-    }
-  }, [profile]);
+  const checkHandleAvailable = useCallback(
+    async (rawHandle: string): Promise<boolean> => {
+      const clean = sanitizeHandle(rawHandle);
+      if (validateHandle(clean)) return false;
+      if (profile && profile.handle === clean) return true;
+      const path = `handles/${clean}`;
+      try {
+        const snap = await getDoc(doc(db, 'handles', clean));
+        if (!snap.exists()) return true;
+        return Boolean(user && snap.data()?.uid === user.uid);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, path);
+      }
+    },
+    [profile, user]
+  );
 
   const registerProfile = useCallback(
     async (payload: RegistrationPayload) => {
       if (!user) throw new Error('Sign in required.');
+
+      // Never overwrite an existing user's profile or wallet
+      const [existingProfileSnap, existingWalletSnap, existingUserSnap, existingSettingsSnap] =
+        await Promise.all([
+          getDoc(doc(db, 'publicProfiles', user.uid)),
+          getDoc(doc(db, 'wallets', user.uid)),
+          getDoc(doc(db, 'users', user.uid)),
+          getDoc(doc(db, 'userSettings', user.uid)),
+        ]);
+
+      if (existingProfileSnap.exists() && existingWalletSnap.exists()) {
+        return;
+      }
+
       const cleanHandle = sanitizeHandle(payload.handle);
       const handleErr = validateHandle(cleanHandle);
       if (handleErr) throw new Error(handleErr);
@@ -312,14 +551,16 @@ export function useAuthAndProfile() {
       const cleanName = payload.displayName.trim().slice(0, VALIDATION.DISPLAY_NAME_MAX);
       const bio = payload.bio.trim().slice(0, VALIDATION.BIO_MAX);
       const location = payload.location.trim().slice(0, VALIDATION.LOCATION_MAX);
-      const phone = payload.phone.trim().slice(0, VALIDATION.PHONE_MAX);
+      const verifiedPhone = user.phoneNumber?.trim() || '';
+      const phone = (verifiedPhone || payload.phone).trim().slice(0, VALIDATION.PHONE_MAX);
+      const cleanEmail = (user.email || '').trim().slice(0, 160);
       const avatarUrl = payload.avatarUrl.slice(0, VALIDATION.AVATAR_URL_MAX);
       const accountNumber = deriveAccountNumber(user.uid);
 
       const handleRef = doc(db, 'handles', cleanHandle);
       try {
         const existingHandle = await getDoc(handleRef);
-        if (existingHandle.exists()) {
+        if (existingHandle.exists() && existingHandle.data()?.uid !== user.uid) {
           throw new Error(`@${cleanHandle} is already taken. Try another username.`);
         }
       } catch (err) {
@@ -327,6 +568,10 @@ export function useAuthAndProfile() {
           throw err;
         }
         handleFirestoreError(err, OperationType.GET, `handles/${cleanHandle}`);
+      }
+
+      if (!user.displayName) {
+        await updateFirebaseAuthProfile(user, { displayName: cleanName }).catch(() => undefined);
       }
 
       const phoneKey = phone ? await hashPhoneLookupKey(phone) : null;
@@ -339,57 +584,66 @@ export function useAuthAndProfile() {
         createdAt: now,
       });
 
-      batch.set(doc(db, 'users', user.uid), {
-        uid: user.uid,
-        email: (user.email || `${user.uid}@jnconnect.app`).slice(0, 160),
-        phone,
-        handle: cleanHandle,
-        displayName: cleanName,
-        createdAt: now,
-        updatedAt: now,
-      });
+      if (!existingUserSnap.exists()) {
+        batch.set(doc(db, 'users', user.uid), {
+          uid: user.uid,
+          email: cleanEmail,
+          phone,
+          handle: cleanHandle,
+          displayName: cleanName,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
 
-      batch.set(doc(db, 'publicProfiles', user.uid), {
-        uid: user.uid,
-        handle: cleanHandle,
-        displayName: cleanName,
-        bio,
-        work: '',
-        school: '',
-        relationshipStatus: '',
-        avatarUrl,
-        coverUrl: '',
-        location,
-        accountNumber,
-        privacyBio: 'public',
-        privacyWork: 'public',
-        privacySchool: 'public',
-        privacyRelationship: 'followers',
-        privacyLocation: 'public',
-        isPublic: true,
-        followersCount: 0,
-        followingCount: 0,
-        postsCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      });
+      if (!existingProfileSnap.exists()) {
+        batch.set(doc(db, 'publicProfiles', user.uid), {
+          uid: user.uid,
+          handle: cleanHandle,
+          displayName: cleanName,
+          bio,
+          work: '',
+          school: '',
+          relationshipStatus: '',
+          avatarUrl,
+          coverUrl: '',
+          location,
+          accountNumber,
+          privacyBio: 'public',
+          privacyWork: 'public',
+          privacySchool: 'public',
+          privacyRelationship: 'followers',
+          privacyLocation: 'public',
+          isPublic: true,
+          followersCount: 0,
+          followingCount: 0,
+          postsCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
 
-      batch.set(doc(db, 'userSettings', user.uid), {
-        ...buildDefaultUserSettings(user.uid),
-        createdAt: now,
-        updatedAt: now,
-      });
+      if (!existingSettingsSnap.exists()) {
+        batch.set(doc(db, 'userSettings', user.uid), {
+          ...buildDefaultUserSettings(user.uid),
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
 
-      batch.set(doc(db, 'wallets', user.uid), {
-        uid: user.uid,
-        balance: 0,
-        currency: 'NGN',
-        totalSent: 0,
-        totalReceived: 0,
-        lastTxId: 'init',
-        createdAt: now,
-        updatedAt: now,
-      });
+      // New user wallets ALWAYS start at ₦0.00; existing wallets are never overwritten
+      if (!existingWalletSnap.exists()) {
+        batch.set(doc(db, 'wallets', user.uid), {
+          uid: user.uid,
+          balance: 0,
+          currency: 'NGN',
+          totalSent: 0,
+          totalReceived: 0,
+          lastTxId: 'init',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
 
       const directoryData = {
         uid: user.uid,
@@ -641,7 +895,7 @@ export function useAuthAndProfile() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+          'X-Firebase-Auth': idToken,
         },
         body: JSON.stringify({
           newPin,
@@ -688,7 +942,11 @@ export function useAuthAndProfile() {
 
   const changeAccountPassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<string> => {
-      if (!user || !user.email) throw new Error('Signed-in email account is required.');
+      if (!user || !user.email) {
+        throw new Error(
+          'Password login requires an email address on your Firebase account (accounts created with Phone Number sign in via SMS OTP).'
+        );
+      }
       if (newPassword.length < 8) {
         throw new Error('New password must be at least 8 characters long.');
       }
@@ -705,7 +963,6 @@ export function useAuthAndProfile() {
           return 'Account password updated successfully.';
         }
 
-        // Google-linked user: reauthenticate with Google and attach an email+password credential
         await reauthenticateWithPopup(user, googleProvider);
         const cred = EmailAuthProvider.credential(user.email, newPassword);
         await linkWithCredential(user, cred);
@@ -745,8 +1002,21 @@ export function useAuthAndProfile() {
     account,
     wallet,
     settings: effectiveSettings,
+    authBusy,
     authError,
+    authInfo,
+    phoneE164Pending,
+    phoneOtpSent,
+    phoneCooldownSeconds,
+    setAuthError,
+    clearAuthFeedback,
     signInWithGoogle,
+    signUpWithEmail,
+    signInWithEmail,
+    sendPasswordReset,
+    startPhoneOtp,
+    confirmPhoneOtp,
+    resetPhoneAuth,
     logout,
     checkHandleAvailable,
     registerProfile,

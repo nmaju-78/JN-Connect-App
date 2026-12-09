@@ -19,6 +19,8 @@ val keystoreProps = Properties().apply {
 
 val apiBaseUrl = (project.findProperty("JN_API_BASE_URL") as? String ?: "https://ais-pre-up7dxpnnxwsdyqmdhpat4o-763515016047.europe-west1.run.app")
     .trimEnd('/')
+val firebaseAppId = (project.findProperty("JN_FIREBASE_ANDROID_APP_ID") as? String ?: "1:288731814235:web:bc042397b911401e13a27e")
+    .trim()
 
 android {
     namespace = "com.jnconnect.app"
@@ -41,7 +43,7 @@ android {
         buildConfigField("String", "FIREBASE_PROJECT_ID", "\"intrepid-spirit-hg33w\"")
         buildConfigField("String", "FIRESTORE_DATABASE_ID", "\"ai-studio-86b5298e-b652-4b6b-a0c3-f068703a6cb7\"")
         buildConfigField("String", "FIREBASE_API_KEY", "\"AIzaSyB8WYsN0yyRNvduu0tebyzKqztmEKs9f2A\"")
-        buildConfigField("String", "FIREBASE_APP_ID", "\"1:288731814235:web:bc042397b911401e13a27e\"")
+        buildConfigField("String", "FIREBASE_APP_ID", "\"$firebaseAppId\"")
         buildConfigField("String", "FIREBASE_AUTH_DOMAIN", "\"intrepid-spirit-hg33w.firebaseapp.com\"")
         buildConfigField("String", "FIREBASE_STORAGE_BUCKET", "\"intrepid-spirit-hg33w.firebasestorage.app\"")
         buildConfigField("String", "FIREBASE_SENDER_ID", "\"288731814235\"")

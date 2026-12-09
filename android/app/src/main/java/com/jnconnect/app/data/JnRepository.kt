@@ -513,7 +513,9 @@ class JnRepository(
         onProgress: (Float) -> Unit
     ) {
         val caption = captionRaw.trim().take(Validation.CAPTION_MAX)
-        if (caption.isBlank()) throw IllegalArgumentException("Write a caption before publishing.")
+        if (mediaType == "text" && caption.isBlank()) {
+            throw IllegalArgumentException("Write a caption before publishing.")
+        }
 
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
         val idToken = user.getIdToken(false).await().token
@@ -521,7 +523,19 @@ class JnRepository(
 
         val finalMediaUrl = when {
             mediaType == "text" || mediaUri == null -> ""
-            else -> api.uploadMediaChunked(context, idToken, mediaUri, onProgress)
+            mediaType == "photo" -> {
+                onProgress(0.25f)
+                val compressed = runCatching {
+                    api.compressImageUriToDataUrl(context, mediaUri, 1080, 420_000)
+                }.getOrNull()
+                if (!compressed.isNullOrBlank()) {
+                    onProgress(1f)
+                    compressed
+                } else {
+                    api.uploadMediaChunked(context, idToken, mediaUri, isVideo = false, onProgress = onProgress)
+                }
+            }
+            else -> api.uploadMediaChunked(context, idToken, mediaUri, isVideo = true, onProgress = onProgress)
         }
 
         val postId = "p_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"

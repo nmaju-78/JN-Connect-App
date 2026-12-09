@@ -209,7 +209,8 @@ service cloud.firestore {
         && data.visibility == 'public'
         && data.mediaType in ['text', 'photo', 'video']
         && data.mediaUrl is string && data.mediaUrl.size() <= 600000
-        && data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 2000
+        && data.caption is string && data.caption.size() <= 2000
+        && (data.caption.size() >= 1 || (data.mediaType in ['photo', 'video'] && data.mediaUrl.size() >= 1))
         && data.category in ['Moment', 'Reel', 'Update']
         && data.likesCount is number && data.likesCount >= 0
         && data.commentsCount is number && data.commentsCount >= 0

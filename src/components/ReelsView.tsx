@@ -7,7 +7,7 @@ import {
   Pause,
   Play,
   Plus,
-  RotateCcw,
+  Radio,
   Send,
   Volume2,
   VolumeX,
@@ -16,6 +16,7 @@ import { SHOWCASE_REELS } from '../data/showcaseContent';
 import { useViewportVideoController } from '../hooks/useViewportVideoController';
 import type { Post, PublicProfile } from '../types';
 import { Avatar } from './Avatar';
+import { MediaVideo } from './MediaVideo';
 
 interface ReelsViewProps {
   currentUser: PublicProfile;
@@ -23,12 +24,15 @@ interface ReelsViewProps {
   profiles: PublicProfile[];
   followingIds: Set<string>;
   likedPostIds: Set<string>;
+  activeLiveCount?: number;
   onOpenComposeVideo: () => void;
+  onOpenLive?: () => void;
   onToggleLike: (postId: string) => Promise<void>;
   onOpenComments: (postId: string, authorName: string) => void;
   onToggleFollow: (target: PublicProfile) => Promise<void>;
   onOpenChat: (target: PublicProfile) => void;
   onOpenSendMoney: (target: PublicProfile) => void;
+  onDeletePost?: (postId: string) => Promise<void>;
 }
 
 export function ReelsView({
@@ -37,16 +41,17 @@ export function ReelsView({
   profiles,
   followingIds,
   likedPostIds,
+  activeLiveCount = 0,
   onOpenComposeVideo,
+  onOpenLive,
   onToggleLike,
   onOpenComments,
   onToggleFollow,
   onOpenChat,
   onOpenSendMoney,
+  onDeletePost,
 }: ReelsViewProps) {
   const [showcaseLikes, setShowcaseLikes] = useState<Record<string, boolean>>({});
-  const [mediaErrorIds, setMediaErrorIds] = useState<Record<string, boolean>>({});
-  const [retryVersions, setRetryVersions] = useState<Record<string, number>>({});
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const profileMap = useMemo(() => {
@@ -87,6 +92,16 @@ export function ReelsView({
       <div className="absolute top-3 left-4 right-4 z-20 flex items-center justify-between pointer-events-none">
         <span className="font-display text-sm font-bold text-white drop-shadow">Reels</span>
         <div className="flex items-center gap-2 pointer-events-auto">
+          {onOpenLive && (
+            <button
+              type="button"
+              onClick={onOpenLive}
+              className="min-h-[44px] px-3.5 rounded-full bg-rose-600/90 hover:bg-rose-600 backdrop-blur-md text-white text-xs font-semibold flex items-center gap-1.5 shadow cursor-pointer"
+            >
+              <Radio className="w-3.5 h-3.5" />
+              <span>{activeLiveCount > 0 ? `Live (${activeLiveCount})` : 'Live'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={toggleMute}
@@ -128,56 +143,22 @@ export function ReelsView({
               ref={registerContainer(post.id)}
               className="h-full w-full snap-start snap-always relative flex items-center justify-center bg-black"
             >
-              {mediaErrorIds[post.id] ? (
-                <div className="px-6 text-center max-w-xs space-y-3">
-                  <p className="text-sm font-semibold text-white">Video unavailable</p>
-                  <p className="text-xs text-zinc-400 leading-relaxed">
-                    This video could not load or uses a codec unsupported by this browser.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMediaErrorIds((prev) => ({ ...prev, [post.id]: false }));
-                      setRetryVersions((prev) => ({ ...prev, [post.id]: (prev[post.id] || 0) + 1 }));
-                    }}
-                    className="min-h-[40px] px-4 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Retry</span>
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <video
-                    key={`${post.id}_${retryVersions[post.id] || 0}`}
-                    ref={registerVideo(post.id)}
-                    src={post.mediaUrl}
-                    playsInline
-                    loop
-                    preload="metadata"
-                    muted={activeId === post.id ? muted : true}
-                    onPlay={() => handleVideoPlay(post.id)}
-                    onPause={() => handleVideoPause(post.id)}
-                    onVolumeChange={() => handleVideoVolumeChange(post.id)}
-                    onError={() => setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))}
-                    onClick={() => togglePlay(post.id)}
-                    className="w-full h-full object-cover cursor-pointer"
-                  />
-
-                  {isPaused && (
-                    <button
-                      type="button"
-                      onClick={() => togglePlay(post.id)}
-                      aria-label="Play video"
-                      className="absolute inset-0 flex items-center justify-center bg-black/25 cursor-pointer"
-                    >
-                      <div className="w-16 h-16 rounded-full bg-black/60 backdrop-blur-md text-white flex items-center justify-center">
-                        <Play className="w-7 h-7 ml-0.5 fill-current" />
-                      </div>
-                    </button>
-                  )}
-                </>
-              )}
+              <MediaVideo
+                postId={post.id}
+                src={post.mediaUrl}
+                videoRefCallback={registerVideo(post.id)}
+                muted={activeId === post.id ? muted : true}
+                controls={false}
+                variant="reels"
+                isPaused={isPaused}
+                isMine={isMine}
+                onDeletePost={isMine && onDeletePost ? () => onDeletePost(post.id) : undefined}
+                onTogglePlay={() => togglePlay(post.id)}
+                onToggleMute={toggleMute}
+                onPlay={() => handleVideoPlay(post.id)}
+                onPause={() => handleVideoPause(post.id)}
+                onVolumeChange={() => handleVideoVolumeChange(post.id)}
+              />
 
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-60 bg-gradient-to-t from-black/85 via-black/45 to-transparent" />
 

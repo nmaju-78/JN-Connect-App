@@ -7,6 +7,7 @@ import {
   Camera,
   Check,
   Edit3,
+  Flag,
   GraduationCap,
   Heart,
   HeartHandshake,
@@ -21,8 +22,6 @@ import {
   Settings,
   UserCheck,
   UserPlus,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import type { ProfileUpdatePayload } from '../hooks/useAuthAndProfile';
@@ -30,26 +29,31 @@ import { useViewportVideoController } from '../hooks/useViewportVideoController'
 import { compressImageToDataUrl } from '../lib/media';
 import {
   RELATIONSHIP_OPTIONS,
-  formatCurrency,
   formatRelativeTime,
   sanitizeHandle,
   validateHandle,
 } from '../lib/validation';
-import type { MediaType, Post, PrivacyLevel, PublicProfile, RelationshipStatus } from '../types';
+import type { MediaType, Page, Post, PrivacyLevel, PublicProfile, RelationshipStatus } from '../types';
 import { Avatar } from './Avatar';
+import { MediaVideo } from './MediaVideo';
+import { PageEditorModal, type PageFormValues } from './PageEditorModal';
 
 interface ProfileViewProps {
   currentUser: PublicProfile;
   targetProfile: PublicProfile;
   posts: Post[];
+  pages?: Page[];
   isFollowing: boolean;
-  walletBalance?: number;
   openEditorOnMount?: boolean;
   onConsumeOpenEditor?: () => void;
+  openCreatePageOnMount?: boolean;
+  onConsumeOpenCreatePage?: () => void;
   onBack?: () => void;
   onOpenCompose?: (defaultType: MediaType) => void;
   onOpenSettings: () => void;
-  onOpenWallet?: () => void;
+  onOpenPage?: (pageId: string) => void;
+  onCheckPageHandle?: (handle: string, currentPageId?: string) => Promise<boolean>;
+  onCreatePage?: (values: PageFormValues) => Promise<Page>;
   onCheckHandle: (handle: string) => Promise<boolean>;
   onUpdateProfile: (payload: ProfileUpdatePayload) => Promise<void>;
   onToggleFollow: (target: PublicProfile) => Promise<void>;
@@ -57,10 +61,11 @@ interface ProfileViewProps {
   onOpenChat: (target: PublicProfile) => void;
   onOpenSendMoney: (target: PublicProfile) => void;
   onOpenComments: (postId: string, authorName: string) => void;
+  onDeletePost?: (postId: string) => Promise<void>;
   onSignOut: () => Promise<void>;
 }
 
-type ProfileSectionTab = 'posts' | 'photos' | 'videos' | 'about';
+type ProfileSectionTab = 'posts' | 'photos' | 'videos' | 'pages' | 'about';
 
 const PRIVACY_LABELS: Record<PrivacyLevel, string> = {
   public: 'Public',
@@ -84,14 +89,18 @@ export function ProfileView({
   currentUser,
   targetProfile,
   posts,
+  pages = [],
   isFollowing,
-  walletBalance,
   openEditorOnMount = false,
   onConsumeOpenEditor,
+  openCreatePageOnMount = false,
+  onConsumeOpenCreatePage,
   onBack,
   onOpenCompose,
   onOpenSettings,
-  onOpenWallet,
+  onOpenPage,
+  onCheckPageHandle,
+  onCreatePage,
   onCheckHandle,
   onUpdateProfile,
   onToggleFollow,
@@ -99,12 +108,14 @@ export function ProfileView({
   onOpenChat,
   onOpenSendMoney,
   onOpenComments,
+  onDeletePost,
   onSignOut,
 }: ProfileViewProps) {
   const isMe = currentUser.uid === targetProfile.uid;
 
   const [sectionTab, setSectionTab] = useState<ProfileSectionTab>('posts');
   const [editing, setEditing] = useState(openEditorOnMount && isMe);
+  const [createPageOpen, setCreatePageOpen] = useState(openCreatePageOnMount && isMe);
   const [displayName, setDisplayName] = useState(targetProfile.displayName);
   const [handle, setHandle] = useState(targetProfile.handle);
   const [handleAvailable, setHandleAvailable] = useState<boolean | null>(true);
@@ -137,6 +148,10 @@ export function ProfileView({
   const [error, setError] = useState<string | null>(null);
   const [coverFailed, setCoverFailed] = useState(false);
   const [mediaErrorIds, setMediaErrorIds] = useState<Record<string, boolean>>({});
+  const [lightboxPhoto, setLightboxPhoto] = useState<{
+    url: string;
+    caption: string;
+  } | null>(null);
 
   React.useEffect(() => {
     setCoverFailed(false);
@@ -149,6 +164,20 @@ export function ProfileView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openEditorOnMount]);
+
+  React.useEffect(() => {
+    if (openCreatePageOnMount && isMe) {
+      setSectionTab('pages');
+      setCreatePageOpen(true);
+      onConsumeOpenCreatePage?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openCreatePageOnMount]);
+
+  const profilePages = useMemo(
+    () => pages.filter((pg) => pg.ownerUid === targetProfile.uid),
+    [pages, targetProfile.uid]
+  );
 
   const userPosts = useMemo(
     () => posts.filter((p) => p.authorUid === targetProfile.uid),
@@ -431,16 +460,26 @@ export function ProfileView({
                 <button
                   type="button"
                   onClick={() => onOpenCompose('photo')}
-                  className="flex-1 min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  className="flex-1 min-w-[130px] min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                 >
                   <Plus className="w-4 h-4" />
                   <span>Add Post / Reel</span>
                 </button>
               )}
+              {onCreatePage && (
+                <button
+                  type="button"
+                  onClick={() => setCreatePageOpen(true)}
+                  className="flex-1 min-w-[125px] min-h-[42px] px-4 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Flag className="w-4 h-4" />
+                  <span>Create Page</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={openEditor}
-                className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#F0F2F5] hover:bg-slate-200 text-slate-900 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                className="flex-1 min-w-[120px] min-h-[42px] px-4 rounded-xl bg-[#F0F2F5] hover:bg-slate-200 text-slate-900 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Edit3 className="w-4 h-4" />
                 <span>Edit Profile</span>
@@ -503,24 +542,6 @@ export function ProfileView({
               <p className="text-xs text-slate-500">Following</p>
             </div>
           </div>
-
-          {isMe && walletBalance !== undefined && (
-            <button
-              type="button"
-              onClick={onOpenWallet}
-              className="mt-3.5 w-full px-4 py-2.5 rounded-xl bg-emerald-50/80 hover:bg-emerald-50 border border-emerald-200/80 flex items-center justify-between text-left transition-colors cursor-pointer"
-            >
-              <div>
-                <p className="text-[11px] font-semibold text-emerald-800">
-                  JN Naira Wallet Balance
-                </p>
-                <p className="font-mono-num text-base font-bold text-slate-900 mt-0.5">
-                  {formatCurrency(walletBalance)}
-                </p>
-              </div>
-              <span className="text-xs font-semibold text-emerald-700">Open Wallet</span>
-            </button>
-          )}
         </div>
 
         {/* FB-Style Profile Sub-Tabs */}
@@ -530,6 +551,7 @@ export function ProfileView({
               { id: 'posts', label: 'Posts' },
               { id: 'photos', label: `Photos (${photoPosts.length})` },
               { id: 'videos', label: `Reels (${videoPosts.length})` },
+              { id: 'pages', label: `Pages (${profilePages.length})` },
               { id: 'about', label: 'About' },
             ] as Array<{ id: ProfileSectionTab; label: string }>
           ).map((tab) => (
@@ -548,6 +570,119 @@ export function ProfileView({
           ))}
         </div>
       </div>
+
+      {/* Pages Tab */}
+      {sectionTab === 'pages' && (
+        <div className="bg-white rounded-2xl border border-slate-200/85 p-4 sm:p-5 shadow-2xs space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">
+                {isMe ? 'Your Pages' : `Pages by ${targetProfile.displayName}`}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {isMe
+                  ? 'Public Pages you manage for your brand, shop, or community.'
+                  : `Public Pages managed by @${targetProfile.handle}.`}
+              </p>
+            </div>
+            {isMe && onCreatePage && (
+              <button
+                type="button"
+                onClick={() => setCreatePageOpen(true)}
+                className="min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Create Page</span>
+              </button>
+            )}
+          </div>
+
+          {profilePages.length === 0 ? (
+            <div className="py-6 text-center space-y-2.5">
+              <Flag className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="text-sm font-semibold text-slate-800">
+                {isMe ? 'No Pages created yet' : 'No public Pages yet'}
+              </p>
+              <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                {isMe
+                  ? 'Create a dedicated Page from your Profile with its own @handle, cover photo, followers, and posts.'
+                  : `${targetProfile.displayName} has not launched a Page yet.`}
+              </p>
+              {isMe && onCreatePage && (
+                <button
+                  type="button"
+                  onClick={() => setCreatePageOpen(true)}
+                  className="mt-2 min-h-[42px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Create a Page</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {profilePages.map((pg) => (
+                <div
+                  key={pg.id}
+                  className="rounded-2xl border border-slate-200/85 overflow-hidden bg-slate-50/40 flex flex-col"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenPage?.(pg.id)}
+                    className="text-left block w-full cursor-pointer group"
+                  >
+                    <div className="h-20 bg-gradient-to-br from-emerald-700 via-teal-800 to-slate-900 overflow-hidden">
+                      {pg.coverUrl && (
+                        <img
+                          src={pg.coverUrl}
+                          alt={`${pg.name} cover`}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                        />
+                      )}
+                    </div>
+                    <div className="px-3.5 pb-2.5">
+                      <div className="-mt-6 mb-1.5 inline-block">
+                        <Avatar
+                          src={pg.avatarUrl}
+                          name={pg.name}
+                          size="md"
+                          className="ring-4 ring-white shadow-sm"
+                        />
+                      </div>
+                      <h3 className="font-display text-sm font-bold text-slate-900 truncate group-hover:text-emerald-700">
+                        {pg.name}
+                      </h3>
+                      <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                        @{pg.handle} · {pg.category}
+                      </p>
+                      {pg.bio && (
+                        <p className="text-xs text-slate-600 line-clamp-2 mt-1.5 leading-relaxed">
+                          {pg.bio}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                  <div className="mt-auto px-3.5 py-2.5 border-t border-slate-200/70 flex items-center justify-between gap-2 bg-white">
+                    <span className="text-[11px] text-slate-500 font-mono-num">
+                      {pg.followersCount} followers · {pg.postsCount} posts
+                    </span>
+                    {onOpenPage && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenPage(pg.id)}
+                        className="min-h-[34px] px-3 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold cursor-pointer"
+                      >
+                        {isMe ? 'Manage' : 'Open'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* About / Intro Tab */}
       {sectionTab === 'about' && (
@@ -653,15 +788,26 @@ export function ProfileView({
                       Photo unavailable
                     </div>
                   ) : (
-                    <img
-                      src={post.mediaUrl}
-                      alt={post.caption || 'Profile photo'}
-                      referrerPolicy="no-referrer"
-                      onError={() =>
-                        setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightboxPhoto({
+                          url: post.mediaUrl,
+                          caption: post.caption,
+                        })
                       }
-                      className="w-full h-full object-cover"
-                    />
+                      className="block w-full h-full cursor-pointer"
+                    >
+                      <img
+                        src={post.mediaUrl}
+                        alt={post.caption || 'Profile photo'}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
                   )}
                 </div>
               ))}
@@ -699,55 +845,44 @@ export function ProfileView({
                         Photo could not be displayed.
                       </div>
                     ) : (
-                      <img
-                        src={post.mediaUrl}
-                        alt={post.caption || `Photo by ${targetProfile.displayName}`}
-                        referrerPolicy="no-referrer"
-                        onError={() =>
-                          setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLightboxPhoto({
+                            url: post.mediaUrl,
+                            caption: post.caption,
+                          })
                         }
-                        className="w-full max-h-80 object-cover"
-                      />
+                        className="block w-full bg-slate-100 cursor-pointer"
+                      >
+                        <img
+                          src={post.mediaUrl}
+                          alt={post.caption || `Photo by ${targetProfile.displayName}`}
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
+                          }
+                          className="w-full max-h-[420px] object-contain mx-auto"
+                        />
+                      </button>
                     )
                   )}
                   {post.mediaType === 'video' && post.mediaUrl && (
-                    <div ref={registerContainer(post.id)} className="relative bg-black">
-                      {mediaErrorIds[post.id] ? (
-                        <div className="py-10 px-4 text-center text-xs text-slate-300">
-                          Video is unavailable or uses an unsupported codec on this browser.
-                        </div>
-                      ) : (
-                        <>
-                          <video
-                            ref={registerVideo(post.id)}
-                            src={post.mediaUrl}
-                            controls
-                            playsInline
-                            loop
-                            preload="metadata"
-                            muted={activeVideoId === post.id ? videoMuted : true}
-                            onPlay={() => handleVideoPlay(post.id)}
-                            onPause={() => handleVideoPause(post.id)}
-                            onVolumeChange={() => handleVideoVolumeChange(post.id)}
-                            onError={() =>
-                              setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
-                            }
-                            className="w-full max-h-80 bg-black"
-                          />
-                          <button
-                            type="button"
-                            onClick={toggleMute}
-                            aria-label={videoMuted ? 'Unmute video' : 'Mute video'}
-                            className="absolute top-2.5 right-2.5 z-10 min-h-[36px] min-w-[36px] rounded-xl bg-black/60 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer"
-                          >
-                            {videoMuted ? (
-                              <VolumeX className="w-4 h-4" />
-                            ) : (
-                              <Volume2 className="w-4 h-4" />
-                            )}
-                          </button>
-                        </>
-                      )}
+                    <div ref={registerContainer(post.id)} className="w-full overflow-hidden">
+                      <MediaVideo
+                        postId={post.id}
+                        src={post.mediaUrl}
+                        videoRefCallback={registerVideo(post.id)}
+                        muted={activeVideoId === post.id ? videoMuted : true}
+                        controls
+                        variant="profile"
+                        isMine={isMe}
+                        onDeletePost={isMe && onDeletePost ? () => onDeletePost(post.id) : undefined}
+                        onToggleMute={toggleMute}
+                        onPlay={() => handleVideoPlay(post.id)}
+                        onPause={() => handleVideoPause(post.id)}
+                        onVolumeChange={() => handleVideoVolumeChange(post.id)}
+                      />
                     </div>
                   )}
                   <div className="p-4">
@@ -1012,6 +1147,54 @@ export function ProfileView({
             </form>
           </div>
         </div>
+      )}
+      {/* Full-Screen Photo Lightbox */}
+      {lightboxPhoto && (
+        <div
+          className="fixed inset-0 z-50 bg-black/92 backdrop-blur-xs flex flex-col justify-between p-4 pb-safe"
+          onClick={() => setLightboxPhoto(null)}
+        >
+          <div className="flex items-center justify-between gap-3 text-white">
+            <p className="text-sm font-bold truncate">{targetProfile.displayName}</p>
+            <button
+              type="button"
+              onClick={() => setLightboxPhoto(null)}
+              aria-label="Close photo"
+              className="min-h-[42px] min-w-[42px] rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div
+            className="flex-1 flex items-center justify-center min-h-0 py-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={lightboxPhoto.url}
+              alt={lightboxPhoto.caption || targetProfile.displayName}
+              referrerPolicy="no-referrer"
+              className="max-w-full max-h-full object-contain rounded-lg"
+            />
+          </div>
+          {lightboxPhoto.caption && (
+            <p className="text-sm text-white/90 text-center max-w-xl mx-auto line-clamp-3 pb-2">
+              {lightboxPhoto.caption}
+            </p>
+          )}
+        </div>
+      )}
+
+      {isMe && onCheckPageHandle && onCreatePage && (
+        <PageEditorModal
+          open={createPageOpen}
+          currentUser={currentUser}
+          onClose={() => setCreatePageOpen(false)}
+          onCheckPageHandle={onCheckPageHandle}
+          onSubmit={async (values) => {
+            await onCreatePage(values);
+            setSectionTab('pages');
+          }}
+        />
       )}
     </div>
   );

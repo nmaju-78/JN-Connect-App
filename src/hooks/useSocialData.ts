@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Timestamp,
   collection,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   increment,
   limit,
   onSnapshot,
@@ -18,10 +20,14 @@ import { deleteUploadedMedia } from '../lib/media';
 import {
   deriveAccountNumber,
   formatCurrency,
+  getLiveEligibility,
   hashPhoneLookupKey,
   sanitizeHandle,
   validateAmount,
   validateCaption,
+  validateHandle,
+  validatePageName,
+  validateWebsite,
   VALIDATION,
 } from '../lib/validation';
 import type {
@@ -29,12 +35,23 @@ import type {
   Conversation,
   DirectMessage,
   FollowRelation,
+  LiveComment,
+  LiveStream,
+  LiveTopic,
   MediaType,
+  Page,
+  PageCategory,
+  PageFollow,
   PaymentDirectoryEntry,
   Post,
   PostCategory,
   PostComment,
   PublicProfile,
+  Story,
+  StoryGradient,
+  StoryMediaType,
+  StoryReaction,
+  StoryView,
   SupportCategory,
   TransactionType,
   UserSettings,
@@ -74,7 +91,9 @@ export interface WalletProcessInput {
   recipient?: PublicProfile;
   notifyInChat?: boolean;
   bankName?: string;
+  bankCode?: string;
   accountNumber?: string;
+  accountHolderName?: string;
   network?: string;
   phoneNumber?: string;
   planId?: string;
@@ -84,6 +103,35 @@ export interface WalletProcessInput {
   cableProvider?: string;
   smartcardNumber?: string;
   packageId?: string;
+}
+
+export interface NigerianBankItem {
+  name: string;
+  code: string;
+}
+
+export interface BankResolveResult {
+  accountName: string;
+  accountNumber: string;
+  bankCode: string;
+  bankName: string;
+}
+
+export interface BankReceiveAccountResult {
+  virtualAccountAvailable: boolean;
+  mode: 'dedicated_virtual_account' | 'bank_transfer_checkout';
+  customerCode?: string;
+  bankName?: string;
+  accountNumber?: string;
+  accountName?: string;
+  message?: string;
+}
+
+export interface BankTransferCheckRef {
+  reference: string;
+  amount: number;
+  channel: string;
+  paidAt: string;
 }
 
 export interface WalletReceiptResult {
@@ -148,12 +196,24 @@ export function useSocialData(
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
   const [likedPostIds, setLikedPostIds] = useState<Set<string>>(new Set());
   const [rawConversations, setRawConversations] = useState<Conversation[]>([]);
+  const [rawLiveStreams, setRawLiveStreams] = useState<LiveStream[]>([]);
+  const [rawPages, setRawPages] = useState<Page[]>([]);
+  const [followingPageIds, setFollowingPageIds] = useState<Set<string>>(new Set());
+  const [rawStories, setRawStories] = useState<Story[]>([]);
+  const [viewedStoryIds, setViewedStoryIds] = useState<Set<string>>(new Set());
+  const [pendingStoryIds, setPendingStoryIds] = useState<Set<string>>(new Set());
+  const [storyNowMs, setStoryNowMs] = useState(() => Date.now());
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [transactionsLoaded, setTransactionsLoaded] = useState(false);
   const [blockedUsers, setBlockedUsers] = useState<BlockedUser[]>([]);
   const [loadingFeed, setLoadingFeed] = useState(true);
   const [pendingPostIds, setPendingPostIds] = useState<Set<string>>(new Set());
   const demoResetLastTxRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setStoryNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!uid || !profile) {
@@ -163,6 +223,12 @@ export function useSocialData(
       setFollowingIds(new Set());
       setLikedPostIds(new Set());
       setRawConversations([]);
+      setRawLiveStreams([]);
+      setRawPages([]);
+      setFollowingPageIds(new Set());
+      setRawStories([]);
+      setViewedStoryIds(new Set());
+      setPendingStoryIds(new Set());
       setTransactions([]);
       setTransactionsLoaded(false);
       setBlockedUsers([]);
@@ -249,6 +315,65 @@ export function useSocialData(
       }
     );
 
+    const unsubLiveStreams = onSnapshot(
+      query(collection(db, 'liveStreams'), where('status', 'in', ['live', 'ended']), limit(40)),
+      (snap) => {
+        const rows = snap.docs
+          .map((d) => ({ ...(d.data() as LiveStream), id: d.id }))
+          .sort((a, b) => {
+            if (a.status !== b.status) return a.status === 'live' ? -1 : 1;
+            const aMs = a.startedAt?.toMillis?.() ?? Date.now();
+            const bMs = b.startedAt?.toMillis?.() ?? Date.now();
+            return bMs - aMs;
+          });
+        setRawLiveStreams(rows);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'liveStreams');
+      }
+    );
+
+    const unsubPages = onSnapshot(
+      query(collection(db, 'pages'), where('isPublic', '==', true), limit(60)),
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...(d.data() as Page), id: d.id }));
+        setRawPages(sortByTimestampDesc(rows, 'createdAt'));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'pages');
+      }
+    );
+
+    const unsubPageFollows = onSnapshot(
+      query(collection(db, 'pageFollows'), where('followerUid', '==', uid), limit(200)),
+      (snap) => {
+        const set = new Set<string>();
+        snap.docs.forEach((d) => {
+          const rel = d.data() as PageFollow;
+          if (rel.pageId) set.add(rel.pageId);
+        });
+        setFollowingPageIds(set);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'pageFollows');
+      }
+    );
+
+    const unsubStories = onSnapshot(
+      query(collection(db, 'stories'), where('visibility', '==', 'public'), limit(100)),
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...(d.data() as Story), id: d.id }));
+        const pending = new Set(
+          snap.docs.filter((d) => d.metadata.hasPendingWrites).map((d) => d.id)
+        );
+        setPendingStoryIds(pending);
+        setRawStories(sortByTimestampDesc(rows, 'createdAt'));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'stories');
+      }
+    );
+
     return () => {
       unsubPosts();
       unsubProfiles();
@@ -256,6 +381,10 @@ export function useSocialData(
       unsubConversations();
       unsubTransactions();
       unsubBlocks();
+      unsubLiveStreams();
+      unsubPages();
+      unsubPageFollows();
+      unsubStories();
     };
   }, [uid, profile]);
 
@@ -309,6 +438,77 @@ export function useSocialData(
       ),
     [rawConversations, blockedUidSet]
   );
+
+  const liveStreams = useMemo(
+    () => rawLiveStreams.filter((s) => !blockedUidSet.has(s.hostUid)),
+    [rawLiveStreams, blockedUidSet]
+  );
+
+  const pages = useMemo(
+    () => rawPages.filter((pg) => !blockedUidSet.has(pg.ownerUid)),
+    [rawPages, blockedUidSet]
+  );
+
+  const stories = useMemo(
+    () =>
+      rawStories.filter((s) => {
+        if (blockedUidSet.has(s.authorUid)) return false;
+        const expMs = s.expiresAt?.toMillis?.();
+        if (typeof expMs === 'number' && expMs <= storyNowMs) return false;
+        return true;
+      }),
+    [rawStories, blockedUidSet, storyNowMs]
+  );
+
+  const storySyncIds = useMemo(
+    () =>
+      stories
+        .slice(0, 60)
+        .filter((s) => !pendingStoryIds.has(s.id) && VALIDATION.ID_PATTERN.test(s.id))
+        .map((s) => s.id),
+    [stories, pendingStoryIds]
+  );
+  const storySyncKey = storySyncIds.join(',');
+
+  useEffect(() => {
+    if (!uid || !profile || storySyncIds.length === 0) {
+      if (!uid || !profile) setViewedStoryIds(new Set());
+      return;
+    }
+
+    let cancelled = false;
+    const syncStoryViews = async () => {
+      try {
+        const results = await Promise.all(
+          storySyncIds.map(async (storyId) => {
+            try {
+              const snap = await getDoc(doc(db, 'stories', storyId, 'views', uid));
+              return snap.exists() ? storyId : null;
+            } catch {
+              return null;
+            }
+          })
+        );
+        if (!cancelled) {
+          setViewedStoryIds((prev) => {
+            const next = new Set(results.filter((id): id is string => Boolean(id)));
+            prev.forEach((id) => {
+              if (pendingStoryIds.has(id)) next.add(id);
+            });
+            return next;
+          });
+        }
+      } catch {
+        // Non-blocking
+      }
+    };
+
+    void syncStoryViews();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uid, Boolean(profile), storySyncKey]);
 
   const likeSyncIds = useMemo(
     () =>
@@ -393,16 +593,20 @@ export function useSocialData(
       mediaType: MediaType;
       mediaUrl: string;
       category: PostCategory;
+      page?: Page | null;
     }) => {
       if (!uid || !profile) throw new Error('Complete your profile first.');
       const capErr = validateCaption(input.caption, input.mediaType);
       if (capErr) throw new Error(capErr);
+      if (input.page && input.page.ownerUid !== uid) {
+        throw new Error('Only the owner of this Page can publish posts on it.');
+      }
 
       const postRef = doc(collection(db, 'posts'));
       const now = serverTimestamp();
       const batch = writeBatch(db);
 
-      batch.set(postRef, {
+      const postPayload: Record<string, unknown> = {
         id: postRef.id,
         authorUid: uid,
         authorName: profile.displayName,
@@ -417,7 +621,21 @@ export function useSocialData(
         commentsCount: 0,
         createdAt: now,
         updatedAt: now,
-      });
+      };
+
+      if (input.page) {
+        postPayload.pageId = input.page.id;
+        postPayload.pageName = input.page.name;
+        postPayload.pageHandle = input.page.handle;
+        postPayload.pageAvatar = input.page.avatarUrl;
+
+        batch.update(doc(db, 'pages', input.page.id), {
+          postsCount: increment(1),
+          updatedAt: now,
+        });
+      }
+
+      batch.set(postRef, postPayload);
 
       batch.update(doc(db, 'publicProfiles', uid), {
         postsCount: increment(1),
@@ -440,12 +658,14 @@ export function useSocialData(
         const localPost = posts.find((p) => p.id === postId);
         let mediaUrl = localPost?.mediaUrl || '';
         let authorUid = localPost?.authorUid || '';
+        let pageId = localPost?.pageId || '';
         if (!localPost) {
           const snap = await getDoc(doc(db, 'posts', postId));
           if (snap.exists()) {
             const data = snap.data() as Partial<Post>;
             mediaUrl = data.mediaUrl || '';
             authorUid = data.authorUid || '';
+            pageId = data.pageId || '';
           }
         }
         if (authorUid && authorUid !== uid) return;
@@ -461,6 +681,18 @@ export function useSocialData(
             postsCount: increment(-1),
             updatedAt: serverTimestamp(),
           });
+        }
+        if (pageId && VALIDATION.ID_PATTERN.test(pageId)) {
+          const pageSnap = await getDoc(doc(db, 'pages', pageId)).catch(() => null);
+          if (pageSnap?.exists()) {
+            const pageData = pageSnap.data() as Partial<Page>;
+            if (pageData.ownerUid === uid && (pageData.postsCount ?? 0) > 0) {
+              batch.update(doc(db, 'pages', pageId), {
+                postsCount: increment(-1),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
         }
         await batch.commit();
       } catch (error) {
@@ -881,7 +1113,11 @@ export function useSocialData(
 
   // Paystack Deposit Step 1: Initialize checkout (balance stays untouched)
   const initializePaystackDeposit = useCallback(
-    async (rawAmount: number, idempotencyKey: string): Promise<PaystackInitResult> => {
+    async (
+      rawAmount: number,
+      idempotencyKey: string,
+      channels?: string[]
+    ): Promise<PaystackInitResult> => {
       if (!uid || !wallet) throw new Error('Wallet is not ready.');
       const currentUser = auth.currentUser;
       if (!currentUser) throw new Error('Please sign in again.');
@@ -905,6 +1141,7 @@ export function useSocialData(
           amount: rounded,
           idempotencyKey,
           callbackUrl: `${window.location.origin}${window.location.pathname}`,
+          ...(channels && channels.length > 0 ? { channels } : {}),
         }),
       });
 
@@ -1133,6 +1370,109 @@ export function useSocialData(
     [logNonCompletedTransaction]
   );
 
+  const getNigerianBanks = useCallback(async (): Promise<NigerianBankItem[]> => {
+    const resp = await fetch('/api/wallet/banks', { cache: 'no-store' });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      banks?: NigerianBankItem[];
+      error?: string;
+    };
+    if (!resp.ok || !data.ok || !Array.isArray(data.banks)) {
+      throw new Error(data.error || 'Unable to load Nigerian bank directory.');
+    }
+    return data.banks;
+  }, []);
+
+  const resolveBankAccount = useCallback(
+    async (
+      accountNumber: string,
+      bankCode: string,
+      bankName?: string
+    ): Promise<BankResolveResult> => {
+      const currentUser = auth.currentUser;
+      if (!currentUser) throw new Error('Please sign in again.');
+      const idToken = await currentUser.getIdToken();
+      const resp = await fetch('/api/wallet/bank/resolve', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Auth': idToken,
+        },
+        body: JSON.stringify({
+          accountNumber: accountNumber.replace(/\D/g, '').slice(0, 10),
+          bankCode: bankCode.trim(),
+          bankName: bankName?.trim(),
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as Partial<BankResolveResult> & {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !data.accountName) {
+        throw new Error(data.error || 'Could not verify bank account holder name.');
+      }
+      return {
+        accountName: data.accountName,
+        accountNumber: data.accountNumber || accountNumber,
+        bankCode: data.bankCode || bankCode,
+        bankName: data.bankName || bankName || '',
+      };
+    },
+    []
+  );
+
+  const getBankReceiveAccount = useCallback(async (): Promise<BankReceiveAccountResult> => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) throw new Error('Please sign in again.');
+    const idToken = await currentUser.getIdToken();
+    const resp = await fetch('/api/wallet/bank-receive/account', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Firebase-Auth': idToken,
+      },
+      body: JSON.stringify({}),
+    });
+    const data = (await resp.json().catch(() => ({}))) as Partial<BankReceiveAccountResult> & {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || 'Unable to load bank receiving details.');
+    }
+    return {
+      virtualAccountAvailable: Boolean(data.virtualAccountAvailable),
+      mode: data.mode || 'bank_transfer_checkout',
+      customerCode: data.customerCode,
+      bankName: data.bankName,
+      accountNumber: data.accountNumber,
+      accountName: data.accountName,
+      message: data.message,
+    };
+  }, []);
+
+  const checkBankReceiveDeposits = useCallback(async (): Promise<BankTransferCheckRef[]> => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) throw new Error('Please sign in again.');
+    const idToken = await currentUser.getIdToken();
+    const resp = await fetch('/api/wallet/bank-receive/check', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'X-Firebase-Auth': idToken,
+      },
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      references?: BankTransferCheckRef[];
+      error?: string;
+    };
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || 'Unable to check incoming bank transfers.');
+    }
+    return Array.isArray(data.references) ? data.references : [];
+  }, []);
+
   const executeWalletTransaction = useCallback(
     async (input: WalletProcessInput): Promise<WalletReceiptResult> => {
       if (!uid || !profile || !wallet) throw new Error('Wallet is not ready.');
@@ -1181,11 +1521,12 @@ export function useSocialData(
           pin: input.pin,
           pinHash: settings?.pinHash || '',
           note: input.note,
-          accountHolderName: profile.displayName,
+          accountHolderName: input.accountHolderName || profile.displayName,
           recipientUid: input.recipient?.uid,
           recipientName: input.recipient?.displayName,
           recipientHandle: input.recipient?.handle,
           bankName: input.bankName,
+          bankCode: input.bankCode,
           accountNumber: input.accountNumber,
           network: input.network,
           phoneNumber: input.phoneNumber,
@@ -1320,12 +1661,560 @@ export function useSocialData(
     [uid, profile, wallet, settings, sendDirectMessage, logNonCompletedTransaction]
   );
 
+  const startLiveStream = useCallback(
+    async (input: { title: string; topic: LiveTopic }): Promise<string> => {
+      if (!uid || !profile) throw new Error('Complete your profile first.');
+      const eligibility = getLiveEligibility(profile.followersCount, profile.createdAt);
+      if (!eligibility.isEligible) {
+        throw new Error(
+          `Going Live requires at least ${VALIDATION.LIVE_MIN_FOLLOWERS.toLocaleString()} followers/friends or an account at least ${VALIDATION.LIVE_MIN_ACCOUNT_MONTHS} months (${VALIDATION.LIVE_MIN_ACCOUNT_DAYS} days) old.`
+        );
+      }
+      const cleanTitle = input.title.trim().slice(0, VALIDATION.LIVE_TITLE_MAX);
+      if (cleanTitle.length < VALIDATION.LIVE_TITLE_MIN) {
+        throw new Error(`Enter a live title (${VALIDATION.LIVE_TITLE_MIN}–${VALIDATION.LIVE_TITLE_MAX} characters).`);
+      }
+
+      const streamRef = doc(collection(db, 'liveStreams'));
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      batch.set(streamRef, {
+        id: streamRef.id,
+        hostUid: uid,
+        hostName: profile.displayName,
+        hostHandle: profile.handle,
+        hostAvatar: profile.avatarUrl,
+        hostFollowersCount: profile.followersCount,
+        title: cleanTitle,
+        topic: input.topic,
+        status: 'live',
+        viewerCount: 0,
+        likesCount: 0,
+        startedAt: now,
+        updatedAt: now,
+      });
+
+      try {
+        await batch.commit();
+        return streamRef.id;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, `liveStreams/${streamRef.id}`);
+      }
+    },
+    [uid, profile]
+  );
+
+  const endLiveStream = useCallback(
+    async (streamId: string) => {
+      if (!uid) return;
+      try {
+        await updateDoc(doc(db, 'liveStreams', streamId), {
+          status: 'ended',
+          viewerCount: 0,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `liveStreams/${streamId}`);
+      }
+    },
+    [uid]
+  );
+
+  const joinLiveViewer = useCallback(
+    async (streamId: string) => {
+      if (!uid || !profile) return;
+      const viewerRef = doc(db, 'liveStreams', streamId, 'viewers', uid);
+      const streamRef = doc(db, 'liveStreams', streamId);
+      try {
+        const existingViewer = await getDoc(viewerRef);
+        if (existingViewer.exists()) return;
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.set(viewerRef, {
+          uid,
+          streamId,
+          displayName: profile.displayName,
+          handle: profile.handle,
+          avatarUrl: profile.avatarUrl,
+          joinedAt: now,
+        });
+        batch.update(streamRef, {
+          viewerCount: increment(1),
+          updatedAt: now,
+        });
+        await batch.commit();
+      } catch {
+        // Non-blocking if stream just ended
+      }
+    },
+    [uid, profile]
+  );
+
+  const leaveLiveViewer = useCallback(
+    async (streamId: string) => {
+      if (!uid) return;
+      const viewerRef = doc(db, 'liveStreams', streamId, 'viewers', uid);
+      const streamRef = doc(db, 'liveStreams', streamId);
+      try {
+        const existingViewer = await getDoc(viewerRef);
+        if (!existingViewer.exists()) return;
+        const streamSnap = await getDoc(streamRef);
+        const batch = writeBatch(db);
+        batch.delete(viewerRef);
+        if (streamSnap.exists()) {
+          const data = streamSnap.data() as Partial<LiveStream>;
+          if (data.status === 'live' && (data.viewerCount ?? 0) > 0) {
+            batch.update(streamRef, {
+              viewerCount: increment(-1),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
+      } catch {
+        // Non-blocking if stream already ended
+      }
+    },
+    [uid]
+  );
+
+  const likeLiveStream = useCallback(
+    async (streamId: string) => {
+      if (!uid) return;
+      try {
+        await updateDoc(doc(db, 'liveStreams', streamId), {
+          likesCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Stream may have ended
+      }
+    },
+    [uid]
+  );
+
+  const sendLiveComment = useCallback(
+    async (streamId: string, rawText: string, kind: 'chat' | 'tip' = 'chat', tipAmount = 0) => {
+      if (!uid || !profile) throw new Error('Sign in required.');
+      const text = rawText.trim().slice(0, VALIDATION.LIVE_COMMENT_MAX);
+      if (!text) return;
+      const commentRef = doc(collection(db, 'liveStreams', streamId, 'comments'));
+      const batch = writeBatch(db);
+      batch.set(commentRef, {
+        id: commentRef.id,
+        streamId,
+        authorUid: uid,
+        authorName: profile.displayName,
+        authorHandle: profile.handle,
+        authorAvatar: profile.avatarUrl,
+        text,
+        kind,
+        tipAmount,
+        createdAt: serverTimestamp(),
+      });
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, `liveStreams/${streamId}/comments/${commentRef.id}`);
+      }
+    },
+    [uid, profile]
+  );
+
+  const checkPageHandleAvailable = useCallback(
+    async (rawHandle: string, currentPageId?: string): Promise<boolean> => {
+      const clean = sanitizeHandle(rawHandle);
+      if (validateHandle(clean)) return false;
+      try {
+        const snap = await getDoc(doc(db, 'pageHandles', clean));
+        if (!snap.exists()) return true;
+        if (currentPageId) {
+          const data = snap.data() as { pageId?: string } | undefined;
+          return data?.pageId === currentPageId;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
+
+  const createPage = useCallback(
+    async (input: {
+      name: string;
+      handle: string;
+      category: PageCategory;
+      bio: string;
+      location: string;
+      website: string;
+      avatarUrl: string;
+      coverUrl: string;
+    }): Promise<Page> => {
+      if (!uid || !profile) throw new Error('Complete your profile first.');
+      const name = input.name.trim();
+      const nameErr = validatePageName(name);
+      if (nameErr) throw new Error(nameErr);
+
+      const handle = sanitizeHandle(input.handle);
+      const handleErr = validateHandle(handle);
+      if (handleErr) throw new Error(handleErr);
+
+      const webErr = validateWebsite(input.website);
+      if (webErr) throw new Error(webErr);
+
+      const existingHandle = await getDoc(doc(db, 'pageHandles', handle));
+      if (existingHandle.exists()) {
+        throw new Error('This Page @handle is already taken. Choose another one.');
+      }
+
+      const pageRef = doc(collection(db, 'pages'));
+      const now = serverTimestamp();
+      const pageDoc = {
+        id: pageRef.id,
+        ownerUid: uid,
+        name: name.slice(0, VALIDATION.PAGE_NAME_MAX),
+        handle,
+        category: input.category,
+        bio: input.bio.trim().slice(0, VALIDATION.BIO_MAX),
+        avatarUrl: input.avatarUrl.slice(0, VALIDATION.AVATAR_URL_MAX),
+        coverUrl: input.coverUrl.slice(0, VALIDATION.COVER_URL_MAX),
+        location: input.location.trim().slice(0, VALIDATION.LOCATION_MAX),
+        website: input.website.trim().slice(0, VALIDATION.PAGE_WEBSITE_MAX),
+        isPublic: true,
+        followersCount: 0,
+        postsCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'pageHandles', handle), {
+        handle,
+        pageId: pageRef.id,
+        ownerUid: uid,
+        createdAt: now,
+      });
+      batch.set(pageRef, pageDoc);
+
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, `pages/${pageRef.id}`);
+      }
+
+      const createdSnap = await getDoc(pageRef);
+      return createdSnap.exists()
+        ? ({ ...(createdSnap.data() as Page), id: createdSnap.id })
+        : (pageDoc as unknown as Page);
+    },
+    [uid, profile]
+  );
+
+  const updatePage = useCallback(
+    async (
+      existingPage: Page,
+      input: {
+        name: string;
+        handle: string;
+        category: PageCategory;
+        bio: string;
+        location: string;
+        website: string;
+        avatarUrl: string;
+        coverUrl: string;
+      }
+    ): Promise<void> => {
+      if (!uid || existingPage.ownerUid !== uid) {
+        throw new Error('Only the Page owner can edit this Page.');
+      }
+
+      const name = input.name.trim();
+      const nameErr = validatePageName(name);
+      if (nameErr) throw new Error(nameErr);
+
+      const newHandle = sanitizeHandle(input.handle);
+      const handleErr = validateHandle(newHandle);
+      if (handleErr) throw new Error(handleErr);
+
+      const webErr = validateWebsite(input.website);
+      if (webErr) throw new Error(webErr);
+
+      const handleChanged = newHandle !== existingPage.handle;
+      if (handleChanged) {
+        const snap = await getDoc(doc(db, 'pageHandles', newHandle));
+        if (snap.exists() && (snap.data() as { pageId?: string })?.pageId !== existingPage.id) {
+          throw new Error('This Page @handle is already in use.');
+        }
+      }
+
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      if (handleChanged) {
+        batch.set(doc(db, 'pageHandles', newHandle), {
+          handle: newHandle,
+          pageId: existingPage.id,
+          ownerUid: uid,
+          createdAt: now,
+        });
+        batch.delete(doc(db, 'pageHandles', existingPage.handle));
+      }
+
+      batch.update(doc(db, 'pages', existingPage.id), {
+        name: name.slice(0, VALIDATION.PAGE_NAME_MAX),
+        handle: newHandle,
+        category: input.category,
+        bio: input.bio.trim().slice(0, VALIDATION.BIO_MAX),
+        avatarUrl: input.avatarUrl.slice(0, VALIDATION.AVATAR_URL_MAX),
+        coverUrl: input.coverUrl.slice(0, VALIDATION.COVER_URL_MAX),
+        location: input.location.trim().slice(0, VALIDATION.LOCATION_MAX),
+        website: input.website.trim().slice(0, VALIDATION.PAGE_WEBSITE_MAX),
+        updatedAt: now,
+      });
+
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `pages/${existingPage.id}`);
+      }
+    },
+    [uid]
+  );
+
+  const deletePage = useCallback(
+    async (page: Page) => {
+      if (!uid || page.ownerUid !== uid) return;
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'pages', page.id));
+      batch.delete(doc(db, 'pageHandles', page.handle));
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, `pages/${page.id}`);
+      }
+    },
+    [uid]
+  );
+
+  const toggleFollowPage = useCallback(
+    async (page: Page) => {
+      if (!uid) return;
+      const isFollowing = followingPageIds.has(page.id);
+      const followId = `${uid}_${page.id}`;
+      const followRef = doc(db, 'pageFollows', followId);
+      const pageRef = doc(db, 'pages', page.id);
+      const now = serverTimestamp();
+
+      const batch = writeBatch(db);
+      if (isFollowing) {
+        batch.delete(followRef);
+        batch.update(pageRef, { followersCount: increment(-1), updatedAt: now });
+      } else {
+        batch.set(followRef, {
+          id: followId,
+          followerUid: uid,
+          pageId: page.id,
+          createdAt: now,
+        });
+        batch.update(pageRef, { followersCount: increment(1), updatedAt: now });
+      }
+
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, `pageFollows/${followId}`);
+      }
+    },
+    [uid, followingPageIds]
+  );
+
+  const createStory = useCallback(
+    async (input: {
+      mediaType: StoryMediaType;
+      mediaUrl: string;
+      text: string;
+      bgGradient: StoryGradient;
+    }): Promise<void> => {
+      if (!uid || !profile) throw new Error('Complete your profile first.');
+      const cleanText = input.text.trim().slice(0, VALIDATION.STORY_TEXT_MAX);
+      const cleanMediaUrl = input.mediaUrl.trim().slice(0, VALIDATION.MEDIA_URL_MAX);
+
+      if (input.mediaType === 'text' && !cleanText) {
+        throw new Error('Write a message for your text story.');
+      }
+      if ((input.mediaType === 'photo' || input.mediaType === 'video') && !cleanMediaUrl) {
+        throw new Error('Select a photo or video to share to your story.');
+      }
+
+      const storyRef = doc(collection(db, 'stories'));
+      const now = serverTimestamp();
+      const expiresAt = Timestamp.fromMillis(Date.now() + VALIDATION.STORY_DURATION_MS);
+
+      const batch = writeBatch(db);
+      batch.set(storyRef, {
+        id: storyRef.id,
+        authorUid: uid,
+        authorName: profile.displayName,
+        authorHandle: profile.handle,
+        authorAvatar: profile.avatarUrl,
+        visibility: 'public',
+        mediaType: input.mediaType,
+        mediaUrl: input.mediaType === 'text' ? '' : cleanMediaUrl,
+        text: cleanText,
+        bgGradient: input.bgGradient,
+        viewsCount: 0,
+        expiresAt,
+        createdAt: now,
+      });
+
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, `stories/${storyRef.id}`);
+      }
+    },
+    [uid, profile]
+  );
+
+  const deleteStory = useCallback(
+    async (storyId: string) => {
+      if (!uid) return;
+      try {
+        const localStory = rawStories.find((s) => s.id === storyId);
+        let mediaUrl = localStory?.mediaUrl || '';
+        let authorUid = localStory?.authorUid || '';
+        if (!localStory) {
+          const snap = await getDoc(doc(db, 'stories', storyId));
+          if (snap.exists()) {
+            const data = snap.data() as Partial<Story>;
+            mediaUrl = data.mediaUrl || '';
+            authorUid = data.authorUid || '';
+          }
+        }
+        if (authorUid && authorUid !== uid) return;
+
+        if (mediaUrl.startsWith('/api/media/')) {
+          await deleteUploadedMedia(mediaUrl, storyId, 'story');
+        }
+
+        await deleteDoc(doc(db, 'stories', storyId));
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, `stories/${storyId}`);
+      }
+    },
+    [uid, rawStories]
+  );
+
+  const markStoryViewed = useCallback(
+    async (storyId: string, reaction?: StoryReaction) => {
+      if (!uid || !profile || !VALIDATION.ID_PATTERN.test(storyId)) return;
+      const viewRef = doc(db, 'stories', storyId, 'views', uid);
+      const storyRef = doc(db, 'stories', storyId);
+
+      setViewedStoryIds((prev) => {
+        if (prev.has(storyId)) return prev;
+        const next = new Set(prev);
+        next.add(storyId);
+        return next;
+      });
+
+      try {
+        const existingSnap = await getDoc(viewRef);
+        if (!existingSnap.exists()) {
+          const batch = writeBatch(db);
+          batch.set(viewRef, {
+            uid,
+            storyId,
+            viewerName: profile.displayName,
+            viewerHandle: profile.handle,
+            viewerAvatar: profile.avatarUrl,
+            reaction: reaction ?? '',
+            viewedAt: serverTimestamp(),
+          });
+          batch.update(storyRef, {
+            viewsCount: increment(1),
+          });
+          await batch.commit();
+        } else if (reaction !== undefined) {
+          await updateDoc(viewRef, { reaction });
+        }
+      } catch {
+        // Ignore if story expired/deleted mid-view
+      }
+    },
+    [uid, profile]
+  );
+
+  const getStoryViewers = useCallback(
+    async (storyId: string): Promise<StoryView[]> => {
+      if (!uid || !VALIDATION.ID_PATTERN.test(storyId)) return [];
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'stories', storyId, 'views'),
+            where('storyId', '==', storyId),
+            limit(100)
+          )
+        );
+        const rows = snap.docs.map((d) => d.data() as StoryView);
+        return rows.sort((a, b) => {
+          const aMs = a.viewedAt?.toMillis?.() ?? 0;
+          const bMs = b.viewedAt?.toMillis?.() ?? 0;
+          return bMs - aMs;
+        });
+      } catch {
+        return [];
+      }
+    },
+    [uid]
+  );
+
+  const verifyWalletPin = useCallback(
+    async (pin: string): Promise<boolean> => {
+      const currentUser = auth.currentUser;
+      if (!currentUser) throw new Error('Please sign in again.');
+      const cleanPin = pin.trim();
+      if (!VALIDATION.PIN_PATTERN.test(cleanPin)) {
+        throw new Error('Enter your 4-digit Wallet PIN.');
+      }
+
+      const idToken = await currentUser.getIdToken();
+      const resp = await fetch('/api/wallet/pin/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Auth': idToken,
+        },
+        body: JSON.stringify({
+          pin: cleanPin,
+          pinHash: settings?.pinHash || '',
+        }),
+      });
+
+      const data = (await resp.json().catch(() => ({}))) as {
+        valid?: boolean;
+        error?: string;
+      };
+
+      if (!resp.ok || !data.valid) {
+        throw new Error(data.error || 'Incorrect 4-digit Wallet PIN.');
+      }
+      return true;
+    },
+    [settings?.pinHash]
+  );
+
   return {
     posts,
     profiles,
     followingIds,
     likedPostIds,
     conversations,
+    liveStreams,
+    pages,
+    followingPageIds,
+    stories,
+    viewedStoryIds,
     transactions,
     blockedUsers,
     loadingFeed,
@@ -1342,7 +2231,27 @@ export function useSocialData(
     initializePaystackDeposit,
     verifyPaystackDeposit,
     cancelPaystackDeposit,
+    getNigerianBanks,
+    resolveBankAccount,
+    getBankReceiveAccount,
+    checkBankReceiveDeposits,
     executeWalletTransaction,
+    verifyWalletPin,
+    startLiveStream,
+    endLiveStream,
+    joinLiveViewer,
+    leaveLiveViewer,
+    likeLiveStream,
+    sendLiveComment,
+    checkPageHandleAvailable,
+    createPage,
+    updatePage,
+    deletePage,
+    toggleFollowPage,
+    createStory,
+    deleteStory,
+    markStoryViewed,
+    getStoryViewers,
   };
 }
 
@@ -1404,4 +2313,36 @@ export function useConversationMessages(conversationId: string | null) {
   }, [conversationId]);
 
   return { messages, loading };
+}
+
+export function useLiveComments(streamId: string | null) {
+  const [comments, setComments] = useState<LiveComment[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!streamId) {
+      setComments([]);
+      return;
+    }
+    setLoading(true);
+    const path = `liveStreams/${streamId}/comments`;
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'liveStreams', streamId, 'comments'),
+        where('streamId', '==', streamId),
+        limit(100)
+      ),
+      (snap) => {
+        const rows = snap.docs.map((d) => d.data() as LiveComment);
+        setComments(sortByTimestampAsc(rows));
+        setLoading(false);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    );
+    return unsub;
+  }, [streamId]);
+
+  return { comments, loading };
 }

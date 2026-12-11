@@ -13,12 +13,15 @@ import com.jnconnect.app.data.JnRepository
 import com.jnconnect.app.model.AppTab
 import com.jnconnect.app.model.BlockedUser
 import com.jnconnect.app.model.Conversation
+import com.jnconnect.app.model.LiveStream
+import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
 import com.jnconnect.app.model.Post
 import com.jnconnect.app.model.PrivacyLevel
 import com.jnconnect.app.model.ProviderStatus
 import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.model.Story
 import com.jnconnect.app.model.UserAccount
 import com.jnconnect.app.model.UserSettings
 import com.jnconnect.app.model.Wallet
@@ -45,10 +48,16 @@ data class JnUiState(
     val likedPostIds: Set<String> = emptySet(),
     val transactions: List<WalletTransaction> = emptyList(),
     val conversations: List<Conversation> = emptyList(),
+    val liveStreams: List<LiveStream> = emptyList(),
+    val pages: List<Page> = emptyList(),
+    val followingPageIds: Set<String> = emptySet(),
+    val stories: List<Story> = emptyList(),
+    val viewedStoryIds: Set<String> = emptySet(),
     val blockedUsers: List<BlockedUser> = emptyList(),
     val providerStatus: ProviderStatus = ProviderStatus(),
     val activeTab: AppTab = AppTab.FEED,
     val viewedProfile: PublicProfile? = null,
+    val selectedPageId: String? = null,
     val selectedChatTarget: PublicProfile? = null,
     val pendingPaystackRef: String? = null,
     val globalSoundOn: Boolean = false,
@@ -97,6 +106,12 @@ class JnViewModel(
                             likedPostIds = emptySet(),
                             transactions = emptyList(),
                             conversations = emptyList(),
+                            liveStreams = emptyList(),
+                            pages = emptyList(),
+                            followingPageIds = emptySet(),
+                            stories = emptyList(),
+                            viewedStoryIds = emptySet(),
+                            selectedPageId = null,
                             blockedUsers = emptyList()
                         )
                     }
@@ -197,8 +212,41 @@ class JnViewModel(
                 repository.observeBlockedUsers(uid).collect { blocked ->
                     _state.update { it.copy(blockedUsers = blocked) }
                 }
+            },
+            viewModelScope.launch {
+                repository.observeLiveStreams().collect { streams ->
+                    _state.update { it.copy(liveStreams = streams) }
+                }
+            },
+            viewModelScope.launch {
+                repository.observePages().collect { pages ->
+                    _state.update { it.copy(pages = pages) }
+                }
+            },
+            viewModelScope.launch {
+                repository.observeFollowingPageIds(uid).collect { pageIds ->
+                    _state.update { it.copy(followingPageIds = pageIds) }
+                }
+            },
+            viewModelScope.launch {
+                repository.observeStories().collect { stories ->
+                    _state.update { it.copy(stories = stories) }
+                    refreshViewedStories(uid, stories)
+                }
             }
         )
+    }
+
+    private fun refreshViewedStories(uid: String, stories: List<Story>) {
+        viewModelScope.launch {
+            val viewed = mutableSetOf<String>()
+            for (story in stories.take(40)) {
+                if (runCatching { repository.hasViewedStory(story.id, uid) }.getOrDefault(false)) {
+                    viewed.add(story.id)
+                }
+            }
+            _state.update { it.copy(viewedStoryIds = viewed) }
+        }
     }
 
     private fun refreshLikes(uid: String, posts: List<Post>) {
@@ -224,6 +272,14 @@ class JnViewModel(
 
     fun openProfile(target: PublicProfile) {
         _state.update { it.copy(viewedProfile = target, activeTab = AppTab.PROFILE) }
+    }
+
+    fun openPages(pageId: String? = null) {
+        _state.update { it.copy(selectedPageId = pageId, activeTab = AppTab.PAGES) }
+    }
+
+    fun selectPage(pageId: String?) {
+        _state.update { it.copy(selectedPageId = pageId) }
     }
 
     fun openChatWith(target: PublicProfile) {
@@ -449,10 +505,11 @@ class JnViewModel(
         mediaType: String,
         mediaUri: Uri?,
         category: String,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        targetPage: Page? = null
     ) {
         val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
-        repository.publishPost(context, me, caption, mediaType, mediaUri, category, onProgress)
+        repository.publishPost(context, me, caption, mediaType, mediaUri, category, onProgress, targetPage)
     }
 
     suspend fun deletePost(post: Post) {
@@ -464,6 +521,12 @@ class JnViewModel(
         val uid = _state.value.profile?.uid ?: return
         val isFollowing = target.uid in _state.value.followingIds
         repository.toggleFollow(uid, target, isFollowing)
+    }
+
+    suspend fun toggleFollowPage(page: Page) {
+        val uid = _state.value.profile?.uid ?: return
+        val isFollowing = page.id in _state.value.followingPageIds
+        repository.toggleFollowPage(uid, page, isFollowing)
     }
 
     suspend fun sendDirectMessage(target: PublicProfile, text: String) {
@@ -495,10 +558,14 @@ class JnViewModel(
         )
     }
 
-    suspend fun initializePaystackDeposit(amount: Double, idempotencyKey: String): PaystackInitResult {
+    suspend fun initializePaystackDeposit(
+        amount: Double,
+        idempotencyKey: String,
+        channels: List<String>? = null
+    ): PaystackInitResult {
         val uid = _state.value.profile?.uid ?: throw IllegalStateException("Profile not ready.")
         val wallet = _state.value.wallet ?: throw IllegalStateException("Wallet not ready.")
-        return repository.initializePaystackDeposit(uid, wallet, amount, idempotencyKey)
+        return repository.initializePaystackDeposit(uid, wallet, amount, idempotencyKey, channels)
     }
 
     suspend fun verifyPaystackDeposit(reference: String): PaystackVerifyResult {
@@ -506,4 +573,56 @@ class JnViewModel(
         val wallet = _state.value.wallet ?: throw IllegalStateException("Wallet not ready.")
         return repository.verifyPaystackDeposit(uid, wallet, reference)
     }
+
+    suspend fun startLiveStream(title: String, topic: String): String {
+        val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
+        return repository.startLiveStream(me, title, topic)
+    }
+
+    suspend fun endLiveStream(streamId: String) {
+        repository.endLiveStream(streamId)
+    }
+
+    suspend fun joinLiveViewer(streamId: String) {
+        val me = _state.value.profile ?: return
+        repository.joinLiveViewer(streamId, me)
+    }
+
+    suspend fun leaveLiveViewer(streamId: String) {
+        val uid = _state.value.profile?.uid ?: return
+        repository.leaveLiveViewer(streamId, uid)
+    }
+
+    suspend fun likeLiveStream(streamId: String) {
+        repository.likeLiveStream(streamId)
+    }
+
+    suspend fun sendLiveComment(streamId: String, text: String) {
+        val me = _state.value.profile ?: return
+        repository.sendLiveComment(streamId, me, text)
+    }
+
+    suspend fun createStory(
+        context: Context,
+        mediaType: String,
+        mediaUri: Uri?,
+        text: String,
+        bgGradient: String,
+        onProgress: (Float) -> Unit
+    ) {
+        val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
+        repository.createStory(context, me, mediaType, mediaUri, text, bgGradient, onProgress)
+    }
+
+    suspend fun deleteStory(story: Story) {
+        val uid = _state.value.profile?.uid ?: return
+        repository.deleteStory(story, uid)
+    }
+
+    suspend fun markStoryViewed(storyId: String, reaction: String? = null) {
+        val me = _state.value.profile ?: return
+        _state.update { it.copy(viewedStoryIds = it.viewedStoryIds + storyId) }
+        repository.markStoryViewed(storyId, me, reaction)
+    }
 }
+

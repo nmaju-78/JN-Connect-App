@@ -30,6 +30,38 @@ object Validation {
     const val TX_NOTE_MAX = 200
     const val TX_AMOUNT_MAX = 1_000_000.0
     const val WALLET_BALANCE_MAX = 50_000_000.0
+    const val LIVE_MIN_FOLLOWERS = 2000L
+    const val LIVE_MIN_ACCOUNT_MONTHS = 7
+    const val LIVE_MIN_ACCOUNT_DAYS = 210L
+    const val LIVE_TITLE_MIN = 3
+    const val LIVE_TITLE_MAX = 120
+    const val LIVE_COMMENT_MAX = 400
+    const val PAGE_NAME_MIN = 2
+    const val PAGE_NAME_MAX = 60
+    const val PAGE_WEBSITE_MAX = 160
+    const val STORY_TEXT_MAX = 280
+    const val STORY_DURATION_MS = 86_400_000L
+
+    val STORY_GRADIENTS = listOf("emerald", "slate", "sunset", "indigo", "rose")
+    val STORY_REACTIONS = listOf("❤️", "🔥", "👏", "😂", "😮")
+
+    val PAGE_CATEGORIES = listOf(
+        "Business & Brand",
+        "Creator & Public Figure",
+        "Community",
+        "Media & Entertainment",
+        "Local Shop",
+        "Nonprofit"
+    )
+
+    val LIVE_TOPICS = listOf(
+        "General",
+        "Music & Culture",
+        "Business & Tech",
+        "Faith & Community",
+        "Sports & Gaming",
+        "Q&A"
+    )
 
     val RELATIONSHIP_OPTIONS = listOf(
         "",
@@ -59,6 +91,32 @@ object Validation {
             return "Full name must be $DISPLAY_NAME_MIN–$DISPLAY_NAME_MAX characters."
         }
         return null
+    }
+
+    fun validatePageName(name: String): String? {
+        val trimmed = name.trim()
+        if (trimmed.length !in PAGE_NAME_MIN..PAGE_NAME_MAX) {
+            return "Page name must be $PAGE_NAME_MIN–$PAGE_NAME_MAX characters."
+        }
+        return null
+    }
+
+    fun validateWebsite(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.length > PAGE_WEBSITE_MAX) {
+            return "Website URL must be $PAGE_WEBSITE_MAX characters or fewer."
+        }
+        val normalized = if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+        val valid = runCatching {
+            val uri = java.net.URI(normalized)
+            !uri.host.isNullOrBlank() && uri.host.contains('.')
+        }.getOrDefault(false)
+        return if (!valid) "Enter a valid website address (for example, https://example.com)." else null
     }
 
     fun validateAmount(amount: Double, maxBalance: Double? = null): String? {
@@ -110,6 +168,65 @@ object Validation {
             return "Password must include at least one letter and one number."
         }
         return null
+    }
+
+    fun validatePinDistinctFromPassword(pin: String, loginPassword: String? = null): String? {
+        if (!PIN_REGEX.matches(pin)) {
+            return "Wallet PIN must be exactly 4 numeric digits."
+        }
+        if (loginPassword.isNullOrBlank()) return null
+        val trimmedPw = loginPassword.trim()
+        val pwDigits = trimmedPw.filter { it.isDigit() }
+        if (trimmedPw == pin || pwDigits == pin) {
+            return "Wallet Transfer PIN must be different from your Login Password (cannot reuse your password digits)."
+        }
+        return null
+    }
+
+    fun validatePasswordDistinctFromPin(password: String, walletPin: String? = null): String? {
+        validatePassword(password)?.let { return it }
+        if (walletPin.isNullOrBlank() || !PIN_REGEX.matches(walletPin)) return null
+        val trimmedPw = password.trim()
+        val pwDigits = trimmedPw.filter { it.isDigit() }
+        if (trimmedPw == walletPin || pwDigits == walletPin) {
+            return "Login Password must be different from your 4-digit Wallet Transfer PIN (cannot reuse your PIN digits)."
+        }
+        return null
+    }
+
+    data class LiveEligibilityInfo(
+        val isEligible: Boolean,
+        val eligibleByFollowers: Boolean,
+        val eligibleByAge: Boolean,
+        val followersCount: Long,
+        val followersRemaining: Long,
+        val followersProgress: Float,
+        val accountAgeDays: Long,
+        val daysRemaining: Long,
+        val ageProgress: Float
+    )
+
+    fun getLiveEligibility(followersCountRaw: Long, createdAt: Timestamp?): LiveEligibilityInfo {
+        val followers = followersCountRaw.coerceAtLeast(0L)
+        val createdMs = createdAt?.toDate()?.time
+        val accountAgeDays = if (createdMs != null) {
+            ((System.currentTimeMillis() - createdMs) / 86_400_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val byFollowers = followers >= LIVE_MIN_FOLLOWERS
+        val byAge = accountAgeDays >= LIVE_MIN_ACCOUNT_DAYS
+        return LiveEligibilityInfo(
+            isEligible = byFollowers || byAge,
+            eligibleByFollowers = byFollowers,
+            eligibleByAge = byAge,
+            followersCount = followers,
+            followersRemaining = (LIVE_MIN_FOLLOWERS - followers).coerceAtLeast(0L),
+            followersProgress = (followers.toFloat() / LIVE_MIN_FOLLOWERS.toFloat()).coerceIn(0f, 1f),
+            accountAgeDays = accountAgeDays,
+            daysRemaining = (LIVE_MIN_ACCOUNT_DAYS - accountAgeDays).coerceAtLeast(0L),
+            ageProgress = (accountAgeDays.toFloat() / LIVE_MIN_ACCOUNT_DAYS.toFloat()).coerceIn(0f, 1f)
+        )
     }
 
     fun formatToE164(dialCode: String, rawLocalPhone: String): String? {

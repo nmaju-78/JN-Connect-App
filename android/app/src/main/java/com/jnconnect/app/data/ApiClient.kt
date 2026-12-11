@@ -7,6 +7,10 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import com.jnconnect.app.BuildConfig
+import com.jnconnect.app.model.BankOption
+import com.jnconnect.app.model.BankReceiveAccountResult
+import com.jnconnect.app.model.BankResolveResult
+import com.jnconnect.app.model.BankTransferCheckRef
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
 import com.jnconnect.app.model.ProviderStatus
@@ -21,6 +25,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -88,7 +93,7 @@ class ApiClient(
         }
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/pin/set")
-            .header("X-Firebase-Auth", "Bearer $idToken")
+            .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -101,20 +106,170 @@ class ApiClient(
         }
     }
 
+    suspend fun verifyWalletPin(
+        idToken: String,
+        pin: String,
+        pinHash: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("pin", pin)
+            if (pinHash.isNotBlank()) put("pinHash", pinHash)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/pin/verify")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(json.optString("error", "Wallet PIN verification failed."))
+            }
+            json.optBoolean("valid", false)
+        }
+    }
+
+    suspend fun getNigerianBanks(): List<BankOption> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/banks")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            val arr = json.optJSONArray("banks")
+            if (arr == null || arr.length() == 0) {
+                return@withContext NigeriaBills.NIGERIAN_BANK_OPTIONS.map { BankOption(it.name, it.code) }
+            }
+            val list = mutableListOf<BankOption>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val name = item.optString("name", "").trim()
+                val code = item.optString("code", "").trim()
+                if (name.isNotBlank() && code.isNotBlank()) {
+                    list.add(BankOption(name, code))
+                }
+            }
+            if (list.isEmpty()) {
+                NigeriaBills.NIGERIAN_BANK_OPTIONS.map { BankOption(it.name, it.code) }
+            } else {
+                list
+            }
+        }
+    }
+
+    suspend fun resolveBankAccount(
+        idToken: String,
+        accountNumber: String,
+        bankCode: String,
+        bankName: String
+    ): BankResolveResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("accountNumber", accountNumber)
+            if (bankCode.isNotBlank()) put("bankCode", bankCode)
+            if (bankName.isNotBlank()) put("bankName", bankName)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/bank/resolve")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(
+                    json.optString("error", "Could not verify Nigerian bank account name.")
+                )
+            }
+            BankResolveResult(
+                accountName = json.getString("accountName"),
+                accountNumber = json.optString("accountNumber", accountNumber),
+                bankCode = json.optString("bankCode", bankCode),
+                bankName = bankName
+            )
+        }
+    }
+
+    suspend fun getBankReceiveAccount(idToken: String): BankReceiveAccountResult = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/bank-receive/account")
+            .header("X-Firebase-Auth", idToken)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(
+                    json.optString("error", "Unable to load bank receiving details.")
+                )
+            }
+            BankReceiveAccountResult(
+                virtualAccountAvailable = json.optBoolean("virtualAccountAvailable", false),
+                mode = json.optString("mode", "bank_transfer_checkout"),
+                customerCode = json.optString("customerCode", ""),
+                bankName = json.optString("bankName", ""),
+                accountNumber = json.optString("accountNumber", ""),
+                accountName = json.optString("accountName", ""),
+                message = json.optString("message", "")
+            )
+        }
+    }
+
+    suspend fun checkBankReceiveDeposits(idToken: String): List<BankTransferCheckRef> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/bank-receive/check")
+            .header("X-Firebase-Auth", idToken)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(
+                    json.optString("error", "Unable to check incoming bank transfers.")
+                )
+            }
+            val arr = json.optJSONArray("references") ?: return@withContext emptyList()
+            val list = mutableListOf<BankTransferCheckRef>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val ref = item.optString("reference", "")
+                if (ref.isNotBlank()) {
+                    list.add(
+                        BankTransferCheckRef(
+                            reference = ref,
+                            amount = item.optDouble("amount", 0.0),
+                            channel = item.optString("channel", "bank_transfer"),
+                            paidAt = item.optString("paidAt", "")
+                        )
+                    )
+                }
+            }
+            list
+        }
+    }
+
     suspend fun initializePaystackDeposit(
         idToken: String,
         amount: Double,
-        idempotencyKey: String
+        idempotencyKey: String,
+        channels: List<String>? = null
     ): PaystackInitResult = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("amount", amount)
             put("idempotencyKey", idempotencyKey)
             put("platform", "android")
             put("callbackUrl", "jnconnect://paystack-callback")
+            if (!channels.isNullOrEmpty()) {
+                put("channels", JSONArray(channels))
+            }
         }
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/paystack/initialize")
-            .header("X-Firebase-Auth", "Bearer $idToken")
+            .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -142,7 +297,7 @@ class ApiClient(
         }
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/paystack/verify")
-            .header("X-Firebase-Auth", "Bearer $idToken")
+            .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -171,7 +326,7 @@ class ApiClient(
     ): ServerProcessResult = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/process")
-            .header("X-Firebase-Auth", "Bearer $idToken")
+            .header("X-Firebase-Auth", idToken)
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -204,8 +359,8 @@ class ApiClient(
     }
 
     /**
-     * Streams video or high-res photo from Android URI in 4 MB chunks (up to 100 MB),
-     * matching /api/upload/init -> /chunk -> /complete without exhausting RAM on Tecno Pop 10.
+     * Streams video or high-res photo from Android URI in 512 KB chunks (up to 100 MB),
+     * matching /api/upload/init -> /chunk -> /complete -> /status without exhausting RAM on Tecno Pop 10.
      */
     suspend fun uploadMediaChunked(
         context: Context,
@@ -252,7 +407,7 @@ class ApiClient(
         }
         val initReq = Request.Builder()
             .url("$baseUrl/api/upload/init")
-            .header("X-Firebase-Auth", "Bearer $idToken")
+            .header("X-Firebase-Auth", idToken)
             .post(initBody.toString().toRequestBody(jsonMedia))
             .build()
 
@@ -262,12 +417,13 @@ class ApiClient(
             if (!resp.isSuccessful) {
                 throw IllegalStateException(json.optString("error", "Unable to start upload."))
             }
-            json.getString("uploadId") to json.optInt("maxChunkBytes", 4 * 1024 * 1024)
+            json.getString("uploadId") to json.optInt("maxChunkBytes", 512 * 1024)
         }
 
-        val chunkSize = chunkLimit.coerceIn(512 * 1024, 4 * 1024 * 1024)
+        val chunkSize = chunkLimit.coerceIn(256 * 1024, 512 * 1024)
         val buffer = ByteArray(chunkSize)
         var sentBytes = 0L
+        var finalizeStarted = false
 
         try {
             cr.openInputStream(uri)?.use { input ->
@@ -284,27 +440,33 @@ class ApiClient(
                     val chunkBody = buffer.toRequestBody(octetMedia, 0, offset)
                     var lastErr: Exception? = null
                     var chunkSucceeded = false
+                    val chunkOffsetHeader = sentBytes.toString()
 
-                    for (attempt in 0..1) {
+                    for (attempt in 0..2) {
                         currentCoroutineContext().ensureActive()
                         val chunkReq = Request.Builder()
                             .url("$baseUrl/api/upload/chunk/$uploadId")
-                            .header("X-Firebase-Auth", "Bearer $idToken")
+                            .header("X-Firebase-Auth", idToken)
+                            .header("X-Chunk-Offset", chunkOffsetHeader)
                             .post(chunkBody)
                             .build()
                         try {
                             client.newCall(chunkReq).execute().use { resp ->
+                                val raw = resp.body?.string().orEmpty()
                                 if (!resp.isSuccessful) {
-                                    val raw = resp.body?.string().orEmpty()
                                     val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                                    throw IllegalStateException(msg?.takeIf { it.isNotBlank() } ?: "Upload chunk failed.")
+                                    val retryable = resp.code == 408 || resp.code == 429 || resp.code >= 500
+                                    if (retryable && attempt < 2) {
+                                        throw IOException(msg?.takeIf { it.isNotBlank() } ?: "Upload chunk failed (${resp.code}).")
+                                    }
+                                    throw IllegalStateException(msg?.takeIf { it.isNotBlank() } ?: "Upload chunk failed (${resp.code}).")
                                 }
                             }
                             chunkSucceeded = true
                             break
                         } catch (e: IOException) {
                             lastErr = e
-                            if (attempt == 0) delay(750)
+                            if (attempt < 2) delay(700L * (attempt + 1))
                         }
                     }
 
@@ -318,27 +480,84 @@ class ApiClient(
             } ?: throw IllegalStateException("Cannot open selected file.")
 
             currentCoroutineContext().ensureActive()
+            finalizeStarted = true
+            onProgress(0.97f)
+
             val completeReq = Request.Builder()
                 .url("$baseUrl/api/upload/complete/$uploadId")
-                .header("X-Firebase-Auth", "Bearer $idToken")
+                .header("X-Firebase-Auth", idToken)
                 .post(ByteArray(0).toRequestBody(octetMedia))
                 .build()
 
-            val mediaUrl = client.newCall(completeReq).execute().use { resp ->
+            var mediaUrl: String? = null
+            var needsPolling = false
+
+            client.newCall(completeReq).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
-                if (!resp.isSuccessful) {
+                if (!resp.isSuccessful && resp.code != 202) {
                     throw IllegalStateException(json.optString("error", "Failed to finalize upload."))
                 }
-                json.getString("url")
+                if (resp.code == 202 || json.optBoolean("processing", false)) {
+                    needsPolling = true
+                } else {
+                    mediaUrl = json.optString("url").takeIf { it.isNotBlank() }
+                }
             }
+
+            if (needsPolling || mediaUrl.isNullOrBlank()) {
+                for (poll in 0 until 140) {
+                    currentCoroutineContext().ensureActive()
+                    delay(1500L)
+                    onProgress(if (poll % 2 == 0) 0.98f else 0.99f)
+
+                    val statusReq = Request.Builder()
+                        .url("$baseUrl/api/upload/status/$uploadId")
+                        .header("X-Firebase-Auth", idToken)
+                        .get()
+                        .build()
+
+                    var doneUrl: String? = null
+                    client.newCall(statusReq).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                        when (resp.code) {
+                            200 -> {
+                                doneUrl = json.optString("url").takeIf { it.isNotBlank() }
+                                    ?: throw IllegalStateException("Missing processed video URL.")
+                            }
+                            202 -> {
+                                // Still optimizing on server
+                            }
+                            else -> {
+                                throw IllegalStateException(json.optString("error", "Failed to optimize uploaded video."))
+                            }
+                        }
+                    }
+                    if (!doneUrl.isNullOrBlank()) {
+                        mediaUrl = doneUrl
+                        break
+                    }
+                }
+            }
+
+            val finalUrl = mediaUrl ?: throw IllegalStateException("Video optimization timed out. Please try a shorter clip.")
             onProgress(1f)
-            mediaUrl
+            finalUrl
         } catch (ce: CancellationException) {
-            withContext(NonCancellable) {
-                abortUploadSession(idToken, uploadId)
+            if (!finalizeStarted) {
+                withContext(NonCancellable) {
+                    abortUploadSession(idToken, uploadId)
+                }
             }
             throw ce
+        } catch (t: Throwable) {
+            if (!finalizeStarted) {
+                withContext(NonCancellable) {
+                    abortUploadSession(idToken, uploadId)
+                }
+            }
+            throw t
         }
     }
 
@@ -346,7 +565,7 @@ class ApiClient(
         runCatching {
             val req = Request.Builder()
                 .url("$baseUrl/api/upload/abort/${URLEncoder.encode(uploadId, "UTF-8")}")
-                .header("X-Firebase-Auth", "Bearer $idToken")
+                .header("X-Firebase-Auth", idToken)
                 .delete()
                 .build()
             client.newCall(req).execute().close()
@@ -356,17 +575,19 @@ class ApiClient(
     suspend fun deleteUploadedMedia(
         idToken: String,
         mediaUrl: String,
-        postId: String
+        ownerId: String,
+        ownerParam: String = "postId"
     ) = withContext(Dispatchers.IO) {
-        if (!mediaUrl.startsWith("/api/media/") || postId.isBlank()) return@withContext
+        if (!mediaUrl.startsWith("/api/media/") || ownerId.isBlank()) return@withContext
         val filename = mediaUrl.removePrefix("/api/media/").substringBefore('?')
         if (filename.isBlank() || filename.contains('/')) return@withContext
+        val safeParam = if (ownerParam == "storyId") "storyId" else "postId"
         runCatching {
             val encodedFile = URLEncoder.encode(filename, "UTF-8")
-            val encodedPost = URLEncoder.encode(postId, "UTF-8")
+            val encodedOwner = URLEncoder.encode(ownerId, "UTF-8")
             val req = Request.Builder()
-                .url("$baseUrl/api/media/$encodedFile?postId=$encodedPost")
-                .header("X-Firebase-Auth", "Bearer $idToken")
+                .url("$baseUrl/api/media/$encodedFile?$safeParam=$encodedOwner")
+                .header("X-Firebase-Auth", idToken)
                 .delete()
                 .build()
             client.newCall(req).execute().close()

@@ -198,6 +198,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
           'visibility', 'mediaType', 'mediaUrl', 'caption', 'category',
+          'pageId', 'pageName', 'pageHandle', 'pageAvatar',
           'likesCount', 'commentsCount', 'createdAt', 'updatedAt'
         ])
         && data.id == postId
@@ -212,6 +213,17 @@ service cloud.firestore {
         && data.caption is string && data.caption.size() <= 2000
         && (data.caption.size() >= 1 || (data.mediaType in ['photo', 'video'] && data.mediaUrl.size() >= 1))
         && data.category in ['Moment', 'Reel', 'Update']
+        && (!('pageId' in data) || (
+          data.pageId is string && (
+            data.pageId == '' ||
+            (
+              isValidId(data.pageId)
+              && 'pageName' in data && data.pageName is string && data.pageName.size() >= 2 && data.pageName.size() <= 60
+              && 'pageHandle' in data && isValidHandle(data.pageHandle)
+              && 'pageAvatar' in data && data.pageAvatar is string && data.pageAvatar.size() <= 400000
+            )
+          )
+        ))
         && data.likesCount is number && data.likesCount >= 0
         && data.commentsCount is number && data.commentsCount >= 0
         && data.createdAt is timestamp
@@ -374,6 +386,187 @@ service cloud.firestore {
         && (!('sandboxMode' in data) || (data.sandboxMode is bool))
         && (!('idempotencyKey' in data) || (isValidId(data.idempotencyKey) && data.idempotencyKey == txId))
         && data.createdAt == request.time;
+    }
+
+    function isEligibleToGoLive(profileData) {
+      return profileData.followersCount >= 2000
+        || (
+          'createdAt' in profileData
+          && profileData.createdAt is timestamp
+          && request.time >= profileData.createdAt + duration.value(210, 'd')
+        );
+    }
+
+    function isValidLiveStream(data, streamId) {
+      return data.keys().hasAll([
+          'id', 'hostUid', 'hostName', 'hostHandle', 'hostAvatar', 'hostFollowersCount',
+          'title', 'topic', 'status', 'viewerCount', 'likesCount', 'startedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'hostUid', 'hostName', 'hostHandle', 'hostAvatar', 'hostFollowersCount',
+          'title', 'topic', 'status', 'viewerCount', 'likesCount', 'startedAt', 'updatedAt'
+        ])
+        && data.id == streamId
+        && isValidId(data.id)
+        && isValidId(data.hostUid)
+        && data.hostName is string && data.hostName.size() >= 2 && data.hostName.size() <= 60
+        && isValidHandle(data.hostHandle)
+        && data.hostAvatar is string && data.hostAvatar.size() <= 400000
+        && data.hostFollowersCount is number && data.hostFollowersCount >= 0
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 120
+        && data.topic in ['General', 'Music & Culture', 'Business & Tech', 'Faith & Community', 'Sports & Gaming', 'Q&A']
+        && data.status in ['live', 'ended']
+        && data.viewerCount is number && data.viewerCount >= 0 && data.viewerCount <= 1000000
+        && data.likesCount is number && data.likesCount >= 0
+        && data.startedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLiveComment(data, streamId, commentId) {
+      return data.keys().hasAll([
+          'id', 'streamId', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
+          'text', 'kind', 'tipAmount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'streamId', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
+          'text', 'kind', 'tipAmount', 'createdAt'
+        ])
+        && data.id == commentId
+        && isValidId(data.id)
+        && data.streamId == streamId
+        && isValidId(data.streamId)
+        && data.authorUid == request.auth.uid
+        && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60
+        && isValidHandle(data.authorHandle)
+        && data.authorAvatar is string && data.authorAvatar.size() <= 400000
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 400
+        && data.kind in ['chat', 'tip']
+        && data.tipAmount is number && data.tipAmount >= 0 && data.tipAmount <= 1000000
+        && data.createdAt == request.time;
+    }
+
+    function isValidLiveViewer(data, streamId, userId) {
+      return data.keys().hasAll(['uid', 'streamId', 'displayName', 'handle', 'avatarUrl', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'streamId', 'displayName', 'handle', 'avatarUrl', 'joinedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.streamId == streamId
+        && isValidId(data.streamId)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
+        && isValidHandle(data.handle)
+        && data.avatarUrl is string && data.avatarUrl.size() <= 400000
+        && data.joinedAt == request.time;
+    }
+
+    function isValidPageHandleReservation(data, handle) {
+      return data.keys().hasAll(['handle', 'pageId', 'ownerUid', 'createdAt'])
+        && data.keys().hasOnly(['handle', 'pageId', 'ownerUid', 'createdAt'])
+        && isValidHandle(data.handle)
+        && data.handle == handle
+        && isValidId(data.pageId)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.ownerUid)
+        && data.createdAt == request.time;
+    }
+
+    function isValidPage(data, pageId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'name', 'handle', 'category', 'bio',
+          'avatarUrl', 'coverUrl', 'location', 'website', 'isPublic',
+          'followersCount', 'postsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'handle', 'category', 'bio',
+          'avatarUrl', 'coverUrl', 'location', 'website', 'isPublic',
+          'followersCount', 'postsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.id == pageId
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 60
+        && isValidHandle(data.handle)
+        && data.category in [
+          'Business & Brand',
+          'Creator & Public Figure',
+          'Community',
+          'Media & Entertainment',
+          'Local Shop',
+          'Nonprofit'
+        ]
+        && data.bio is string && data.bio.size() <= 240
+        && data.avatarUrl is string && data.avatarUrl.size() <= 400000
+        && data.coverUrl is string && data.coverUrl.size() <= 480000
+        && data.location is string && data.location.size() <= 60
+        && data.website is string && data.website.size() <= 160
+        && data.isPublic is bool && data.isPublic == true
+        && data.followersCount is number && data.followersCount >= 0
+        && data.postsCount is number && data.postsCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPageFollow(data, followId) {
+      return data.keys().hasAll(['id', 'followerUid', 'pageId', 'createdAt'])
+        && data.keys().hasOnly(['id', 'followerUid', 'pageId', 'createdAt'])
+        && data.id == followId
+        && isValidCompoundId(data.id)
+        && data.followerUid == request.auth.uid
+        && isValidId(data.followerUid)
+        && isValidId(data.pageId)
+        && data.id == (data.followerUid + '_' + data.pageId)
+        && data.createdAt == request.time;
+    }
+
+    function isValidStory(data, storyId) {
+      return data.keys().hasAll([
+          'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
+          'visibility', 'mediaType', 'mediaUrl', 'text', 'bgGradient',
+          'viewsCount', 'expiresAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
+          'visibility', 'mediaType', 'mediaUrl', 'text', 'bgGradient',
+          'viewsCount', 'expiresAt', 'createdAt'
+        ])
+        && data.id == storyId
+        && isValidId(data.id)
+        && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60
+        && isValidHandle(data.authorHandle)
+        && data.authorAvatar is string && data.authorAvatar.size() <= 400000
+        && data.visibility == 'public'
+        && data.mediaType in ['photo', 'video', 'text']
+        && data.mediaUrl is string && data.mediaUrl.size() <= 600000
+        && data.text is string && data.text.size() <= 280
+        && (
+          (data.mediaType == 'text' && data.text.size() >= 1) ||
+          (data.mediaType in ['photo', 'video'] && data.mediaUrl.size() >= 1)
+        )
+        && data.bgGradient in ['emerald', 'slate', 'sunset', 'indigo', 'rose']
+        && data.viewsCount is number && data.viewsCount >= 0
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStoryView(data, storyId, viewerId) {
+      return data.keys().hasAll([
+          'uid', 'storyId', 'viewerName', 'viewerHandle', 'viewerAvatar', 'reaction', 'viewedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'storyId', 'viewerName', 'viewerHandle', 'viewerAvatar', 'reaction', 'viewedAt'
+        ])
+        && data.uid == viewerId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.storyId == storyId
+        && isValidId(data.storyId)
+        && data.viewerName is string && data.viewerName.size() >= 2 && data.viewerName.size() <= 60
+        && isValidHandle(data.viewerHandle)
+        && data.viewerAvatar is string && data.viewerAvatar.size() <= 400000
+        && data.reaction in ['', '❤️', '🔥', '👏', '😂', '😮']
+        && data.viewedAt is timestamp;
     }
 
     // --- Collection Rules ---
@@ -567,7 +760,15 @@ service cloud.firestore {
         && incoming().commentsCount == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid));
+        && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid))
+        && (
+          !('pageId' in incoming()) ||
+          incoming().pageId == '' ||
+          (
+            exists(/databases/$(database)/documents/pages/$(incoming().pageId))
+            && get(/databases/$(database)/documents/pages/$(incoming().pageId)).data.ownerUid == request.auth.uid
+          )
+        );
       allow update: if isSignedIn()
         && isValidId(postId)
         && isValidPost(incoming(), postId)
@@ -840,6 +1041,262 @@ service cloud.firestore {
           )
         );
       allow update, delete: if false;
+    }
+
+    // 9. Live Broadcasts (Host creation requires >= 2,000 followers/friends OR >= 7 months / 210 days account age)
+    match /liveStreams/{streamId} {
+      allow get: if isSignedIn() && isValidId(streamId);
+      allow list: if isSignedIn() && existing().status in ['live', 'ended'];
+      allow create: if isSignedIn()
+        && isValidId(streamId)
+        && isValidLiveStream(incoming(), streamId)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'live'
+        && incoming().viewerCount == 0
+        && incoming().likesCount == 0
+        && incoming().startedAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid))
+        && isEligibleToGoLive(get(/databases/$(database)/documents/publicProfiles/$(request.auth.uid)).data)
+        && incoming().hostFollowersCount == get(/databases/$(database)/documents/publicProfiles/$(request.auth.uid)).data.followersCount;
+      allow update: if isSignedIn()
+        && isValidId(streamId)
+        && isValidLiveStream(incoming(), streamId)
+        && existing().status == 'live'
+        && incoming().id == existing().id
+        && incoming().hostUid == existing().hostUid
+        && incoming().hostFollowersCount == existing().hostFollowersCount
+        && incoming().startedAt == existing().startedAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Host updates live metadata or ends broadcast
+          (
+            isOwner(existing().hostUid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'topic', 'status', 'viewerCount', 'updatedAt'])
+            && (
+              incoming().status == 'live' ||
+              (incoming().status == 'ended' && incoming().viewerCount == 0)
+            )
+          ) ||
+          // Action B: Viewer enters or leaves atomically with viewers/{uid} marker
+          (
+            incoming().status == 'live'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['viewerCount', 'updatedAt'])
+            && (
+              (
+                incoming().viewerCount == existing().viewerCount + 1
+                && !exists(/databases/$(database)/documents/liveStreams/$(streamId)/viewers/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/liveStreams/$(streamId)/viewers/$(request.auth.uid))
+              ) ||
+              (
+                incoming().viewerCount == existing().viewerCount - 1
+                && exists(/databases/$(database)/documents/liveStreams/$(streamId)/viewers/$(request.auth.uid))
+                && !existsAfter(/databases/$(database)/documents/liveStreams/$(streamId)/viewers/$(request.auth.uid))
+              )
+            )
+          ) ||
+          // Action C: Signed-in viewer sends reaction (+1 likesCount)
+          (
+            incoming().status == 'live'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            && incoming().likesCount == existing().likesCount + 1
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(streamId) && existing().hostUid == request.auth.uid;
+
+      match /comments/{commentId} {
+        allow get: if isSignedIn() && isValidId(streamId) && isValidId(commentId) && exists(/databases/$(database)/documents/liveStreams/$(streamId));
+        allow list: if isSignedIn() && existing().streamId == streamId;
+        allow create: if isSignedIn()
+          && isValidId(streamId)
+          && isValidId(commentId)
+          && exists(/databases/$(database)/documents/liveStreams/$(streamId))
+          && get(/databases/$(database)/documents/liveStreams/$(streamId)).data.status == 'live'
+          && isValidLiveComment(incoming(), streamId, commentId);
+        allow update, delete: if false;
+      }
+
+      match /viewers/{userId} {
+        allow get: if isSignedIn() && isValidId(streamId) && isValidId(userId) && exists(/databases/$(database)/documents/liveStreams/$(streamId));
+        allow list: if isSignedIn() && existing().streamId == streamId;
+        allow create: if isOwner(userId)
+          && isValidId(streamId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/liveStreams/$(streamId))
+          && get(/databases/$(database)/documents/liveStreams/$(streamId)).data.status == 'live'
+          && isValidLiveViewer(incoming(), streamId, userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(streamId) && isValidId(userId);
+      }
+    }
+
+    // 10. Public Pages & Unique Page Handles
+    match /pageHandles/{handle} {
+      allow get: if isSignedIn() && isValidHandle(handle);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidHandle(handle)
+        && isValidPageHandleReservation(incoming(), handle);
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidHandle(handle)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    match /pages/{pageId} {
+      allow get: if isSignedIn()
+        && isValidId(pageId)
+        && (existing().isPublic == true || existing().ownerUid == request.auth.uid);
+      allow list: if isSignedIn()
+        && (existing().isPublic == true || existing().ownerUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(pageId)
+        && isValidPage(incoming(), pageId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().followersCount == 0
+        && incoming().postsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/pageHandles/$(incoming().handle))
+        && getAfter(/databases/$(database)/documents/pageHandles/$(incoming().handle)).data.pageId == pageId
+        && getAfter(/databases/$(database)/documents/pageHandles/$(incoming().handle)).data.ownerUid == request.auth.uid;
+      allow update: if isSignedIn()
+        && isValidId(pageId)
+        && isValidPage(incoming(), pageId)
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Owner edits Page details (including optional handle transfer)
+          (
+            isOwner(existing().ownerUid)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'handle', 'category', 'bio', 'avatarUrl', 'coverUrl', 'location', 'website', 'updatedAt'
+            ])
+            && (
+              incoming().handle == existing().handle ||
+              (
+                existsAfter(/databases/$(database)/documents/pageHandles/$(incoming().handle))
+                && getAfter(/databases/$(database)/documents/pageHandles/$(incoming().handle)).data.pageId == pageId
+                && getAfter(/databases/$(database)/documents/pageHandles/$(incoming().handle)).data.ownerUid == request.auth.uid
+              )
+            )
+          ) ||
+          // Action B: Owner publishes or deletes a Page post (+1/-1 postsCount)
+          (
+            isOwner(existing().ownerUid)
+            && incoming().handle == existing().handle
+            && incoming().diff(existing()).affectedKeys().hasOnly(['postsCount', 'updatedAt'])
+            && (
+              incoming().postsCount == existing().postsCount + 1 ||
+              incoming().postsCount == existing().postsCount - 1
+            )
+          ) ||
+          // Action C: User follows or unfollows Page atomically with pageFollows/{uid}_{pageId}
+          (
+            incoming().handle == existing().handle
+            && incoming().diff(existing()).affectedKeys().hasOnly(['followersCount', 'updatedAt'])
+            && (
+              (
+                incoming().followersCount == existing().followersCount + 1
+                && !exists(/databases/$(database)/documents/pageFollows/$(request.auth.uid + '_' + pageId))
+                && existsAfter(/databases/$(database)/documents/pageFollows/$(request.auth.uid + '_' + pageId))
+              ) ||
+              (
+                incoming().followersCount == existing().followersCount - 1
+                && exists(/databases/$(database)/documents/pageFollows/$(request.auth.uid + '_' + pageId))
+                && !existsAfter(/databases/$(database)/documents/pageFollows/$(request.auth.uid + '_' + pageId))
+              )
+            )
+          )
+        );
+      allow delete: if isOwner(existing().ownerUid) && isValidId(pageId);
+    }
+
+    match /pageFollows/{followId} {
+      allow get: if isSignedIn()
+        && isValidCompoundId(followId)
+        && existing().followerUid == request.auth.uid;
+      allow list: if isSignedIn()
+        && existing().followerUid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidCompoundId(followId)
+        && isValidPageFollow(incoming(), followId)
+        && exists(/databases/$(database)/documents/pages/$(incoming().pageId));
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidCompoundId(followId)
+        && existing().followerUid == request.auth.uid;
+    }
+
+    // 11. 24-Hour Stories & Story Views
+    match /stories/{storyId} {
+      allow get: if isSignedIn()
+        && isValidId(storyId)
+        && (existing().visibility == 'public' || existing().authorUid == request.auth.uid);
+      allow list: if isSignedIn()
+        && (existing().visibility == 'public' || existing().authorUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(storyId)
+        && isValidStory(incoming(), storyId)
+        && incoming().authorUid == request.auth.uid
+        && incoming().viewsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(25, 'h')
+        && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid));
+      allow update: if isSignedIn()
+        && isValidId(storyId)
+        && isValidStory(incoming(), storyId)
+        && incoming().id == existing().id
+        && incoming().authorUid == existing().authorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().expiresAt == existing().expiresAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount'])
+        && incoming().viewsCount == existing().viewsCount + 1
+        && !exists(/databases/$(database)/documents/stories/$(storyId)/views/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/stories/$(storyId)/views/$(request.auth.uid));
+      allow delete: if isSignedIn()
+        && isValidId(storyId)
+        && existing().authorUid == request.auth.uid;
+
+      match /views/{viewerId} {
+        allow get: if isSignedIn()
+          && isValidId(storyId)
+          && isValidId(viewerId)
+          && (
+            viewerId == request.auth.uid ||
+            get(/databases/$(database)/documents/stories/$(storyId)).data.authorUid == request.auth.uid
+          );
+        allow list: if isSignedIn()
+          && (
+            existing().uid == request.auth.uid ||
+            get(/databases/$(database)/documents/stories/$(storyId)).data.authorUid == request.auth.uid
+          );
+        allow create: if isOwner(viewerId)
+          && isValidId(storyId)
+          && isValidId(viewerId)
+          && exists(/databases/$(database)/documents/stories/$(storyId))
+          && isValidStoryView(incoming(), storyId, viewerId)
+          && incoming().viewedAt == request.time;
+        allow update: if isOwner(viewerId)
+          && isValidId(storyId)
+          && isValidId(viewerId)
+          && isValidStoryView(incoming(), storyId, viewerId)
+          && incoming().uid == existing().uid
+          && incoming().storyId == existing().storyId
+          && incoming().viewedAt == existing().viewedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['reaction']);
+        allow delete: if isSignedIn()
+          && isValidId(storyId)
+          && isValidId(viewerId)
+          && (
+            isOwner(viewerId) ||
+            get(/databases/$(database)/documents/stories/$(storyId)).data.authorUid == request.auth.uid
+          );
+      }
     }
   }
 }

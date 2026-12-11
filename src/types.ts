@@ -1,6 +1,6 @@
 import type { Timestamp } from 'firebase/firestore';
 
-export type AppTab = 'feed' | 'reels' | 'wallet' | 'messages' | 'profile' | 'settings';
+export type AppTab = 'feed' | 'live' | 'pages' | 'reels' | 'wallet' | 'messages' | 'profile' | 'settings';
 
 export type PrivacyLevel = 'public' | 'followers' | 'only_me';
 
@@ -113,6 +113,10 @@ export interface Post {
   mediaUrl: string;
   caption: string;
   category: PostCategory;
+  pageId?: string;
+  pageName?: string;
+  pageHandle?: string;
+  pageAvatar?: string;
   likesCount: number;
   commentsCount: number;
   createdAt: Timestamp;
@@ -211,4 +215,115 @@ export interface WalletTransaction {
   sandboxMode?: boolean;
   idempotencyKey?: string;
   createdAt: Timestamp;
+}
+
+export type LiveTopic =
+  | 'General'
+  | 'Music & Culture'
+  | 'Business & Tech'
+  | 'Faith & Community'
+  | 'Sports & Gaming'
+  | 'Q&A';
+
+export type LiveStatus = 'live' | 'ended';
+
+export interface LiveStream {
+  id: string;
+  hostUid: string;
+  hostName: string;
+  hostHandle: string;
+  hostAvatar: string;
+  hostFollowersCount: number;
+  title: string;
+  topic: LiveTopic;
+  status: LiveStatus;
+  viewerCount: number;
+  likesCount: number;
+  startedAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export interface LiveComment {
+  id: string;
+  streamId: string;
+  authorUid: string;
+  authorName: string;
+  authorHandle: string;
+  authorAvatar: string;
+  text: string;
+  kind: 'chat' | 'tip';
+  tipAmount: number;
+  createdAt: Timestamp;
+}
+
+export interface LiveViewer {
+  uid: string;
+  streamId: string;
+  displayName: string;
+  handle: string;
+  avatarUrl: string;
+  joinedAt: Timestamp;
+}
+
+export type PageCategory =
+  | 'Business & Brand'
+  | 'Creator & Public Figure'
+  | 'Community'
+  | 'Media & Entertainment'
+  | 'Local Shop'
+  | 'Nonprofit';
+
+export interface Page {
+  id: string;
+  ownerUid: string;
+  name: string;
+  handle: string;
+  category: PageCategory;
+  bio: string;
+  avatarUrl: string;
+  coverUrl: string;
+  location: string;
+  website: string;
+  isPublic: boolean;
+  followersCount: number;
+  postsCount: number;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export interface PageFollow {
+  id: string;
+  followerUid: string;
+  pageId: string;
+  createdAt: Timestamp;
+}
+
+export type StoryMediaType = 'photo' | 'video' | 'text';
+export type StoryGradient = 'emerald' | 'slate' | 'sunset' | 'indigo' | 'rose';
+export type StoryReaction = '' | '❤️' | '🔥' | '👏' | '😂' | '😮';
+
+export interface Story {
+  id: string;
+  authorUid: string;
+  authorName: string;
+  authorHandle: string;
+  authorAvatar: string;
+  visibility: 'public';
+  mediaType: StoryMediaType;
+  mediaUrl: string;
+  text: string;
+  bgGradient: StoryGradient;
+  viewsCount: number;
+  expiresAt: Timestamp;
+  createdAt: Timestamp;
+}
+
+export interface StoryView {
+  uid: string;
+  storyId: string;
+  viewerName: string;
+  viewerHandle: string;
+  viewerAvatar: string;
+  reaction: StoryReaction;
+  viewedAt: Timestamp;
 }

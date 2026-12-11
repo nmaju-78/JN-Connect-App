@@ -5,31 +5,35 @@ import {
   Globe,
   ImagePlus,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Type,
   X,
 } from 'lucide-react';
 import {
-  compressImageToDataUrl,
   formatFileSize,
   isImageFile,
   isVideoFile,
   MAX_VIDEO_SIZE_BYTES,
+  preparePhotoForPost,
   uploadVideoFile,
 } from '../lib/media';
-import type { MediaType, PostCategory, PublicProfile } from '../types';
+import type { MediaType, Page, PostCategory, PublicProfile } from '../types';
 import { Avatar } from './Avatar';
 
 interface ComposeModalProps {
   open: boolean;
   defaultMediaType?: MediaType;
   currentUser?: PublicProfile | null;
+  ownedPages?: Page[];
+  defaultPageId?: string | null;
   onClose: () => void;
   onPublish: (input: {
     caption: string;
     mediaType: MediaType;
     mediaUrl: string;
     category: PostCategory;
+    page?: Page | null;
   }) => Promise<void>;
 }
 
@@ -37,13 +41,17 @@ export function ComposeModal({
   open,
   defaultMediaType = 'photo',
   currentUser,
+  ownedPages = [],
+  defaultPageId = null,
   onClose,
   onPublish,
 }: ComposeModalProps) {
   const [mediaType, setMediaType] = useState<MediaType>(defaultMediaType);
+  const [showMediaTray, setShowMediaTray] = useState<boolean>(defaultMediaType !== 'text');
   const [category, setCategory] = useState<PostCategory>(
     defaultMediaType === 'video' ? 'Reel' : defaultMediaType === 'text' ? 'Update' : 'Moment'
   );
+  const [selectedPageId, setSelectedPageId] = useState<string>(defaultPageId || '');
   const [caption, setCaption] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
@@ -55,17 +63,22 @@ export function ComposeModal({
   const [previewWarning, setPreviewWarning] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const anyMediaInputRef = useRef<HTMLInputElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (open) {
       setMediaType(defaultMediaType);
+      setShowMediaTray(defaultMediaType !== 'text');
       setCategory(
         defaultMediaType === 'video' ? 'Reel' : defaultMediaType === 'text' ? 'Update' : 'Moment'
       );
+      setSelectedPageId(defaultPageId || '');
+      setError(null);
     }
-  }, [open, defaultMediaType]);
+  }, [open, defaultMediaType, defaultPageId]);
 
   // Revoke object URL only when previewUrl changes or clears
   useEffect(() => {
@@ -85,7 +98,7 @@ export function ComposeModal({
 
   if (!open) return null;
 
-  const clearSelectedMedia = () => {
+  const clearSelectedMedia = (keepTray = false) => {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     if (previewUrl) {
@@ -98,9 +111,14 @@ export function ComposeModal({
     setStatusLabel('');
     setError(null);
     setPreviewWarning(null);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+    if (!keepTray) {
+      setShowMediaTray(false);
+      setMediaType('text');
+      setCategory('Update');
     }
+    if (anyMediaInputRef.current) anyMediaInputRef.current.value = '';
+    if (photoInputRef.current) photoInputRef.current.value = '';
+    if (videoInputRef.current) videoInputRef.current.value = '';
   };
 
   const applyPickedFile = (file: File) => {
@@ -109,48 +127,37 @@ export function ComposeModal({
     setUploadedMediaUrl('');
     setUploadProgress(0);
 
-    let nextType = mediaType;
-    if (mediaType === 'photo' && isVideoFile(file) && !isImageFile(file)) {
-      nextType = 'video';
-      setMediaType('video');
-      setCategory('Reel');
-    } else if (mediaType === 'video' && isImageFile(file) && !isVideoFile(file)) {
-      nextType = 'photo';
-      setMediaType('photo');
-      setCategory('Moment');
+    const isImg = isImageFile(file);
+    const isVid = isVideoFile(file);
+
+    let resolvedType: MediaType | null = null;
+    if (isVid && !isImg) {
+      resolvedType = 'video';
+    } else if (isImg && !isVid) {
+      resolvedType = 'photo';
+    } else if (isImg && isVid) {
+      resolvedType = mediaType === 'video' ? 'video' : 'photo';
     }
 
-    if (nextType === 'photo') {
-      if (!isImageFile(file)) {
-        setError('Please select a photo file (JPEG, PNG, WebP, or GIF) from your gallery.');
-        return;
-      }
-    } else if (nextType === 'video') {
-      if (!isVideoFile(file)) {
-        setError('Please select a valid video file (MP4, MOV, WebM, M4V, or 3GP).');
-        return;
-      }
-      if (file.size > MAX_VIDEO_SIZE_BYTES) {
-        setError('Video is larger than 100 MB. Please choose or trim a shorter clip.');
-        return;
-      }
+    if (!resolvedType) {
+      setError('Unsupported file. Choose a photo (JPEG, PNG, WebP, HEIC) or video (MP4, MOV, WebM, 3GP, MKV).');
+      return;
+    }
+
+    if (resolvedType === 'video' && file.size > MAX_VIDEO_SIZE_BYTES) {
+      setError('Video is larger than 100 MB. Please choose or trim a shorter clip.');
+      return;
     }
 
     if (previewUrl) {
       URL.revokeObjectURL(previewUrl);
     }
     const localObjectUrl = URL.createObjectURL(file);
+    setMediaType(resolvedType);
+    setCategory(resolvedType === 'video' ? 'Reel' : 'Moment');
+    setShowMediaTray(true);
     setSelectedFile(file);
     setPreviewUrl(localObjectUrl);
-  };
-
-  const handleSelectMode = (nextType: MediaType) => {
-    if (publishing) return;
-    setMediaType(nextType);
-    clearSelectedMedia();
-    if (nextType === 'video') setCategory('Reel');
-    else if (nextType === 'photo') setCategory('Moment');
-    else setCategory('Update');
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -170,23 +177,65 @@ export function ComposeModal({
     }
   };
 
+  const handleDockPhotoClick = () => {
+    if (publishing) return;
+    setError(null);
+    setMediaType('photo');
+    setCategory('Moment');
+    setShowMediaTray(true);
+    photoInputRef.current?.click();
+  };
+
+  const handleDockVideoClick = () => {
+    if (publishing) return;
+    setError(null);
+    setMediaType('video');
+    setCategory('Reel');
+    setShowMediaTray(true);
+    videoInputRef.current?.click();
+  };
+
+  const handleDockTextClick = () => {
+    if (publishing) return;
+    clearSelectedMedia(false);
+  };
+
+  const handleChangeMediaClick = () => {
+    if (publishing) return;
+    if (mediaType === 'video') {
+      videoInputRef.current?.click();
+    } else if (mediaType === 'photo') {
+      photoInputRef.current?.click();
+    } else {
+      anyMediaInputRef.current?.click();
+    }
+  };
+
   const handleClose = () => {
     abortControllerRef.current?.abort();
-    clearSelectedMedia();
+    clearSelectedMedia(defaultMediaType !== 'text');
     onClose();
   };
+
+  const effectiveMediaType: MediaType = selectedFile || uploadedMediaUrl
+    ? mediaType === 'text'
+      ? 'photo'
+      : mediaType
+    : 'text';
+
+  const canSubmit = !publishing && (Boolean(caption.trim()) || Boolean(selectedFile) || Boolean(uploadedMediaUrl));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    if (mediaType === 'text' && !caption.trim()) {
-      setError('Write something to share before publishing.');
+    if (!caption.trim() && !selectedFile && !uploadedMediaUrl) {
+      setError('Write something or add a photo/video before posting.');
       return;
     }
 
-    if ((mediaType === 'photo' || mediaType === 'video') && !selectedFile && !uploadedMediaUrl) {
-      setError(`Choose a ${mediaType} from your gallery or switch to Text.`);
+    if (showMediaTray && !selectedFile && !uploadedMediaUrl && !caption.trim()) {
+      setError(`Choose a ${mediaType === 'video' ? 'video' : 'photo'} or write a post.`);
       return;
     }
 
@@ -197,46 +246,63 @@ export function ComposeModal({
     try {
       let finalMediaUrl = uploadedMediaUrl;
 
-      if (mediaType === 'photo' && selectedFile && !finalMediaUrl) {
+      if (effectiveMediaType === 'photo' && selectedFile && !finalMediaUrl) {
         setStatusLabel('Optimizing photo...');
         setUploadProgress(10);
-        finalMediaUrl = await compressImageToDataUrl(
+        finalMediaUrl = await preparePhotoForPost(
           selectedFile,
-          1080,
-          420000,
           (pct) => {
             setUploadProgress(pct);
           },
           controller.signal
         );
         setUploadedMediaUrl(finalMediaUrl);
-      } else if (mediaType === 'video' && selectedFile && !finalMediaUrl) {
+      } else if (effectiveMediaType === 'video' && selectedFile && !finalMediaUrl) {
         setStatusLabel('Uploading video...');
         setUploadProgress(2);
         finalMediaUrl = await uploadVideoFile(
           selectedFile,
           (pct) => {
             setUploadProgress(pct);
-            setStatusLabel(pct < 100 ? `Uploading video · ${pct}%` : 'Finalizing video...');
+            setStatusLabel(
+              pct < 97
+                ? `Uploading video · ${pct}%`
+                : pct < 100
+                ? 'Optimizing video for playback...'
+                : 'Ready to publish...'
+            );
           },
           controller.signal
         );
         setUploadedMediaUrl(finalMediaUrl);
       }
 
+      const targetPage = selectedPageId
+        ? ownedPages.find((p) => p.id === selectedPageId) || null
+        : null;
+
       setStatusLabel('Publishing to feed...');
       await onPublish({
         caption: caption.trim(),
-        mediaType,
-        mediaUrl: mediaType === 'text' ? '' : finalMediaUrl,
-        category,
+        mediaType: effectiveMediaType,
+        mediaUrl: effectiveMediaType === 'text' ? '' : finalMediaUrl,
+        category: effectiveMediaType === 'text' ? (category === 'Reel' ? 'Update' : category) : category,
+        page: targetPage,
       });
 
       setCaption('');
-      clearSelectedMedia();
+      clearSelectedMedia(false);
       onClose();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to publish post.';
+      let msg = err instanceof Error ? err.message : 'Failed to publish post.';
+      if (msg.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(msg) as { error?: string };
+          if (parsed.error) msg = `Could not publish post: ${parsed.error}`;
+        } catch {
+          // Keep original message
+        }
+      }
       if (!msg.includes('cancelled')) {
         setError(msg);
       }
@@ -247,14 +313,46 @@ export function ComposeModal({
     }
   };
 
+  const activePage = selectedPageId
+    ? ownedPages.find((p) => p.id === selectedPageId) || null
+    : null;
+  const activeAvatarUrl = activePage ? activePage.avatarUrl : currentUser?.avatarUrl || '';
+  const activeDisplayName = activePage ? activePage.name : currentUser?.displayName || 'JN CONNECT';
   const firstName = currentUser?.displayName?.split(' ')[0] || 'there';
+  const useLargeTextStyle = !showMediaTray && !previewUrl && caption.length <= 120;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center">
       <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92dvh] flex flex-col overflow-hidden pb-safe">
-        {/* FB-style Modal Header */}
-        <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between shrink-0">
-          <div className="w-10 sm:hidden" />
+        {/* Hidden native file pickers for instant one-tap access */}
+        <input
+          ref={anyMediaInputRef}
+          type="file"
+          accept="image/*,video/*,.mkv,.3gp,.mov,.mp4,.webm,.m4v,.avi,.wmv,.flv,.ts,.mts,.mpeg"
+          onChange={handleFileChange}
+          disabled={publishing}
+          className="sr-only"
+        />
+        <input
+          ref={photoInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleFileChange}
+          disabled={publishing}
+          className="sr-only"
+        />
+        <input
+          ref={videoInputRef}
+          type="file"
+          accept="video/*,.mkv,.3gp,.mov,.mp4,.webm,.m4v,.avi,.wmv,.flv,.ts,.mts,.mpeg"
+          onChange={handleFileChange}
+          disabled={publishing}
+          className="sr-only"
+        />
+
+        {/* Facebook-Style Create Post Header */}
+        <div className="px-5 py-3.5 border-b border-slate-200/80 flex items-center justify-between shrink-0">
+          <div className="w-10" />
           <h2 className="font-display text-base sm:text-lg font-bold text-slate-900">
             Create Post
           </h2>
@@ -262,94 +360,82 @@ export function ComposeModal({
             type="button"
             onClick={handleClose}
             aria-label="Close composer"
-            className="min-h-[40px] min-w-[40px] rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer"
+            className="min-h-[40px] min-w-[40px] rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-3.5 overflow-y-auto">
+          {/* Author Row with Public Badge, Optional Page Switcher & Inline Category Picker */}
           {currentUser && (
             <div className="flex items-center gap-3">
-              <Avatar src={currentUser.avatarUrl} name={currentUser.displayName} size="md" />
-              <div className="min-w-0">
+              <Avatar src={activeAvatarUrl} name={activeDisplayName} size="md" />
+              <div className="min-w-0 flex-1">
                 <p className="text-sm font-bold text-slate-900 truncate">
-                  {currentUser.displayName}
+                  {activeDisplayName}
                 </p>
-                <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md mt-0.5">
-                  <Globe className="w-3 h-3 text-emerald-700" />
-                  <span>Public</span>
+                <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-[#E4E6EB] px-2 py-0.5 rounded-md">
+                    <Globe className="w-3 h-3 text-emerald-700" />
+                    <span>Public</span>
+                  </span>
+                  <select
+                    value={category}
+                    disabled={publishing}
+                    onChange={(e) => setCategory(e.target.value as PostCategory)}
+                    aria-label="Post category"
+                    className="text-[11px] font-semibold text-slate-700 bg-[#E4E6EB] hover:bg-slate-300/70 px-2 py-0.5 rounded-md cursor-pointer focus:outline-none disabled:opacity-60"
+                  >
+                    <option value="Moment">Moment</option>
+                    <option value="Reel">Video Reel</option>
+                    <option value="Update">Status Update</option>
+                  </select>
+                  {ownedPages.length > 0 && (
+                    <select
+                      value={selectedPageId}
+                      disabled={publishing}
+                      onChange={(e) => setSelectedPageId(e.target.value)}
+                      aria-label="Posting as"
+                      className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded-md cursor-pointer focus:outline-none disabled:opacity-60 max-w-[170px]"
+                    >
+                      <option value="">As {currentUser.displayName}</option>
+                      {ownedPages.map((pg) => (
+                        <option key={pg.id} value={pg.id}>
+                          Page: {pg.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               </div>
             </div>
           )}
 
-          {/* Mode Tabs */}
-          <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-xl">
-            <button
-              type="button"
-              disabled={publishing}
-              onClick={() => handleSelectMode('photo')}
-              className={`min-h-[42px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-                mediaType === 'photo' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <ImagePlus className="w-4 h-4" />
-              <span>Photo</span>
-            </button>
-            <button
-              type="button"
-              disabled={publishing}
-              onClick={() => handleSelectMode('video')}
-              className={`min-h-[42px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-                mediaType === 'video' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Film className="w-4 h-4" />
-              <span>Video / Reel</span>
-            </button>
-            <button
-              type="button"
-              disabled={publishing}
-              onClick={() => handleSelectMode('text')}
-              className={`min-h-[42px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-                mediaType === 'text' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Type className="w-4 h-4" />
-              <span>Text</span>
-            </button>
-          </div>
-
+          {/* Borderless Facebook-Style Post Input (Preserves caption across media changes) */}
           <textarea
-            rows={mediaType === 'text' ? 4 : 2}
-            required={mediaType === 'text'}
+            rows={showMediaTray || previewUrl ? 3 : 4}
             maxLength={2000}
             disabled={publishing}
             value={caption}
             onChange={(e) => setCaption(e.target.value)}
             placeholder={
-              mediaType === 'video'
-                ? `Say something about this video reel, ${firstName}... (optional)`
-                : mediaType === 'photo'
-                ? `What's on your mind, ${firstName}? (optional caption)`
+              activePage
+                ? `Share an update from ${activePage.name}...`
                 : `What's on your mind, ${firstName}?`
             }
-            className="w-full px-3.5 py-2.5 rounded-2xl border border-slate-200 bg-slate-50/70 focus:bg-white focus:border-emerald-600 focus:outline-none text-sm sm:text-[15px] text-slate-900 resize-none disabled:opacity-70"
+            className={`w-full px-1 py-1.5 border-0 bg-transparent focus:outline-none text-slate-900 placeholder:text-slate-400 resize-none disabled:opacity-70 transition-all ${
+              useLargeTextStyle ? 'text-lg sm:text-xl leading-snug' : 'text-[15px] leading-relaxed'
+            }`}
           />
 
-          {mediaType !== 'text' && (
-            <div>
+          {/* Unified Facebook-Style Photo / Video Dropzone & Preview Frame */}
+          {showMediaTray && (
+            <div className="rounded-2xl border border-slate-200 p-2 bg-white">
               {previewUrl ? (
                 <div className="space-y-2">
-                  <div className="relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-200">
-                    {mediaType === 'photo' ? (
-                      <img
-                        src={previewUrl}
-                        alt="Selected photo preview"
-                        className="w-full max-h-72 object-cover"
-                      />
-                    ) : (
+                  <div className="relative rounded-xl overflow-hidden bg-slate-950">
+                    {mediaType === 'video' ? (
                       <video
                         key={previewUrl}
                         src={previewUrl}
@@ -358,32 +444,49 @@ export function ComposeModal({
                         preload="metadata"
                         onError={() =>
                           setPreviewWarning(
-                            'Browser preview could not decode this video codec (often H.265/HEVC or MKV). You can still upload it, or pick an MP4 (H.264) clip for universal playback.'
+                            'Browser preview could not decode this video format locally (often H.265/HEVC or MOV/MKV). You can still tap Post — it will be converted to universal MP4 automatically during upload.'
                           )
                         }
                         className="w-full max-h-72 object-contain bg-black"
                       />
+                    ) : (
+                      <img
+                        src={previewUrl}
+                        alt="Selected photo preview"
+                        className="w-full max-h-80 object-contain bg-slate-100 mx-auto"
+                      />
                     )}
+
                     {!publishing && (
-                      <button
-                        type="button"
-                        onClick={clearSelectedMedia}
-                        className="absolute top-3 right-3 min-h-[40px] min-w-[40px] rounded-full bg-black/75 text-white flex items-center justify-center cursor-pointer shadow"
-                        aria-label="Remove selected media"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
+                      <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleChangeMediaClick}
+                          className="min-h-[34px] px-3 rounded-full bg-white/95 hover:bg-white text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 shadow cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Change</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => clearSelectedMedia(false)}
+                          className="min-h-[34px] min-w-[34px] rounded-full bg-white/95 hover:bg-white text-slate-800 flex items-center justify-center shadow cursor-pointer"
+                          aria-label="Remove media"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
                     )}
                   </div>
 
                   {previewWarning && (
-                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-relaxed">
+                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-relaxed">
                       {previewWarning}
                     </div>
                   )}
 
                   {selectedFile && (
-                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500 px-1">
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500 px-1.5 pb-0.5">
                       <span className="truncate font-medium text-slate-700">{selectedFile.name}</span>
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="font-mono-num">{formatFileSize(selectedFile.size)}</span>
@@ -398,67 +501,108 @@ export function ComposeModal({
                   )}
                 </div>
               ) : (
-                <label
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragOver(true);
-                  }}
-                  onDragLeave={() => setDragOver(false)}
-                  onDrop={handleDrop}
-                  className={`flex flex-col items-center justify-center border-2 border-dashed rounded-2xl p-6 text-center cursor-pointer transition-colors min-h-[148px] ${
-                    dragOver
-                      ? 'border-emerald-600 bg-emerald-50/70'
-                      : 'border-slate-200 hover:border-emerald-500 active:bg-emerald-50/40 bg-slate-50/70'
-                  }`}
-                >
-                  <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center mb-2.5">
-                    {mediaType === 'photo' ? (
-                      <ImagePlus className="w-6 h-6" />
-                    ) : (
-                      <Film className="w-6 h-6" />
-                    )}
-                  </div>
-                  <p className="text-sm font-semibold text-slate-900">
-                    {mediaType === 'photo'
-                      ? 'Add Photo from Phone or Computer'
-                      : 'Add Video or Reel (up to 100 MB)'}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-1">
-                    {mediaType === 'photo'
-                      ? 'JPEG, PNG, WebP, or GIF · Tap or drag and drop'
-                      : 'MP4, MOV, WebM, 3GP, or MKV · Chunked upload with resume'}
-                  </p>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept={mediaType === 'photo' ? 'image/*' : 'video/*,.mkv,.3gp,.mov,.mp4,.webm'}
-                    onChange={handleFileChange}
-                    disabled={publishing}
-                    className="sr-only"
-                  />
-                </label>
+                <div className="relative">
+                  {!publishing && (
+                    <button
+                      type="button"
+                      onClick={() => clearSelectedMedia(false)}
+                      aria-label="Close media box"
+                      className="absolute top-2.5 right-2.5 z-10 w-8 h-8 rounded-full bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 flex items-center justify-center shadow-xs cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                  <label
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragOver(true);
+                    }}
+                    onDragLeave={() => setDragOver(false)}
+                    onDrop={handleDrop}
+                    className={`flex flex-col items-center justify-center rounded-xl px-5 py-7 text-center cursor-pointer transition-colors min-h-[156px] ${
+                      dragOver
+                        ? 'bg-emerald-50 border-2 border-dashed border-emerald-500'
+                        : 'bg-[#F7F8FA] hover:bg-[#EBEDF0]'
+                    }`}
+                  >
+                    <div className="w-11 h-11 rounded-full bg-slate-200/90 text-slate-800 flex items-center justify-center mb-2.5">
+                      {mediaType === 'video' ? (
+                        <Film className="w-5 h-5 text-rose-600" />
+                      ) : (
+                        <ImagePlus className="w-5 h-5 text-emerald-700" />
+                      )}
+                    </div>
+                    <p className="text-sm font-bold text-slate-900">
+                      {mediaType === 'video' ? 'Add Video or Reel' : 'Add Photos/Videos'}
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {mediaType === 'video'
+                        ? 'or drag and drop · MP4, MOV, WebM, 3GP up to 100 MB'
+                        : 'or drag and drop from your phone gallery'}
+                    </p>
+                    <input
+                      type="file"
+                      accept={
+                        mediaType === 'video'
+                          ? 'video/*,.mkv,.3gp,.mov,.mp4,.webm,.m4v,.avi,.wmv,.flv,.ts,.mts,.mpeg'
+                          : 'image/*,video/*,.mkv,.3gp,.mov,.mp4,.webm,.m4v,.avi,.wmv,.flv,.ts,.mts,.mpeg'
+                      }
+                      onChange={handleFileChange}
+                      disabled={publishing}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
               )}
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-xs font-medium text-slate-500">Category</span>
-            <div className="flex items-center gap-1.5">
-              {(['Moment', 'Reel', 'Update'] as PostCategory[]).map((cat) => (
+          {/* Facebook "Add to your post" Action Dock */}
+          <div className="rounded-2xl border border-slate-200 px-3.5 py-2 flex items-center justify-between gap-2 bg-white">
+            <span className="text-xs sm:text-sm font-semibold text-slate-800 whitespace-nowrap">
+              Add to your post
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={publishing}
+                onClick={handleDockPhotoClick}
+                title="Add Photo"
+                className={`min-h-[40px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  showMediaTray && mediaType === 'photo'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'hover:bg-slate-100 text-slate-700'
+                }`}
+              >
+                <ImagePlus className="w-5 h-5 text-emerald-600 shrink-0" />
+                <span className="hidden sm:inline">Photo</span>
+              </button>
+              <button
+                type="button"
+                disabled={publishing}
+                onClick={handleDockVideoClick}
+                title="Add Video Reel"
+                className={`min-h-[40px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  showMediaTray && mediaType === 'video'
+                    ? 'bg-rose-50 text-rose-700'
+                    : 'hover:bg-slate-100 text-slate-700'
+                }`}
+              >
+                <Film className="w-5 h-5 text-rose-600 shrink-0" />
+                <span className="hidden sm:inline">Video</span>
+              </button>
+              {showMediaTray && (
                 <button
-                  key={cat}
                   type="button"
                   disabled={publishing}
-                  onClick={() => setCategory(cat)}
-                  className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
-                    category === cat
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
+                  onClick={handleDockTextClick}
+                  title="Text Post Only"
+                  className="min-h-[40px] px-2.5 rounded-xl hover:bg-slate-100 text-slate-600 flex items-center gap-1 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  {cat}
+                  <Type className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">Text</span>
                 </button>
-              ))}
+              )}
             </div>
           </div>
 
@@ -498,7 +642,7 @@ export function ComposeModal({
             </div>
           )}
 
-          <div className="flex items-center gap-2.5 pt-1">
+          <div className="flex items-center gap-2.5 pt-0.5">
             {publishing && (
               <button
                 type="button"
@@ -510,14 +654,14 @@ export function ComposeModal({
             )}
             <button
               type="submit"
-              disabled={publishing}
-              className="flex-1 min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+              disabled={!canSubmit}
+              className="flex-1 min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed"
             >
               {publishing && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>
                 {publishing
-                  ? 'Uploading & Posting...'
-                  : mediaType === 'video'
+                  ? 'Posting...'
+                  : effectiveMediaType === 'video'
                   ? 'Post Video Reel'
                   : 'Post'}
               </span>

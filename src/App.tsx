@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   Clapperboard,
+  Flag,
   Home,
   Loader2,
   MessageSquare,
   Plus,
+  Radio,
   Search,
   Settings,
   User,
@@ -17,8 +19,10 @@ import { CommentsSheet } from './components/CommentsSheet';
 import { ComposeModal } from './components/ComposeModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FeedView } from './components/FeedView';
+import { LiveView } from './components/LiveView';
 import { MessagesView } from './components/MessagesView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PagesView } from './components/PagesView';
 import { ProfileView } from './components/ProfileView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReelsView } from './components/ReelsView';
@@ -26,8 +30,7 @@ import { SettingsView } from './components/SettingsView';
 import { WalletView, type WalletActionMode } from './components/WalletView';
 import { useAuthAndProfile } from './hooks/useAuthAndProfile';
 import { useSocialData } from './hooks/useSocialData';
-import { formatCurrency } from './lib/validation';
-import type { AppTab, MediaType, PublicProfile } from './types';
+import type { AppTab, MediaType, Page, PublicProfile } from './types';
 
 function JnConnectShell() {
   const {
@@ -69,6 +72,11 @@ function JnConnectShell() {
     followingIds,
     likedPostIds,
     conversations,
+    liveStreams,
+    pages,
+    followingPageIds,
+    stories,
+    viewedStoryIds,
     transactions,
     blockedUsers,
     loadingFeed,
@@ -85,18 +93,41 @@ function JnConnectShell() {
     initializePaystackDeposit,
     verifyPaystackDeposit,
     cancelPaystackDeposit,
+    getNigerianBanks,
+    resolveBankAccount,
+    getBankReceiveAccount,
+    checkBankReceiveDeposits,
     executeWalletTransaction,
+    verifyWalletPin,
+    startLiveStream,
+    endLiveStream,
+    joinLiveViewer,
+    leaveLiveViewer,
+    likeLiveStream,
+    sendLiveComment,
+    checkPageHandleAvailable,
+    createPage,
+    updatePage,
+    deletePage,
+    toggleFollowPage,
+    createStory,
+    deleteStory,
+    markStoryViewed,
+    getStoryViewers,
   } = useSocialData(user?.uid, profile, wallet, settings);
 
   const [activeTab, setActiveTab] = useState<AppTab>('feed');
   const [feedSearch, setFeedSearch] = useState('');
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeDefaultType, setComposeDefaultType] = useState<MediaType>('photo');
+  const [composeDefaultPageId, setComposeDefaultPageId] = useState<string | null>(null);
   const [commentsTarget, setCommentsTarget] = useState<{ postId: string; authorName: string } | null>(
     null
   );
   const [chatTarget, setChatTarget] = useState<PublicProfile | null>(null);
   const [viewedProfile, setViewedProfile] = useState<PublicProfile | null>(null);
+  const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
+  const [openCreatePageInProfile, setOpenCreatePageInProfile] = useState(false);
   const [openProfileEditor, setOpenProfileEditor] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<'menu' | 'wallet_pin'>('menu');
   const [walletIntent, setWalletIntent] = useState<{
@@ -172,13 +203,25 @@ function JnConnectShell() {
     );
   }
 
-  const openCompose = (type: MediaType = 'photo') => {
+  const openCompose = (type: MediaType = 'photo', pageId: string | null = null) => {
     document.querySelectorAll('video').forEach((video) => {
       video.muted = true;
       if (!video.paused) video.pause();
     });
     setComposeDefaultType(type);
+    setComposeDefaultPageId(pageId);
     setComposeOpen(true);
+  };
+
+  const openPagesView = (pageId?: string) => {
+    setSelectedPageId(pageId ?? null);
+    setActiveTab('pages');
+  };
+
+  const openCreatePageFromProfile = () => {
+    setViewedProfile(null);
+    setOpenCreatePageInProfile(true);
+    setActiveTab('profile');
   };
 
   const openChatWith = (target: PublicProfile) => {
@@ -192,6 +235,7 @@ function JnConnectShell() {
   };
 
   const openProfileView = (target: PublicProfile) => {
+    setOpenCreatePageInProfile(false);
     setViewedProfile(target);
     setActiveTab('profile');
   };
@@ -202,7 +246,13 @@ function JnConnectShell() {
   };
 
   const switchMainTab = (tabId: AppTab) => {
-    if (tabId === 'profile') setViewedProfile(null);
+    if (tabId === 'profile') {
+      setViewedProfile(null);
+      setOpenCreatePageInProfile(false);
+    }
+    if (tabId === 'pages') {
+      setSelectedPageId(null);
+    }
     if (tabId !== 'messages') setChatTarget(null);
     if (tabId === 'settings') setSettingsInitialSection('menu');
     setActiveTab(tabId);
@@ -210,13 +260,18 @@ function JnConnectShell() {
 
   const isReels = activeTab === 'reels';
   const discoverRightRail = profiles.filter((p) => p.uid !== profile.uid).slice(0, 6);
+  const ownedPages = pages.filter((pg) => pg.ownerUid === profile.uid);
   const activeProfileTarget =
     viewedProfile && viewedProfile.uid !== profile.uid
       ? profiles.find((p) => p.uid === viewedProfile.uid) || viewedProfile
       : profile;
 
+  const activeLiveCount = liveStreams.filter((stream) => stream.status === 'live').length;
+
   const topTabs: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
     { id: 'feed', label: 'Home', icon: Home },
+    { id: 'pages', label: 'Pages', icon: Flag },
+    { id: 'live', label: 'Live', icon: Radio },
     { id: 'reels', label: 'Reels', icon: Clapperboard },
     { id: 'messages', label: 'Messages', icon: MessageSquare },
     { id: 'wallet', label: 'Wallet', icon: WalletIcon },
@@ -263,10 +318,11 @@ function JnConnectShell() {
         </div>
 
         {/* Center: FB-style Icon Tabs with Emerald Underline */}
-        <nav aria-label="Main navigation" className="flex items-center h-full max-w-xl flex-1 justify-center gap-1">
+        <nav aria-label="Main navigation" className="flex items-center h-full max-w-2xl flex-1 justify-center gap-1">
           {topTabs.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
+            const showLiveDot = tab.id === 'live' && activeLiveCount > 0;
             return (
               <button
                 key={tab.id}
@@ -274,13 +330,19 @@ function JnConnectShell() {
                 onClick={() => switchMainTab(tab.id)}
                 title={tab.label}
                 aria-label={tab.label}
-                className={`relative h-full flex-1 max-w-[112px] flex items-center justify-center border-b-[3px] transition-colors cursor-pointer ${
+                className={`relative h-full flex-1 max-w-[104px] flex items-center justify-center border-b-[3px] transition-colors cursor-pointer ${
                   active
                     ? 'border-emerald-600 text-emerald-600'
                     : 'border-transparent text-slate-500 hover:bg-slate-100 rounded-lg my-1 h-[calc(100%-8px)]'
                 }`}
               >
                 <Icon className="w-5 h-5" />
+                {showLiveDot && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-3 right-[calc(50%-14px)] w-2 h-2 rounded-full bg-rose-600 ring-2 ring-white"
+                  />
+                )}
               </button>
             );
           })}
@@ -300,10 +362,10 @@ function JnConnectShell() {
           <button
             type="button"
             onClick={() => switchMainTab('wallet')}
-            className="h-9 px-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-mono-num text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            className="h-9 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
           >
             <WalletIcon className="w-3.5 h-3.5" />
-            <span>{formatCurrency(wallet.balance)}</span>
+            <span>Wallet</span>
           </button>
 
           <button
@@ -349,11 +411,24 @@ function JnConnectShell() {
 
             <button
               type="button"
+              onClick={() => switchMainTab('pages')}
+              aria-label="Pages"
+              className={`min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
+                activeTab === 'pages'
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Flag className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => switchMainTab('wallet')}
-              className="min-h-[36px] px-2.5 rounded-xl bg-emerald-50 text-emerald-800 font-mono-num text-xs font-bold flex items-center gap-1 cursor-pointer"
+              className="min-h-[36px] px-2.5 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-bold flex items-center gap-1 cursor-pointer"
             >
               <WalletIcon className="w-3.5 h-3.5" />
-              <span>{formatCurrency(wallet.balance)}</span>
+              <span>Wallet</span>
             </button>
 
             <button
@@ -398,6 +473,8 @@ function JnConnectShell() {
               {(
                 [
                   { id: 'feed', label: 'News Feed', icon: Home },
+                  { id: 'pages', label: 'Pages', icon: Flag },
+                  { id: 'live', label: 'Live Broadcasts', icon: Radio },
                   { id: 'reels', label: 'Video & Reels', icon: Clapperboard },
                   { id: 'messages', label: 'Messenger', icon: MessageSquare },
                   { id: 'wallet', label: 'JN Naira Wallet', icon: WalletIcon },
@@ -412,14 +489,25 @@ function JnConnectShell() {
                     key={item.id}
                     type="button"
                     onClick={() => switchMainTab(item.id)}
-                    className={`w-full min-h-[46px] px-3.5 rounded-2xl flex items-center gap-3 text-sm font-semibold transition-colors cursor-pointer ${
+                    className={`w-full min-h-[46px] px-3.5 rounded-2xl flex items-center justify-between gap-3 text-sm font-semibold transition-colors cursor-pointer ${
                       active
                         ? 'bg-emerald-600 text-white shadow-2xs'
                         : 'text-slate-700 hover:bg-white hover:text-slate-900'
                     }`}
                   >
-                    <Icon className="w-5 h-5 shrink-0" />
-                    <span className="truncate">{item.label}</span>
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon className="w-5 h-5 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.id === 'live' && activeLiveCount > 0 && (
+                      <span
+                        className={`text-[11px] font-mono-num px-2 py-0.5 rounded-md ${
+                          active ? 'bg-white/20 text-white' : 'bg-rose-50 text-rose-700'
+                        }`}
+                      >
+                        {activeLiveCount} Live
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -453,12 +541,23 @@ function JnConnectShell() {
               currentUser={profile}
               posts={posts}
               profiles={profiles}
+              pages={pages}
               followingIds={followingIds}
               likedPostIds={likedPostIds}
+              stories={stories}
+              viewedStoryIds={viewedStoryIds}
               loading={loadingFeed}
               searchQuery={feedSearch}
+              activeLiveCount={activeLiveCount}
               onClearSearch={() => setFeedSearch('')}
-              onOpenCompose={openCompose}
+              onOpenCompose={(type) => openCompose(type, null)}
+              onOpenLive={() => switchMainTab('live')}
+              onOpenPages={openPagesView}
+              onCreateStory={createStory}
+              onDeleteStory={deleteStory}
+              onMarkStoryViewed={markStoryViewed}
+              onGetStoryViewers={getStoryViewers}
+              onSendStoryReply={(target, text) => sendDirectMessage(target, text, 'text', 0)}
               onToggleLike={toggleLike}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
@@ -469,6 +568,50 @@ function JnConnectShell() {
             />
           )}
 
+          {activeTab === 'pages' && (
+            <PagesView
+              currentUser={profile}
+              pages={pages}
+              posts={posts}
+              profiles={profiles}
+              followingPageIds={followingPageIds}
+              likedPostIds={likedPostIds}
+              selectedPageId={selectedPageId}
+              onCreatePageInProfile={openCreatePageFromProfile}
+              onSelectPage={setSelectedPageId}
+              onCheckPageHandle={checkPageHandleAvailable}
+              onUpdatePage={updatePage}
+              onDeletePage={deletePage}
+              onToggleFollowPage={toggleFollowPage}
+              onOpenComposeForPage={(page: Page, type: MediaType = 'photo') =>
+                openCompose(type, page.id)
+              }
+              onToggleLike={toggleLike}
+              onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
+              onDeletePost={deletePost}
+              onViewProfile={openProfileView}
+            />
+          )}
+
+          {activeTab === 'live' && (
+            <LiveView
+              currentUser={profile}
+              profiles={profiles}
+              liveStreams={liveStreams}
+              followingIds={followingIds}
+              onStartLive={startLiveStream}
+              onEndLive={endLiveStream}
+              onJoinViewer={joinLiveViewer}
+              onLeaveViewer={leaveLiveViewer}
+              onLikeLive={likeLiveStream}
+              onSendLiveComment={sendLiveComment}
+              onToggleFollow={toggleFollow}
+              onOpenSendMoney={openSendMoneyTo}
+              onViewProfile={openProfileView}
+              onOpenCompose={openCompose}
+            />
+          )}
+
           {activeTab === 'reels' && (
             <ReelsView
               currentUser={profile}
@@ -476,12 +619,15 @@ function JnConnectShell() {
               profiles={profiles}
               followingIds={followingIds}
               likedPostIds={likedPostIds}
+              activeLiveCount={activeLiveCount}
               onOpenComposeVideo={() => openCompose('video')}
+              onOpenLive={() => switchMainTab('live')}
               onToggleLike={toggleLike}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onToggleFollow={toggleFollow}
               onOpenChat={openChatWith}
               onOpenSendMoney={openSendMoneyTo}
+              onDeletePost={deletePost}
             />
           )}
 
@@ -491,6 +637,7 @@ function JnConnectShell() {
               currentUser={profile}
               wallet={wallet}
               settings={settings}
+              hasPasswordProvider={user.providerData.some((p) => p.providerId === 'password')}
               profiles={profiles}
               transactions={transactions}
               initialMode={walletIntent?.mode || null}
@@ -499,10 +646,16 @@ function JnConnectShell() {
               onConsumeReturnPaystackRef={() => setReturnPaystackRef(null)}
               onClearInitialIntent={() => setWalletIntent(null)}
               onOpenPinSettings={() => openSettings('wallet_pin')}
+              onVerifyPin={verifyWalletPin}
+              onSetOrChangePin={setOrChangeWalletPin}
               onLookupRecipient={lookupPaymentRecipient}
               onInitializePaystackDeposit={initializePaystackDeposit}
               onVerifyPaystackDeposit={verifyPaystackDeposit}
               onCancelPaystackDeposit={cancelPaystackDeposit}
+              onGetNigerianBanks={getNigerianBanks}
+              onResolveBankAccount={resolveBankAccount}
+              onGetBankReceiveAccount={getBankReceiveAccount}
+              onCheckBankReceiveDeposits={checkBankReceiveDeposits}
               onExecuteTransaction={executeWalletTransaction}
             />
           )}
@@ -525,10 +678,12 @@ function JnConnectShell() {
               currentUser={profile}
               targetProfile={activeProfileTarget}
               posts={posts}
+              pages={pages}
               isFollowing={followingIds.has(activeProfileTarget.uid)}
-              walletBalance={wallet.balance}
               openEditorOnMount={openProfileEditor}
               onConsumeOpenEditor={() => setOpenProfileEditor(false)}
+              openCreatePageOnMount={openCreatePageInProfile}
+              onConsumeOpenCreatePage={() => setOpenCreatePageInProfile(false)}
               onBack={
                 activeProfileTarget.uid !== profile.uid
                   ? () => {
@@ -539,7 +694,9 @@ function JnConnectShell() {
               }
               onOpenCompose={openCompose}
               onOpenSettings={() => openSettings('menu')}
-              onOpenWallet={() => setActiveTab('wallet')}
+              onOpenPage={(pageId) => openPagesView(pageId)}
+              onCheckPageHandle={checkPageHandleAvailable}
+              onCreatePage={createPage}
               onCheckHandle={checkHandleAvailable}
               onUpdateProfile={updateProfile}
               onToggleFollow={toggleFollow}
@@ -547,6 +704,7 @@ function JnConnectShell() {
               onOpenChat={openChatWith}
               onOpenSendMoney={openSendMoneyTo}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
+              onDeletePost={deletePost}
               onSignOut={logout}
             />
           )}
@@ -593,8 +751,8 @@ function JnConnectShell() {
                 Open Wallet
               </button>
             </div>
-            <p className="font-mono-num text-2xl font-bold text-slate-900">
-              {formatCurrency(wallet.balance)}
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Enter your Wallet PIN in the Wallet tab to view your balance, fund your account, or send Naira.
             </p>
             <div className="grid grid-cols-2 gap-2 mt-3.5">
               <button
@@ -744,7 +902,12 @@ function JnConnectShell() {
           open={composeOpen}
           defaultMediaType={composeDefaultType}
           currentUser={profile}
-          onClose={() => setComposeOpen(false)}
+          ownedPages={ownedPages}
+          defaultPageId={composeDefaultPageId}
+          onClose={() => {
+            setComposeOpen(false);
+            setComposeDefaultPageId(null);
+          }}
           onPublish={publishPost}
         />
       )}

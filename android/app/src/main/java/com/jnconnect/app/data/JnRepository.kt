@@ -16,13 +16,22 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthOptions
 import com.google.firebase.auth.PhoneAuthProvider
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.ListenerRegistration
+import java.util.Date
 import java.util.concurrent.TimeUnit
+import com.jnconnect.app.model.BankOption
+import com.jnconnect.app.model.BankReceiveAccountResult
+import com.jnconnect.app.model.BankResolveResult
+import com.jnconnect.app.model.BankTransferCheckRef
 import com.jnconnect.app.model.BlockedUser
 import com.jnconnect.app.model.Conversation
 import com.jnconnect.app.model.DirectMessage
+import com.jnconnect.app.model.LiveComment
+import com.jnconnect.app.model.LiveStream
+import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
 import com.jnconnect.app.model.Post
@@ -30,6 +39,8 @@ import com.jnconnect.app.model.PostComment
 import com.jnconnect.app.model.PrivacyLevel
 import com.jnconnect.app.model.ProviderStatus
 import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.model.Story
+import com.jnconnect.app.model.StoryView
 import com.jnconnect.app.model.UserAccount
 import com.jnconnect.app.model.UserSettings
 import com.jnconnect.app.model.Wallet
@@ -48,10 +59,21 @@ class JnRepository(
     private val auth = JnFirebase.auth
     private val db = JnFirebase.db
 
+    // Ephemeral in-memory credentials for cross-validation only (never persisted to storage or Firestore)
+    @Volatile
+    private var sessionLoginPassword: String = ""
+
+    @Volatile
+    private var sessionWalletPin: String = ""
+
     fun currentUser(): FirebaseUser? = auth.currentUser
 
     fun observeAuthUser(): Flow<FirebaseUser?> = callbackFlow {
         val listener = com.google.firebase.auth.FirebaseAuth.AuthStateListener { fa ->
+            if (fa.currentUser == null) {
+                sessionLoginPassword = ""
+                sessionWalletPin = ""
+            }
             trySend(fa.currentUser)
         }
         auth.addAuthStateListener(listener)
@@ -67,9 +89,13 @@ class JnRepository(
     suspend fun registerWithEmail(emailRaw: String, password: String): FirebaseUser {
         val email = emailRaw.trim()
         Validation.validateEmail(email)?.let { throw IllegalArgumentException(it) }
-        Validation.validatePassword(password)?.let { throw IllegalArgumentException(it) }
+        Validation.validatePasswordDistinctFromPin(
+            password,
+            sessionWalletPin.ifBlank { null }
+        )?.let { throw IllegalArgumentException(it) }
         val result = auth.createUserWithEmailAndPassword(email, password).await()
         val user = result.user ?: throw IllegalStateException("Could not create account.")
+        sessionLoginPassword = password
         runCatching { user.sendEmailVerification().await() }
         return user
     }
@@ -79,6 +105,7 @@ class JnRepository(
         Validation.validateEmail(email)?.let { throw IllegalArgumentException(it) }
         if (password.isBlank()) throw IllegalArgumentException("Enter your password.")
         val result = auth.signInWithEmailAndPassword(email, password).await()
+        sessionLoginPassword = password
         return result.user ?: throw IllegalStateException("Email sign-in failed.")
     }
 
@@ -151,6 +178,8 @@ class JnRepository(
     }
 
     fun signOut() {
+        sessionLoginPassword = ""
+        sessionWalletPin = ""
         auth.signOut()
     }
 
@@ -510,11 +539,15 @@ class JnRepository(
         mediaType: String,
         mediaUri: Uri?,
         category: String,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        targetPage: Page? = null
     ) {
         val caption = captionRaw.trim().take(Validation.CAPTION_MAX)
         if (mediaType == "text" && caption.isBlank()) {
             throw IllegalArgumentException("Write a caption before publishing.")
+        }
+        if (targetPage != null && targetPage.ownerUid != me.uid) {
+            throw IllegalStateException("Only the Page owner can publish as this Page.")
         }
 
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
@@ -541,29 +574,39 @@ class JnRepository(
         val postId = "p_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val now = FieldValue.serverTimestamp()
         val batch = db.batch()
-        batch.set(
-            db.collection("posts").document(postId),
-            mapOf(
-                "id" to postId,
-                "authorUid" to me.uid,
-                "authorName" to me.displayName,
-                "authorHandle" to me.handle,
-                "authorAvatar" to me.avatarUrl,
-                "visibility" to "public",
-                "mediaType" to mediaType,
-                "mediaUrl" to finalMediaUrl,
-                "caption" to caption,
-                "category" to category,
-                "likesCount" to 0L,
-                "commentsCount" to 0L,
-                "createdAt" to now,
-                "updatedAt" to now
-            )
+        val postData = mutableMapOf<String, Any>(
+            "id" to postId,
+            "authorUid" to me.uid,
+            "authorName" to me.displayName,
+            "authorHandle" to me.handle,
+            "authorAvatar" to me.avatarUrl,
+            "visibility" to "public",
+            "mediaType" to mediaType,
+            "mediaUrl" to finalMediaUrl,
+            "caption" to caption,
+            "category" to category,
+            "likesCount" to 0L,
+            "commentsCount" to 0L,
+            "createdAt" to now,
+            "updatedAt" to now
         )
+        if (targetPage != null) {
+            postData["pageId"] = targetPage.id
+            postData["pageName"] = targetPage.name
+            postData["pageHandle"] = targetPage.handle
+            postData["pageAvatar"] = targetPage.avatarUrl
+        }
+        batch.set(db.collection("posts").document(postId), postData)
         batch.update(
             db.collection("publicProfiles").document(me.uid),
             mapOf("postsCount" to FieldValue.increment(1), "updatedAt" to now)
         )
+        if (targetPage != null) {
+            batch.update(
+                db.collection("pages").document(targetPage.id),
+                mapOf("postsCount" to FieldValue.increment(1), "updatedAt" to now)
+            )
+        }
         batch.commit().await()
     }
 
@@ -580,12 +623,29 @@ class JnRepository(
         }.getOrNull()
         val currentPostsCount = profileSnap?.getLong("postsCount") ?: 0L
 
+        val pageSnap = if (post.pageId.isNotBlank()) {
+            runCatching { db.collection("pages").document(post.pageId).get().await() }.getOrNull()
+        } else null
+        val pagePostsCount = pageSnap?.getLong("postsCount") ?: 0L
+        val shouldDecrementPage = post.pageId.isNotBlank() &&
+            pageSnap != null &&
+            pageSnap.exists() &&
+            pageSnap.getString("ownerUid") == uid &&
+            pagePostsCount > 0L
+
+        val now = FieldValue.serverTimestamp()
         val batch = db.batch()
         batch.delete(db.collection("posts").document(post.id))
         if (currentPostsCount > 0L) {
             batch.update(
                 db.collection("publicProfiles").document(uid),
-                mapOf("postsCount" to FieldValue.increment(-1), "updatedAt" to FieldValue.serverTimestamp())
+                mapOf("postsCount" to FieldValue.increment(-1), "updatedAt" to now)
+            )
+        }
+        if (shouldDecrementPage) {
+            batch.update(
+                db.collection("pages").document(post.pageId),
+                mapOf("postsCount" to FieldValue.increment(-1), "updatedAt" to now)
             )
         }
         batch.commit().await()
@@ -798,8 +858,30 @@ class JnRepository(
         }
     }
 
-    suspend fun setOrChangeWalletPin(settings: UserSettings, newPin: String, currentPin: String?) {
+    suspend fun setOrChangeWalletPin(
+        settings: UserSettings,
+        newPin: String,
+        currentPin: String?,
+        loginPassword: String? = null
+    ) {
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val pwCandidate = loginPassword?.takeIf { it.isNotBlank() } ?: sessionLoginPassword.ifBlank { null }
+        Validation.validatePinDistinctFromPassword(newPin, pwCandidate)?.let {
+            throw IllegalArgumentException(it)
+        }
+
+        val hasPassword = user.providerData.any { it.providerId == EmailAuthProvider.PROVIDER_ID } &&
+            !user.email.isNullOrBlank()
+        if (hasPassword && !loginPassword.isNullOrBlank()) {
+            try {
+                val cred = EmailAuthProvider.getCredential(user.email!!, loginPassword)
+                user.reauthenticate(cred).await()
+                sessionLoginPassword = loginPassword
+            } catch (_: Exception) {
+                throw IllegalStateException("Current Login Password is incorrect. Enter your Login Password to confirm Wallet PIN ≠ Login Password.")
+            }
+        }
+
         val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
         val (pinHash, pinUpdatedAt) = api.setWalletPin(idToken, newPin, currentPin, settings.pinHash)
         db.collection("userSettings").document(user.uid).update(
@@ -810,22 +892,64 @@ class JnRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
         ).await()
+        sessionWalletPin = newPin
     }
 
-    suspend fun changeOrCreatePassword(currentPassword: String, newPassword: String): String {
+    suspend fun verifyWalletPin(pin: String, pinHash: String): Boolean {
+        val cleanPin = pin.filter(Char::isDigit).take(4)
+        if (!Validation.PIN_REGEX.matches(cleanPin)) {
+            throw IllegalArgumentException("Enter your 4-digit Wallet PIN.")
+        }
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
+        val valid = api.verifyWalletPin(idToken, cleanPin, pinHash)
+        if (!valid) {
+            throw IllegalStateException("Incorrect 4-digit Wallet PIN.")
+        }
+        sessionWalletPin = cleanPin
+        return true
+    }
+
+    suspend fun changeOrCreatePassword(
+        currentPassword: String,
+        newPassword: String,
+        currentPinCheck: String? = null,
+        pinSet: Boolean = false,
+        existingPinHash: String = ""
+    ): String {
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
         val email = user.email ?: throw IllegalStateException("No email address associated with this account.")
-        if (newPassword.length < 8) throw IllegalArgumentException("Password must be at least 8 characters.")
+        val pinCandidate = currentPinCheck?.takeIf { it.isNotBlank() } ?: sessionWalletPin.ifBlank { null }
+        Validation.validatePasswordDistinctFromPin(newPassword, pinCandidate)?.let {
+            throw IllegalArgumentException(it)
+        }
         val hasPassword = user.providerData.any { it.providerId == EmailAuthProvider.PROVIDER_ID }
+        if (hasPassword && currentPassword == newPassword) {
+            throw IllegalArgumentException("New password must be different from your current login password.")
+        }
+        if (pinSet && !currentPinCheck.isNullOrBlank()) {
+            if (!Validation.PIN_REGEX.matches(currentPinCheck)) {
+                throw IllegalArgumentException("Enter your 4-digit Wallet PIN to verify Password ≠ PIN.")
+            }
+            val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
+            val valid = api.verifyWalletPin(idToken, currentPinCheck, existingPinHash)
+            if (!valid) {
+                throw IllegalStateException("Your 4-digit Wallet PIN did not match.")
+            }
+            sessionWalletPin = currentPinCheck
+        }
+
         return if (hasPassword) {
             val cred = EmailAuthProvider.getCredential(email, currentPassword)
             user.reauthenticate(cred).await()
             user.updatePassword(newPassword).await()
-            "Account password updated."
+            sessionLoginPassword = newPassword
+            "Account login password updated (separate from your Wallet Transfer PIN)."
         } else {
             val cred = EmailAuthProvider.getCredential(email, newPassword)
             user.linkWithCredential(cred).await()
-            "Email/password sign-in linked to your account."
+            sessionLoginPassword = newPassword
+            "Email/password sign-in linked to your account (separate from your Wallet Transfer PIN)."
         }
     }
 
@@ -995,11 +1119,38 @@ class JnRepository(
         }
     }
 
+    suspend fun getNigerianBanks(): List<BankOption> =
+        runCatching { api.getNigerianBanks() }
+            .getOrElse { NigeriaBills.NIGERIAN_BANK_OPTIONS.map { BankOption(it.name, it.code) } }
+
+    suspend fun resolveBankAccount(
+        accountNumber: String,
+        bankCode: String,
+        bankName: String
+    ): BankResolveResult {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
+        return api.resolveBankAccount(idToken, accountNumber, bankCode, bankName)
+    }
+
+    suspend fun getBankReceiveAccount(): BankReceiveAccountResult {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
+        return api.getBankReceiveAccount(idToken)
+    }
+
+    suspend fun checkBankReceiveDeposits(): List<BankTransferCheckRef> {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
+        return api.checkBankReceiveDeposits(idToken)
+    }
+
     suspend fun initializePaystackDeposit(
         uid: String,
         wallet: Wallet,
         amount: Double,
-        idempotencyKey: String
+        idempotencyKey: String,
+        channels: List<String>? = null
     ): PaystackInitResult {
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
         if (amount < 100.0 || amount > Validation.TX_AMOUNT_MAX) {
@@ -1011,7 +1162,7 @@ class JnRepository(
         val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
 
         return try {
-            val res = api.initializePaystackDeposit(idToken, amount, idempotencyKey)
+            val res = api.initializePaystackDeposit(idToken, amount, idempotencyKey, channels)
             logNonCompletedTx(
                 uid = uid,
                 docId = "pend_${res.reference}",
@@ -1171,7 +1322,9 @@ class JnRepository(
         recipient: PublicProfile? = null,
         notifyInChat: Boolean = true,
         bankName: String = "",
+        bankCode: String = "",
         accountNumber: String = "",
+        resolvedAccountName: String = "",
         network: String = "",
         phoneNumber: String = "",
         planId: String = "",
@@ -1186,6 +1339,9 @@ class JnRepository(
         Validation.validateAmount(amount, wallet.balance)?.let { throw IllegalArgumentException(it) }
         if (!settings.pinSet) {
             throw IllegalStateException("Set up your 4-digit Wallet PIN in Settings first.")
+        }
+        Validation.validatePinDistinctFromPassword(pin, sessionLoginPassword.ifBlank { null })?.let {
+            throw IllegalArgumentException(it)
         }
 
         val txRef = db.collection("walletTransactions").document(idempotencyKey)
@@ -1202,13 +1358,14 @@ class JnRepository(
             put("pin", pin)
             put("pinHash", settings.pinHash)
             put("note", note)
-            put("accountHolderName", me.displayName)
+            put("accountHolderName", resolvedAccountName.ifBlank { me.displayName })
             if (recipient != null) {
                 put("recipientUid", recipient.uid)
                 put("recipientName", recipient.displayName)
                 put("recipientHandle", recipient.handle)
             }
             if (bankName.isNotBlank()) put("bankName", bankName)
+            if (bankCode.isNotBlank()) put("bankCode", bankCode)
             if (accountNumber.isNotBlank()) put("accountNumber", accountNumber)
             if (network.isNotBlank()) put("network", network)
             if (phoneNumber.isNotBlank()) put("phoneNumber", phoneNumber)
@@ -1243,6 +1400,7 @@ class JnRepository(
         }
 
         val finalAmount = if (serverRes.amount > 0) serverRes.amount else amount
+        sessionWalletPin = pin
         if (finalAmount > wallet.balance) {
             throw IllegalStateException("Insufficient wallet balance for this transaction.")
         }
@@ -1333,4 +1491,533 @@ class JnRepository(
 
     suspend fun getProviderStatus(): ProviderStatus =
         runCatching { api.getProviderStatus() }.getOrElse { ProviderStatus() }
+
+    fun observeLiveStreams(): Flow<List<LiveStream>> = callbackFlow {
+        val reg = db.collection("liveStreams")
+            .whereIn("status", listOf("live", "ended"))
+            .limit(40)
+            .addSnapshotListener { snap, err ->
+                if (err == null && snap != null) {
+                    val items = snap.documents.mapNotNull { LiveStream.fromDoc(it) }
+                        .sortedWith(
+                            compareBy<LiveStream> { if (it.status == "live") 0 else 1 }
+                                .thenByDescending { it.startedAt?.toDate()?.time ?: 0L }
+                        )
+                    trySend(items)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeLiveComments(streamId: String): Flow<List<LiveComment>> = callbackFlow {
+        val reg = db.collection("liveStreams").document(streamId)
+            .collection("comments")
+            .whereEqualTo("streamId", streamId)
+            .limit(100)
+            .addSnapshotListener { snap, err ->
+                if (err == null && snap != null) {
+                    val items = snap.documents.mapNotNull { LiveComment.fromDoc(it) }
+                        .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
+                    trySend(items)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun startLiveStream(me: PublicProfile, rawTitle: String, topic: String): String {
+        val eligibility = Validation.getLiveEligibility(me.followersCount, me.createdAt)
+        if (!eligibility.isEligible) {
+            throw IllegalStateException("Going Live requires at least 2,000 followers or an account at least 7 months (210 days) old.")
+        }
+        val cleanTitle = rawTitle.trim().take(Validation.LIVE_TITLE_MAX)
+        if (cleanTitle.length < Validation.LIVE_TITLE_MIN) {
+            throw IllegalArgumentException("Enter a live title (${Validation.LIVE_TITLE_MIN}–${Validation.LIVE_TITLE_MAX} characters).")
+        }
+        val cleanTopic = if (topic in Validation.LIVE_TOPICS) topic else "General"
+        val streamId = "live_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val now = FieldValue.serverTimestamp()
+        db.collection("liveStreams").document(streamId).set(
+            mapOf(
+                "id" to streamId,
+                "hostUid" to me.uid,
+                "hostName" to me.displayName,
+                "hostHandle" to me.handle,
+                "hostAvatar" to me.avatarUrl,
+                "hostFollowersCount" to me.followersCount,
+                "title" to cleanTitle,
+                "topic" to cleanTopic,
+                "status" to "live",
+                "viewerCount" to 0L,
+                "likesCount" to 0L,
+                "startedAt" to now,
+                "updatedAt" to now
+            )
+        ).await()
+        return streamId
+    }
+
+    suspend fun endLiveStream(streamId: String) {
+        db.collection("liveStreams").document(streamId).update(
+            mapOf(
+                "status" to "ended",
+                "viewerCount" to 0L,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+    }
+
+    suspend fun joinLiveViewer(streamId: String, me: PublicProfile) {
+        val viewerRef = db.collection("liveStreams").document(streamId)
+            .collection("viewers").document(me.uid)
+        val streamRef = db.collection("liveStreams").document(streamId)
+        runCatching {
+            if (viewerRef.get().await().exists()) return
+            val now = FieldValue.serverTimestamp()
+            val batch = db.batch()
+            batch.set(
+                viewerRef,
+                mapOf(
+                    "uid" to me.uid,
+                    "streamId" to streamId,
+                    "displayName" to me.displayName,
+                    "handle" to me.handle,
+                    "avatarUrl" to me.avatarUrl,
+                    "joinedAt" to now
+                )
+            )
+            batch.update(
+                streamRef,
+                mapOf(
+                    "viewerCount" to FieldValue.increment(1),
+                    "updatedAt" to now
+                )
+            )
+            batch.commit().await()
+        }
+    }
+
+    suspend fun leaveLiveViewer(streamId: String, uid: String) {
+        val viewerRef = db.collection("liveStreams").document(streamId)
+            .collection("viewers").document(uid)
+        val streamRef = db.collection("liveStreams").document(streamId)
+        runCatching {
+            if (!viewerRef.get().await().exists()) return
+            val streamSnap = streamRef.get().await()
+            val batch = db.batch()
+            batch.delete(viewerRef)
+            if (streamSnap.exists() && streamSnap.getString("status") == "live" && (streamSnap.getLong("viewerCount") ?: 0L) > 0L) {
+                batch.update(
+                    streamRef,
+                    mapOf(
+                        "viewerCount" to FieldValue.increment(-1),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+        }
+    }
+
+    suspend fun likeLiveStream(streamId: String) {
+        runCatching {
+            db.collection("liveStreams").document(streamId).update(
+                mapOf(
+                    "likesCount" to FieldValue.increment(1),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+    }
+
+    suspend fun sendLiveComment(
+        streamId: String,
+        me: PublicProfile,
+        rawText: String,
+        kind: String = "chat",
+        tipAmount: Double = 0.0
+    ) {
+        val text = rawText.trim().take(Validation.LIVE_COMMENT_MAX)
+        if (text.isBlank()) return
+        val commentId = "lc_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        db.collection("liveStreams").document(streamId)
+            .collection("comments").document(commentId)
+            .set(
+                mapOf(
+                    "id" to commentId,
+                    "streamId" to streamId,
+                    "authorUid" to me.uid,
+                    "authorName" to me.displayName,
+                    "authorHandle" to me.handle,
+                    "authorAvatar" to me.avatarUrl,
+                    "text" to text,
+                    "kind" to (if (kind == "tip") "tip" else "chat"),
+                    "tipAmount" to tipAmount.coerceAtLeast(0.0),
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+    }
+
+    // --- Public Pages & Page Following ---
+
+    fun observePages(): Flow<List<Page>> = callbackFlow {
+        val reg = db.collection("pages")
+            .whereEqualTo("isPublic", true)
+            .limit(60)
+            .addSnapshotListener { snap, err ->
+                if (err == null && snap != null) {
+                    val items = snap.documents.mapNotNull { Page.fromDoc(it) }
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                    trySend(items)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeFollowingPageIds(uid: String): Flow<Set<String>> = callbackFlow {
+        val reg = db.collection("pageFollows")
+            .whereEqualTo("followerUid", uid)
+            .limit(200)
+            .addSnapshotListener { snap, err ->
+                if (err == null && snap != null) {
+                    val ids = snap.documents.mapNotNull { it.getString("pageId") }.toSet()
+                    trySend(ids)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun checkPageHandleAvailable(rawHandle: String, currentHandle: String? = null): Boolean {
+        val clean = Validation.sanitizeHandle(rawHandle)
+        if (Validation.validateHandle(clean) != null) return false
+        if (clean == currentHandle) return true
+        val snap = db.collection("pageHandles").document(clean).get().await()
+        return !snap.exists()
+    }
+
+    suspend fun createPage(
+        me: PublicProfile,
+        nameRaw: String,
+        handleRaw: String,
+        categoryRaw: String,
+        bioRaw: String = "",
+        locationRaw: String = "",
+        websiteRaw: String = "",
+        avatarUrl: String = "",
+        coverUrl: String = ""
+    ): Page {
+        val name = nameRaw.trim().take(Validation.PAGE_NAME_MAX)
+        Validation.validatePageName(name)?.let { throw IllegalArgumentException(it) }
+
+        val handle = Validation.sanitizeHandle(handleRaw)
+        Validation.validateHandle(handle)?.let { throw IllegalArgumentException(it) }
+
+        Validation.validateWebsite(websiteRaw)?.let { throw IllegalArgumentException(it) }
+        val normalizedWebsite = websiteRaw.trim().let {
+            if (it.isEmpty()) ""
+            else if (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) it
+            else "https://$it"
+        }.take(Validation.PAGE_WEBSITE_MAX)
+
+        val category = if (categoryRaw in Validation.PAGE_CATEGORIES) categoryRaw else "Community"
+        val bio = bioRaw.trim().take(Validation.BIO_MAX)
+        val location = locationRaw.trim().take(Validation.LOCATION_MAX)
+        val safeAvatar = avatarUrl.take(400_000)
+        val safeCover = coverUrl.take(480_000)
+
+        val handleRef = db.collection("pageHandles").document(handle)
+        if (handleRef.get().await().exists()) {
+            throw IllegalArgumentException("Page @handle is already taken.")
+        }
+
+        val pageId = "pg_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val now = FieldValue.serverTimestamp()
+        val batch = db.batch()
+        batch.set(
+            handleRef,
+            mapOf(
+                "handle" to handle,
+                "pageId" to pageId,
+                "ownerUid" to me.uid,
+                "createdAt" to now
+            )
+        )
+        batch.set(
+            db.collection("pages").document(pageId),
+            mapOf(
+                "id" to pageId,
+                "ownerUid" to me.uid,
+                "name" to name,
+                "handle" to handle,
+                "category" to category,
+                "bio" to bio,
+                "avatarUrl" to safeAvatar,
+                "coverUrl" to safeCover,
+                "location" to location,
+                "website" to normalizedWebsite,
+                "isPublic" to true,
+                "followersCount" to 0L,
+                "postsCount" to 0L,
+                "createdAt" to now,
+                "updatedAt" to now
+            )
+        )
+        batch.commit().await()
+
+        return Page(
+            id = pageId,
+            ownerUid = me.uid,
+            name = name,
+            handle = handle,
+            category = category,
+            bio = bio,
+            avatarUrl = safeAvatar,
+            coverUrl = safeCover,
+            location = location,
+            website = normalizedWebsite,
+            isPublic = true,
+            followersCount = 0L,
+            postsCount = 0L
+        )
+    }
+
+    suspend fun updatePage(
+        meUid: String,
+        page: Page,
+        nameRaw: String,
+        handleRaw: String,
+        categoryRaw: String,
+        bioRaw: String,
+        locationRaw: String,
+        websiteRaw: String,
+        avatarUrl: String,
+        coverUrl: String
+    ) {
+        if (page.ownerUid != meUid) throw IllegalStateException("Only the Page owner can edit this Page.")
+        val name = nameRaw.trim().take(Validation.PAGE_NAME_MAX)
+        Validation.validatePageName(name)?.let { throw IllegalArgumentException(it) }
+
+        val handle = Validation.sanitizeHandle(handleRaw)
+        Validation.validateHandle(handle)?.let { throw IllegalArgumentException(it) }
+
+        Validation.validateWebsite(websiteRaw)?.let { throw IllegalArgumentException(it) }
+        val normalizedWebsite = websiteRaw.trim().let {
+            if (it.isEmpty()) ""
+            else if (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) it
+            else "https://$it"
+        }.take(Validation.PAGE_WEBSITE_MAX)
+
+        val category = if (categoryRaw in Validation.PAGE_CATEGORIES) categoryRaw else page.category
+        val bio = bioRaw.trim().take(Validation.BIO_MAX)
+        val location = locationRaw.trim().take(Validation.LOCATION_MAX)
+        val safeAvatar = avatarUrl.take(400_000)
+        val safeCover = coverUrl.take(480_000)
+
+        val now = FieldValue.serverTimestamp()
+        val batch = db.batch()
+        if (handle != page.handle) {
+            val newHandleRef = db.collection("pageHandles").document(handle)
+            if (newHandleRef.get().await().exists()) {
+                throw IllegalArgumentException("Page @handle is already taken.")
+            }
+            batch.set(
+                newHandleRef,
+                mapOf(
+                    "handle" to handle,
+                    "pageId" to page.id,
+                    "ownerUid" to meUid,
+                    "createdAt" to now
+                )
+            )
+            batch.delete(db.collection("pageHandles").document(page.handle))
+        }
+
+        batch.update(
+            db.collection("pages").document(page.id),
+            mapOf(
+                "name" to name,
+                "handle" to handle,
+                "category" to category,
+                "bio" to bio,
+                "avatarUrl" to safeAvatar,
+                "coverUrl" to safeCover,
+                "location" to location,
+                "website" to normalizedWebsite,
+                "updatedAt" to now
+            )
+        )
+        batch.commit().await()
+    }
+
+    suspend fun deletePage(meUid: String, page: Page) {
+        if (page.ownerUid != meUid) throw IllegalStateException("Only the Page owner can delete this Page.")
+        val batch = db.batch()
+        batch.delete(db.collection("pages").document(page.id))
+        batch.delete(db.collection("pageHandles").document(page.handle))
+        batch.commit().await()
+    }
+
+    suspend fun toggleFollowPage(meUid: String, page: Page, isFollowing: Boolean) {
+        val followId = "${meUid}_${page.id}"
+        val followRef = db.collection("pageFollows").document(followId)
+        val pageRef = db.collection("pages").document(page.id)
+        val now = FieldValue.serverTimestamp()
+        val batch = db.batch()
+        if (isFollowing) {
+            batch.delete(followRef)
+            batch.update(pageRef, mapOf("followersCount" to FieldValue.increment(-1), "updatedAt" to now))
+        } else {
+            batch.set(
+                followRef,
+                mapOf(
+                    "id" to followId,
+                    "followerUid" to meUid,
+                    "pageId" to page.id,
+                    "createdAt" to now
+                )
+            )
+            batch.update(pageRef, mapOf("followersCount" to FieldValue.increment(1), "updatedAt" to now))
+        }
+        batch.commit().await()
+    }
+
+    // --- 24-Hour Facebook-style Stories ---
+
+    fun observeStories(): Flow<List<Story>> = callbackFlow {
+        val reg = db.collection("stories")
+            .whereEqualTo("visibility", "public")
+            .limit(80)
+            .addSnapshotListener { snap, err ->
+                if (err == null && snap != null) {
+                    val nowMs = System.currentTimeMillis()
+                    val items = snap.documents.mapNotNull { Story.fromDoc(it) }
+                        .filter { (it.expiresAt?.toDate()?.time ?: 0L) > nowMs }
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                    trySend(items)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun hasViewedStory(storyId: String, uid: String): Boolean {
+        val snap = db.collection("stories").document(storyId)
+            .collection("views").document(uid).get().await()
+        return snap.exists()
+    }
+
+    suspend fun createStory(
+        context: Context,
+        me: PublicProfile,
+        mediaType: String,
+        mediaUri: Uri?,
+        textRaw: String,
+        bgGradientRaw: String,
+        onProgress: (Float) -> Unit
+    ) {
+        val text = textRaw.trim().take(Validation.STORY_TEXT_MAX)
+        val bgGradient = if (bgGradientRaw in Validation.STORY_GRADIENTS) bgGradientRaw else "emerald"
+
+        if (mediaType == "text" && text.isBlank()) {
+            throw IllegalArgumentException("Write some text for your Story card.")
+        }
+        if ((mediaType == "photo" || mediaType == "video") && mediaUri == null) {
+            throw IllegalArgumentException("Choose a photo or video for your Story.")
+        }
+
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val idToken = user.getIdToken(false).await().token
+            ?: throw IllegalStateException("Unable to authenticate Story upload.")
+
+        val finalMediaUrl = when {
+            mediaType == "text" || mediaUri == null -> ""
+            mediaType == "photo" -> {
+                onProgress(0.25f)
+                val compressed = runCatching {
+                    api.compressImageUriToDataUrl(context, mediaUri, 1080, 420_000)
+                }.getOrNull()
+                if (!compressed.isNullOrBlank()) {
+                    onProgress(1f)
+                    compressed
+                } else {
+                    api.uploadMediaChunked(context, idToken, mediaUri, isVideo = false, onProgress = onProgress)
+                }
+            }
+            else -> api.uploadMediaChunked(context, idToken, mediaUri, isVideo = true, onProgress = onProgress)
+        }
+
+        val storyId = "st_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val now = FieldValue.serverTimestamp()
+        val expiresAt = Timestamp(Date(System.currentTimeMillis() + Validation.STORY_DURATION_MS))
+
+        db.collection("stories").document(storyId).set(
+            mapOf(
+                "id" to storyId,
+                "authorUid" to me.uid,
+                "authorName" to me.displayName,
+                "authorHandle" to me.handle,
+                "authorAvatar" to me.avatarUrl,
+                "visibility" to "public",
+                "mediaType" to mediaType,
+                "mediaUrl" to finalMediaUrl,
+                "text" to text,
+                "bgGradient" to bgGradient,
+                "viewsCount" to 0L,
+                "expiresAt" to expiresAt,
+                "createdAt" to now
+            )
+        ).await()
+    }
+
+    suspend fun deleteStory(story: Story, uid: String) {
+        if (story.authorUid != uid) return
+        if (story.mediaUrl.startsWith("/api/media/")) {
+            val idToken = runCatching { currentUser()?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (!idToken.isNullOrBlank()) {
+                api.deleteUploadedMedia(idToken, story.mediaUrl, story.id, ownerParam = "storyId")
+            }
+        }
+        db.collection("stories").document(story.id).delete().await()
+    }
+
+    suspend fun markStoryViewed(storyId: String, me: PublicProfile, reaction: String? = null) {
+        val safeReaction = if (reaction != null && reaction in Validation.STORY_REACTIONS) reaction else ""
+        val storyRef = db.collection("stories").document(storyId)
+        val viewRef = storyRef.collection("views").document(me.uid)
+        val existingSnap = runCatching { viewRef.get().await() }.getOrNull()
+
+        if (existingSnap == null || !existingSnap.exists()) {
+            val batch = db.batch()
+            batch.set(
+                viewRef,
+                mapOf(
+                    "uid" to me.uid,
+                    "storyId" to storyId,
+                    "viewerName" to me.displayName,
+                    "viewerHandle" to me.handle,
+                    "viewerAvatar" to me.avatarUrl,
+                    "reaction" to safeReaction,
+                    "viewedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(storyRef, mapOf("viewsCount" to FieldValue.increment(1)))
+            runCatching { batch.commit().await() }
+        } else if (reaction != null) {
+            runCatching {
+                viewRef.update(mapOf("reaction" to safeReaction)).await()
+            }
+        }
+    }
+
+    suspend fun loadStoryViewers(storyId: String): List<StoryView> {
+        return runCatching {
+            val snap = db.collection("stories").document(storyId)
+                .collection("views")
+                .whereEqualTo("storyId", storyId)
+                .limit(100)
+                .get()
+                .await()
+            snap.documents.mapNotNull { StoryView.fromDoc(it) }
+                .sortedByDescending { it.viewedAt?.toDate()?.time ?: 0L }
+        }.getOrElse { emptyList() }
+    }
 }
+

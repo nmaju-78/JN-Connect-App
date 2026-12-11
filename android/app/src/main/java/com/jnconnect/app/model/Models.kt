@@ -5,6 +5,8 @@ import com.google.firebase.firestore.DocumentSnapshot
 
 enum class AppTab(val label: String) {
     FEED("Feed"),
+    PAGES("Pages"),
+    LIVE("Live"),
     REELS("Reels"),
     WALLET("Wallet"),
     MESSAGES("Chat"),
@@ -157,6 +159,10 @@ data class Post(
     val mediaUrl: String = "",
     val caption: String = "",
     val category: String = "Moment",
+    val pageId: String = "",
+    val pageName: String = "",
+    val pageHandle: String = "",
+    val pageAvatar: String = "",
     val likesCount: Long = 0,
     val commentsCount: Long = 0,
     val createdAt: Timestamp? = null,
@@ -176,6 +182,10 @@ data class Post(
                 mediaUrl = doc.getString("mediaUrl") ?: "",
                 caption = doc.getString("caption") ?: "",
                 category = doc.getString("category") ?: "Moment",
+                pageId = doc.getString("pageId") ?: "",
+                pageName = doc.getString("pageName") ?: "",
+                pageHandle = doc.getString("pageHandle") ?: "",
+                pageAvatar = doc.getString("pageAvatar") ?: "",
                 likesCount = doc.getLong("likesCount") ?: 0L,
                 commentsCount = doc.getLong("commentsCount") ?: 0L,
                 createdAt = doc.getTimestamp("createdAt"),
@@ -410,3 +420,205 @@ data class PaystackVerifyResult(
     val message: String,
     val receipt: WalletTransaction? = null
 )
+
+data class BankOption(
+    val name: String,
+    val code: String
+)
+
+data class BankResolveResult(
+    val accountName: String,
+    val accountNumber: String,
+    val bankCode: String,
+    val bankName: String
+)
+
+data class BankReceiveAccountResult(
+    val virtualAccountAvailable: Boolean,
+    val mode: String,
+    val customerCode: String = "",
+    val bankName: String = "",
+    val accountNumber: String = "",
+    val accountName: String = "",
+    val message: String = ""
+)
+
+data class BankTransferCheckRef(
+    val reference: String,
+    val amount: Double,
+    val channel: String,
+    val paidAt: String
+)
+
+data class LiveStream(
+    val id: String = "",
+    val hostUid: String = "",
+    val hostName: String = "",
+    val hostHandle: String = "",
+    val hostAvatar: String = "",
+    val hostFollowersCount: Long = 0,
+    val title: String = "",
+    val topic: String = "General",
+    val status: String = "live",
+    val viewerCount: Long = 0,
+    val likesCount: Long = 0,
+    val startedAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+) {
+    companion object {
+        fun fromDoc(doc: DocumentSnapshot): LiveStream? {
+            if (!doc.exists()) return null
+            return LiveStream(
+                id = doc.getString("id") ?: doc.id,
+                hostUid = doc.getString("hostUid") ?: "",
+                hostName = doc.getString("hostName") ?: "",
+                hostHandle = doc.getString("hostHandle") ?: "",
+                hostAvatar = doc.getString("hostAvatar") ?: "",
+                hostFollowersCount = doc.getLong("hostFollowersCount") ?: 0L,
+                title = doc.getString("title") ?: "",
+                topic = doc.getString("topic") ?: "General",
+                status = doc.getString("status") ?: "live",
+                viewerCount = doc.getLong("viewerCount") ?: 0L,
+                likesCount = doc.getLong("likesCount") ?: 0L,
+                startedAt = doc.getTimestamp("startedAt"),
+                updatedAt = doc.getTimestamp("updatedAt")
+            )
+        }
+    }
+}
+
+data class LiveComment(
+    val id: String = "",
+    val streamId: String = "",
+    val authorUid: String = "",
+    val authorName: String = "",
+    val authorHandle: String = "",
+    val authorAvatar: String = "",
+    val text: String = "",
+    val kind: String = "chat",
+    val tipAmount: Double = 0.0,
+    val createdAt: Timestamp? = null
+) {
+    companion object {
+        fun fromDoc(doc: DocumentSnapshot): LiveComment? {
+            if (!doc.exists()) return null
+            return LiveComment(
+                id = doc.getString("id") ?: doc.id,
+                streamId = doc.getString("streamId") ?: "",
+                authorUid = doc.getString("authorUid") ?: "",
+                authorName = doc.getString("authorName") ?: "",
+                authorHandle = doc.getString("authorHandle") ?: "",
+                authorAvatar = doc.getString("authorAvatar") ?: "",
+                text = doc.getString("text") ?: "",
+                kind = doc.getString("kind") ?: "chat",
+                tipAmount = doc.getDouble("tipAmount") ?: 0.0,
+                createdAt = doc.getTimestamp("createdAt")
+            )
+        }
+    }
+}
+
+data class Page(
+    val id: String = "",
+    val ownerUid: String = "",
+    val name: String = "",
+    val handle: String = "",
+    val category: String = "Community",
+    val bio: String = "",
+    val avatarUrl: String = "",
+    val coverUrl: String = "",
+    val location: String = "",
+    val website: String = "",
+    val isPublic: Boolean = true,
+    val followersCount: Long = 0,
+    val postsCount: Long = 0,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+) {
+    companion object {
+        fun fromDoc(doc: DocumentSnapshot): Page? {
+            if (!doc.exists()) return null
+            return Page(
+                id = doc.getString("id") ?: doc.id,
+                ownerUid = doc.getString("ownerUid") ?: "",
+                name = doc.getString("name") ?: "",
+                handle = doc.getString("handle") ?: "",
+                category = doc.getString("category") ?: "Community",
+                bio = doc.getString("bio") ?: "",
+                avatarUrl = doc.getString("avatarUrl") ?: "",
+                coverUrl = doc.getString("coverUrl") ?: "",
+                location = doc.getString("location") ?: "",
+                website = doc.getString("website") ?: "",
+                isPublic = doc.getBoolean("isPublic") ?: true,
+                followersCount = doc.getLong("followersCount") ?: 0L,
+                postsCount = doc.getLong("postsCount") ?: 0L,
+                createdAt = doc.getTimestamp("createdAt"),
+                updatedAt = doc.getTimestamp("updatedAt")
+            )
+        }
+    }
+}
+
+data class Story(
+    val id: String = "",
+    val authorUid: String = "",
+    val authorName: String = "",
+    val authorHandle: String = "",
+    val authorAvatar: String = "",
+    val visibility: String = "public",
+    val mediaType: String = "photo",
+    val mediaUrl: String = "",
+    val text: String = "",
+    val bgGradient: String = "emerald",
+    val viewsCount: Long = 0,
+    val expiresAt: Timestamp? = null,
+    val createdAt: Timestamp? = null
+) {
+    companion object {
+        fun fromDoc(doc: DocumentSnapshot): Story? {
+            if (!doc.exists()) return null
+            return Story(
+                id = doc.getString("id") ?: doc.id,
+                authorUid = doc.getString("authorUid") ?: "",
+                authorName = doc.getString("authorName") ?: "",
+                authorHandle = doc.getString("authorHandle") ?: "",
+                authorAvatar = doc.getString("authorAvatar") ?: "",
+                visibility = doc.getString("visibility") ?: "public",
+                mediaType = doc.getString("mediaType") ?: "photo",
+                mediaUrl = doc.getString("mediaUrl") ?: "",
+                text = doc.getString("text") ?: "",
+                bgGradient = doc.getString("bgGradient") ?: "emerald",
+                viewsCount = doc.getLong("viewsCount") ?: 0L,
+                expiresAt = doc.getTimestamp("expiresAt"),
+                createdAt = doc.getTimestamp("createdAt")
+            )
+        }
+    }
+}
+
+data class StoryView(
+    val uid: String = "",
+    val storyId: String = "",
+    val viewerName: String = "",
+    val viewerHandle: String = "",
+    val viewerAvatar: String = "",
+    val reaction: String = "",
+    val viewedAt: Timestamp? = null
+) {
+    companion object {
+        fun fromDoc(doc: DocumentSnapshot): StoryView? {
+            if (!doc.exists()) return null
+            return StoryView(
+                uid = doc.getString("uid") ?: doc.id,
+                storyId = doc.getString("storyId") ?: "",
+                viewerName = doc.getString("viewerName") ?: "",
+                viewerHandle = doc.getString("viewerHandle") ?: "",
+                viewerAvatar = doc.getString("viewerAvatar") ?: "",
+                reaction = doc.getString("reaction") ?: "",
+                viewedAt = doc.getTimestamp("viewedAt")
+            )
+        }
+    }
+}
+
+

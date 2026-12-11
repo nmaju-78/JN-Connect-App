@@ -42,7 +42,8 @@ import {
   validateDisplayName,
   validateEmail,
   validateHandle,
-  validatePassword,
+  validatePasswordDistinctFromPin,
+  validatePinDistinctFromPassword,
   VALIDATION,
 } from '../lib/validation';
 import type {
@@ -133,8 +134,12 @@ export function useAuthAndProfile() {
 
   const syncedLegacyRef = useRef<string | null>(null);
   const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
+  const recaptchaContainerIdRef = useRef<string | null>(null);
   const confirmationRef = useRef<ConfirmationResult | null>(null);
   const cooldownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Ephemeral in-memory refs cleared on logout/user switch; never stored in localStorage/Firestore
+  const sessionLoginPasswordRef = useRef<string>('');
+  const sessionWalletPinRef = useRef<string>('');
 
   const clearCooldownTimer = useCallback(() => {
     if (cooldownTimerRef.current) {
@@ -151,6 +156,13 @@ export function useAuthAndProfile() {
         // Ignore already-cleared verifier
       }
       recaptchaRef.current = null;
+    }
+    if (recaptchaContainerIdRef.current && typeof document !== 'undefined') {
+      const el = document.getElementById(recaptchaContainerIdRef.current);
+      if (el) {
+        el.innerHTML = '';
+      }
+      recaptchaContainerIdRef.current = null;
     }
   }, []);
 
@@ -185,6 +197,8 @@ export function useAuthAndProfile() {
         setWallet(null);
         setSettings(null);
         syncedLegacyRef.current = null;
+        sessionLoginPasswordRef.current = '';
+        sessionWalletPinRef.current = '';
         setProfileLoading(false);
       } else {
         resetPhoneAuth();
@@ -375,7 +389,7 @@ export function useAuthAndProfile() {
         setAuthError(emailErr);
         return;
       }
-      const passErr = validatePassword(password);
+      const passErr = validatePasswordDistinctFromPin(password, sessionWalletPinRef.current);
       if (passErr) {
         setAuthError(passErr);
         return;
@@ -388,6 +402,7 @@ export function useAuthAndProfile() {
       setAuthBusy(true);
       try {
         const cred = await createUserWithEmailAndPassword(auth, email, password);
+        sessionLoginPasswordRef.current = password;
         await sendEmailVerification(cred.user).catch(() => undefined);
       } catch (error) {
         setAuthError(mapFirebaseAuthError(error, 'Could not create email account.'));
@@ -415,6 +430,7 @@ export function useAuthAndProfile() {
     setAuthBusy(true);
     try {
       await signInWithEmailAndPassword(auth, email, password);
+      sessionLoginPasswordRef.current = password;
     } catch (error) {
       setAuthError(mapFirebaseAuthError(error, 'Unable to log in with email.'));
     } finally {
@@ -456,6 +472,11 @@ export function useAuthAndProfile() {
 
       try {
         clearRecaptcha();
+        recaptchaContainerIdRef.current = containerId;
+        const containerEl = typeof document !== 'undefined' ? document.getElementById(containerId) : null;
+        if (containerEl) {
+          containerEl.innerHTML = '';
+        }
         const verifier = new RecaptchaVerifier(auth, containerId, {
           size: 'invisible',
         });
@@ -503,6 +524,8 @@ export function useAuthAndProfile() {
   const logout = useCallback(async () => {
     setAuthError(null);
     setAuthInfo(null);
+    sessionLoginPasswordRef.current = '';
+    sessionWalletPinRef.current = '';
     resetPhoneAuth();
     await signOut(auth);
   }, [resetPhoneAuth]);
@@ -888,8 +911,32 @@ export function useAuthAndProfile() {
   );
 
   const setOrChangeWalletPin = useCallback(
-    async (newPin: string, currentPin?: string) => {
+    async (newPin: string, currentPin?: string, loginPassword?: string) => {
       if (!user) throw new Error('Sign in required.');
+
+      const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+      const passwordToCheck = (loginPassword || sessionLoginPasswordRef.current).trim();
+      const pinDistinctErr = validatePinDistinctFromPassword(newPin, passwordToCheck);
+      if (pinDistinctErr) {
+        throw new Error(pinDistinctErr);
+      }
+
+      if (hasPasswordProvider && user.email) {
+        if (loginPassword && loginPassword.trim()) {
+          try {
+            const cred = EmailAuthProvider.credential(user.email, loginPassword);
+            await reauthenticateWithCredential(user, cred);
+            sessionLoginPasswordRef.current = loginPassword;
+          } catch {
+            throw new Error('Current Login Password is incorrect.');
+          }
+        } else if (!sessionLoginPasswordRef.current) {
+          throw new Error(
+            'Enter your Login Password to confirm your Wallet Transfer PIN is different from your Login Password.'
+          );
+        }
+      }
+
       const idToken = await user.getIdToken();
       const resp = await fetch('/api/wallet/pin/set', {
         method: 'POST',
@@ -933,6 +980,7 @@ export function useAuthAndProfile() {
             updatedAt: now,
           });
         }
+        sessionWalletPinRef.current = newPin;
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, `userSettings/${user.uid}`);
       }
@@ -941,17 +989,57 @@ export function useAuthAndProfile() {
   );
 
   const changeAccountPassword = useCallback(
-    async (currentPassword: string, newPassword: string): Promise<string> => {
+    async (
+      currentPassword: string,
+      newPassword: string,
+      currentPinCheck?: string
+    ): Promise<string> => {
       if (!user || !user.email) {
         throw new Error(
           'Password login requires an email address on your Firebase account (accounts created with Phone Number sign in via SMS OTP).'
         );
       }
-      if (newPassword.length < 8) {
-        throw new Error('New password must be at least 8 characters long.');
-      }
 
       const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+      if (hasPasswordProvider && currentPassword && newPassword === currentPassword) {
+        throw new Error('New password must be different from your current password.');
+      }
+
+      const cleanPinCheck = (currentPinCheck || sessionWalletPinRef.current).trim();
+      const passDistinctErr = validatePasswordDistinctFromPin(newPassword, cleanPinCheck);
+      if (passDistinctErr) {
+        throw new Error(passDistinctErr);
+      }
+
+      if (settings?.pinSet) {
+        if (currentPinCheck && currentPinCheck.trim()) {
+          const idToken = await user.getIdToken();
+          const verifyResp = await fetch('/api/wallet/pin/verify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Firebase-Auth': idToken,
+            },
+            body: JSON.stringify({
+              pin: currentPinCheck.trim(),
+              pinHash: settings.pinHash || '',
+            }),
+          });
+          const verifyJson = (await verifyResp.json().catch(() => ({}))) as {
+            valid?: boolean;
+            error?: string;
+          };
+          if (!verifyResp.ok || !verifyJson.valid) {
+            throw new Error(verifyJson.error || 'Current 4-digit Wallet PIN is incorrect.');
+          }
+          sessionWalletPinRef.current = currentPinCheck.trim();
+        } else if (!sessionWalletPinRef.current) {
+          throw new Error(
+            'Enter your current 4-digit Wallet PIN to verify your Login Password stays different from your Wallet PIN.'
+          );
+        }
+      }
+
       try {
         if (hasPasswordProvider) {
           if (!currentPassword) {
@@ -960,12 +1048,14 @@ export function useAuthAndProfile() {
           const cred = EmailAuthProvider.credential(user.email, currentPassword);
           await reauthenticateWithCredential(user, cred);
           await updatePassword(user, newPassword);
+          sessionLoginPasswordRef.current = newPassword;
           return 'Account password updated successfully.';
         }
 
         await reauthenticateWithPopup(user, googleProvider);
         const cred = EmailAuthProvider.credential(user.email, newPassword);
         await linkWithCredential(user, cred);
+        sessionLoginPasswordRef.current = newPassword;
         return 'Password created and linked to your JN CONNECT account.';
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Unable to update password.';
@@ -983,7 +1073,7 @@ export function useAuthAndProfile() {
         throw new Error(msg);
       }
     },
-    [user]
+    [user, settings]
   );
 
   const effectiveSettings: UserSettings | null = user

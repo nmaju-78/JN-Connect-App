@@ -32,6 +32,7 @@ export function useViewportVideoController({
   const mutedRef = useRef<boolean>(initialMuted);
   const manuallyPausedRef = useRef<Set<string>>(new Set());
   const programmaticWindowRef = useRef<Map<string, number>>(new Map());
+  const observerRef = useRef<IntersectionObserver | null>(null);
   const rafRef = useRef<number | null>(null);
 
   const getRootBox = useCallback((): ViewportBox | null => {
@@ -226,6 +227,7 @@ export function useViewportVideoController({
           threshold: [0, 0.2, 0.4, 0.55, 0.75, 1],
         }
       );
+      observerRef.current = observer;
 
       containerRefs.current.forEach((el) => observer?.observe(el));
     }
@@ -249,6 +251,7 @@ export function useViewportVideoController({
 
     return () => {
       observer?.disconnect();
+      observerRef.current = null;
       scrollTarget?.removeEventListener('scroll', scheduleEvaluate);
       window.removeEventListener('resize', scheduleEvaluate);
       document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -263,8 +266,13 @@ export function useViewportVideoController({
 
   const registerContainer = useCallback(
     (id: string) => (el: HTMLElement | null) => {
+      const prev = containerRefs.current.get(id);
+      if (prev && prev !== el) {
+        observerRef.current?.unobserve(prev);
+      }
       if (el) {
         containerRefs.current.set(id, el);
+        observerRef.current?.observe(el);
       } else {
         containerRefs.current.delete(id);
         ratiosRef.current.delete(id);

@@ -1,23 +1,30 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { execFile } from 'child_process';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import crypto from 'crypto';
+import { promisify } from 'util';
+import { WebSocketServer, type WebSocket } from 'ws';
 import zlib from 'zlib';
-import { fileURLToPath } from 'url';
 import {
   CABLE_PACKAGES,
   CABLE_VTPASS_SERVICE,
   DATA_PLANS,
   ELECTRICITY_DISCOS,
   NIGERIAN_BANK_CODES,
+  NIGERIAN_BANK_OPTIONS,
   NIGERIAN_BANKS,
   TELECOM_NETWORKS,
 } from './src/data/nigeriaBills.ts';
 
-const __filename = fileURLToPath(import.meta.url);
+const execFileAsync = promisify(execFile);
+const __filename = path.resolve('server.ts');
 const __dirname = path.dirname(__filename);
 
-const customUploadDir = process.env.MEDIA_UPLOAD_DIR?.trim();
+const rawUploadDir = process.env.MEDIA_UPLOAD_DIR?.trim() || '';
+const customUploadDir =
+  rawUploadDir && !/^(pk|sk)_(live|test)_/i.test(rawUploadDir) ? rawUploadDir : '';
 const UPLOAD_DIR = customUploadDir ? path.resolve(customUploadDir) : path.resolve(__dirname, 'uploads');
 const TMP_UPLOAD_DIR = path.resolve(UPLOAD_DIR, '.tmp');
 if (!fs.existsSync(UPLOAD_DIR)) {
@@ -49,18 +56,31 @@ if (fs.existsSync(configPath)) {
 }
 
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB total for mobile gallery videos
-const MAX_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB per chunk (well under Cloud Run 32 MB request limit)
+const MAX_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB server hard ceiling per chunk
+const DEFAULT_CHUNK_BYTES = 512 * 1024; // 512 KB default chunk for reliable mobile/proxy uploads
 
 const MIME_EXT_MAP: Record<string, string> = {
   'video/mp4': 'mp4',
+  'video/mp4v-es': 'mp4',
+  'video/h264': 'mp4',
+  'video/hevc': 'mp4',
+  'application/mp4': 'mp4',
   'video/webm': 'webm',
   'video/quicktime': 'mov',
   'video/x-m4v': 'm4v',
   'video/3gpp': '3gp',
+  'video/3gp': '3gp',
   'video/3gpp2': '3g2',
   'video/x-matroska': 'mkv',
+  'video/matroska': 'mkv',
   'video/ogg': 'ogv',
   'video/mpeg': 'mpeg',
+  'video/x-msvideo': 'avi',
+  'video/avi': 'avi',
+  'video/msvideo': 'avi',
+  'video/x-ms-wmv': 'wmv',
+  'video/x-flv': 'flv',
+  'video/mp2t': 'ts',
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
   'image/png': 'png',
@@ -82,6 +102,12 @@ const EXT_MIME_MAP: Record<string, string> = {
   ogv: 'video/ogg',
   mpeg: 'video/mpeg',
   mpg: 'video/mpeg',
+  avi: 'video/x-msvideo',
+  wmv: 'video/x-ms-wmv',
+  flv: 'video/x-flv',
+  ts: 'video/mp2t',
+  mts: 'video/mp2t',
+  m2ts: 'video/mp2t',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
@@ -92,7 +118,26 @@ const EXT_MIME_MAP: Record<string, string> = {
   heif: 'image/heif',
 };
 
-const SAFE_MEDIA_FILENAME = /^[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|jpg|jpeg|png|webp|gif|avif|heic|heif)$/;
+const VIDEO_EXTS = new Set([
+  'mp4',
+  'webm',
+  'mov',
+  'm4v',
+  '3gp',
+  '3g2',
+  'mkv',
+  'ogv',
+  'mpeg',
+  'mpg',
+  'avi',
+  'wmv',
+  'flv',
+  'ts',
+  'mts',
+  'm2ts',
+]);
+
+const SAFE_MEDIA_FILENAME = /^[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|mpg|avi|wmv|flv|ts|mts|m2ts|jpg|jpeg|png|webp|gif|avif|heic|heif)$/;
 const SAFE_UPLOAD_ID = /^[a-zA-Z0-9_-]{8,64}$/;
 const SAFE_IDEMPOTENCY_KEY = /^[a-zA-Z0-9_-]{8,128}$/;
 const SAFE_PAYSTACK_REF = /^[a-zA-Z0-9_-]{6,100}$/;
@@ -106,6 +151,18 @@ interface UploadSessionMeta {
   expectedSize: number;
   receivedBytes: number;
   createdAt: number;
+}
+
+interface UploadJobState {
+  uploadId: string;
+  uid: string;
+  status: 'processing' | 'done' | 'error';
+  url?: string;
+  mimeType?: string;
+  size?: number;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 interface PinAttemptState {
@@ -139,31 +196,102 @@ interface AuthenticatedUser {
 }
 
 const uploadSessions = new Map<string, UploadSessionMeta>();
+const uploadJobs = new Map<string, UploadJobState>();
+const uploadJobPromises = new Map<string, Promise<UploadJobState>>();
 const pinAttempts = new Map<string, PinAttemptState>();
 const inFlightTransactions = new Set<string>();
 const processedTransactions = new Map<string, { createdAt: number; result: ProcessedWalletResponse }>();
 const inFlightPaystackRefs = new Set<string>();
 const verifiedPaystackRefs = new Set<string>();
 
+function getUploadPartPath(uploadId: string): string {
+  return path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
+}
+
+function getUploadMetaPath(uploadId: string): string {
+  return path.join(TMP_UPLOAD_DIR, `${uploadId}.meta.json`);
+}
+
+function getUploadJobPath(uploadId: string): string {
+  return path.join(TMP_UPLOAD_DIR, `${uploadId}.job.json`);
+}
+
+async function saveUploadSession(uploadId: string, session: UploadSessionMeta): Promise<void> {
+  uploadSessions.set(uploadId, session);
+  await fs.promises.writeFile(getUploadMetaPath(uploadId), JSON.stringify(session), 'utf-8');
+}
+
+async function loadUploadSession(uploadId: string): Promise<UploadSessionMeta | null> {
+  let session = uploadSessions.get(uploadId) || null;
+  if (!session) {
+    try {
+      const raw = await fs.promises.readFile(getUploadMetaPath(uploadId), 'utf-8');
+      session = JSON.parse(raw) as UploadSessionMeta;
+      uploadSessions.set(uploadId, session);
+    } catch {
+      return null;
+    }
+  }
+  const partStat = await fs.promises.stat(getUploadPartPath(uploadId)).catch(() => null);
+  if (partStat && Number.isFinite(partStat.size)) {
+    session.receivedBytes = partStat.size;
+  }
+  return session;
+}
+
+async function deleteUploadSessionFiles(uploadId: string): Promise<void> {
+  uploadSessions.delete(uploadId);
+  await Promise.all([
+    fs.promises.unlink(getUploadPartPath(uploadId)).catch(() => undefined),
+    fs.promises.unlink(getUploadMetaPath(uploadId)).catch(() => undefined),
+  ]);
+}
+
+async function saveUploadJob(job: UploadJobState): Promise<void> {
+  uploadJobs.set(job.uploadId, job);
+  await fs.promises.writeFile(getUploadJobPath(job.uploadId), JSON.stringify(job), 'utf-8').catch(() => undefined);
+}
+
+async function loadUploadJob(uploadId: string): Promise<UploadJobState | null> {
+  const existing = uploadJobs.get(uploadId);
+  if (existing) return existing;
+  try {
+    const raw = await fs.promises.readFile(getUploadJobPath(uploadId), 'utf-8');
+    const parsed = JSON.parse(raw) as UploadJobState;
+    uploadJobs.set(uploadId, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 const UPLOAD_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 async function cleanupStaleTempUploads() {
   const now = Date.now();
   for (const [id, session] of uploadSessions.entries()) {
     if (now - session.createdAt > UPLOAD_TTL_MS) {
-      uploadSessions.delete(id);
-      await fs.promises.unlink(path.join(TMP_UPLOAD_DIR, `${id}.part`)).catch(() => undefined);
+      await deleteUploadSessionFiles(id);
+    }
+  }
+  for (const [id, job] of uploadJobs.entries()) {
+    if (now - job.updatedAt > UPLOAD_TTL_MS) {
+      uploadJobs.delete(id);
+      uploadJobPromises.delete(id);
+      await fs.promises.unlink(getUploadJobPath(id)).catch(() => undefined);
     }
   }
   const entries = await fs.promises.readdir(TMP_UPLOAD_DIR).catch(() => [] as string[]);
   for (const name of entries) {
-    if (!name.endsWith('.part')) continue;
-    const id = name.slice(0, -5);
-    if (uploadSessions.has(id)) continue;
-    const partPath = path.resolve(TMP_UPLOAD_DIR, name);
-    if (!partPath.startsWith(TMP_UPLOAD_DIR + path.sep)) continue;
-    const stat = await fs.promises.stat(partPath).catch(() => null);
-    if (stat && now - stat.mtimeMs > UPLOAD_TTL_MS) {
-      await fs.promises.unlink(partPath).catch(() => undefined);
+    if (!name.endsWith('.part') && !name.endsWith('.meta.json') && !name.endsWith('.job.json')) continue;
+    const id = name.replace(/\.(part|meta\.json|job\.json)$/, '');
+    if (uploadSessions.has(id) || uploadJobs.has(id)) continue;
+    const fullPath = path.resolve(TMP_UPLOAD_DIR, name);
+    if (!fullPath.startsWith(TMP_UPLOAD_DIR + path.sep)) continue;
+    const stat = await fs.promises.stat(fullPath).catch(() => null);
+    if (!stat) continue;
+    const isOrphanZeroPart = name.endsWith('.part') && stat.size === 0 && !fs.existsSync(getUploadMetaPath(id)) && now - stat.mtimeMs > 60 * 1000;
+    if (isOrphanZeroPart || now - stat.mtimeMs > UPLOAD_TTL_MS) {
+      await fs.promises.unlink(fullPath).catch(() => undefined);
     }
   }
 }
@@ -295,17 +423,22 @@ function formatNaira(amount: number): string {
 
 function resolveMediaExtension(rawMime: string | undefined, filename: string | undefined): { ext: string; mimeType: string } | null {
   const cleanMime = (rawMime || '').split(';')[0].trim().toLowerCase();
+  const extMatch = filename?.toLowerCase().match(/\.([a-z0-9]+)$/);
+  const rawExt = extMatch?.[1];
+
   if (cleanMime && cleanMime in MIME_EXT_MAP) {
     const ext = MIME_EXT_MAP[cleanMime];
     return { ext, mimeType: EXT_MIME_MAP[ext] || cleanMime };
   }
-  if (filename) {
-    const extMatch = filename.toLowerCase().match(/\.([a-z0-9]+)$/);
-    const rawExt = extMatch?.[1];
-    if (rawExt && rawExt in EXT_MIME_MAP) {
-      const normalizedExt = rawExt === 'mpg' ? 'mpeg' : rawExt;
-      return { ext: normalizedExt, mimeType: EXT_MIME_MAP[rawExt] };
-    }
+  if (rawExt && rawExt in EXT_MIME_MAP) {
+    const normalizedExt = rawExt === 'mpg' ? 'mpeg' : rawExt;
+    return { ext: normalizedExt, mimeType: EXT_MIME_MAP[rawExt] };
+  }
+  if (cleanMime.startsWith('video/')) {
+    return { ext: 'mp4', mimeType: 'video/mp4' };
+  }
+  if (cleanMime.startsWith('image/')) {
+    return { ext: 'jpg', mimeType: 'image/jpeg' };
   }
   return null;
 }
@@ -385,6 +518,7 @@ interface FirestoreRestValue {
   integerValue?: string;
   doubleValue?: number;
   booleanValue?: boolean;
+  timestampValue?: string;
 }
 
 interface FirestoreDocResult {
@@ -446,6 +580,87 @@ function readFirestoreNumber(fields: Record<string, FirestoreRestValue> | null, 
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
+}
+
+function readFirestoreTimestampMs(fields: Record<string, FirestoreRestValue> | null, key: string): number | null {
+  const raw = fields?.[key]?.timestampValue;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const LIVE_MIN_FOLLOWERS = 2000;
+const LIVE_MIN_ACCOUNT_DAYS = 210;
+
+function computeLiveEligibility(followersCount: number, createdAtMs: number | null) {
+  const safeFollowers = Math.max(0, Math.floor(followersCount || 0));
+  const accountAgeDays =
+    createdAtMs !== null && Number.isFinite(createdAtMs)
+      ? Math.max(0, Math.floor((Date.now() - createdAtMs) / 86_400_000))
+      : 0;
+  const eligibleByFollowers = safeFollowers >= LIVE_MIN_FOLLOWERS;
+  const eligibleByAge = accountAgeDays >= LIVE_MIN_ACCOUNT_DAYS;
+  return {
+    followersCount: safeFollowers,
+    requiredFollowers: LIVE_MIN_FOLLOWERS,
+    accountAgeDays,
+    requiredDays: LIVE_MIN_ACCOUNT_DAYS,
+    requiredMonths: 7,
+    eligibleByFollowers,
+    eligibleByAge,
+    eligible: eligibleByFollowers || eligibleByAge,
+  };
+}
+
+interface PaystackBankEntry {
+  name: string;
+  code: string;
+}
+
+let cachedPaystackBanks: { fetchedAt: number; banks: PaystackBankEntry[] } | null = null;
+
+async function getNigerianBankDirectory(): Promise<PaystackBankEntry[]> {
+  const fallback = NIGERIAN_BANK_OPTIONS.map((b) => ({ name: b.name, code: b.code }));
+  const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+  if (!paystackSecret) {
+    return fallback;
+  }
+  const now = Date.now();
+  if (cachedPaystackBanks && now - cachedPaystackBanks.fetchedAt < 6 * 60 * 60 * 1000) {
+    return cachedPaystackBanks.banks;
+  }
+  try {
+    const resp = await fetch('https://api.paystack.co/bank?currency=NGN&perPage=150', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${paystackSecret}` },
+    });
+    const json = (await resp.json().catch(() => ({}))) as {
+      status?: boolean;
+      data?: Array<{ name?: string; code?: string; active?: boolean }>;
+    };
+    if (!resp.ok || !json.status || !Array.isArray(json.data) || json.data.length === 0) {
+      return fallback;
+    }
+    const seenCodes = new Set<string>();
+    const merged: PaystackBankEntry[] = [];
+    for (const item of fallback) {
+      seenCodes.add(item.code);
+      merged.push(item);
+    }
+    for (const entry of json.data) {
+      const name = (entry.name || '').trim();
+      const code = (entry.code || '').trim();
+      if (!name || !code || entry.active === false) continue;
+      if (!seenCodes.has(code)) {
+        seenCodes.add(code);
+        merged.push({ name, code });
+      }
+    }
+    cachedPaystackBanks = { fetchedAt: now, banks: merged };
+    return merged;
+  } catch {
+    return fallback;
+  }
 }
 
 async function callVtpassPay(input: {
@@ -536,10 +751,30 @@ async function callVtpassPay(input: {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const port = Number(process.env.PORT) || 3000;
+  const httpServer = http.createServer(app);
+  httpServer.requestTimeout = 300000;
+  httpServer.headersTimeout = 65000;
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get('/api/live/eligibility', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const docRes = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
+    const followersCount = readFirestoreNumber(docRes.fields, 'followersCount') ?? 0;
+    const createdAtMs = readFirestoreTimestampMs(docRes.fields, 'createdAt');
+    const eligibility = computeLiveEligibility(followersCount, createdAtMs);
+    res.json({
+      ok: true,
+      ...eligibility,
+    });
   });
 
   // Payment provider configuration status (never falls back to fake/simulated credits)
@@ -560,14 +795,306 @@ async function startServer() {
     });
   });
 
-  app.get('/api/wallet/catalog', (_req, res) => {
+  app.get('/api/wallet/catalog', async (_req, res) => {
+    const bankDirectory = await getNigerianBankDirectory();
     res.json({
       networks: TELECOM_NETWORKS,
       dataPlans: DATA_PLANS,
       electricityDiscos: ELECTRICITY_DISCOS,
       cablePackages: CABLE_PACKAGES,
-      banks: NIGERIAN_BANKS,
+      banks: bankDirectory.map((b) => b.name),
+      bankOptions: bankDirectory,
     });
+  });
+
+  app.get('/api/wallet/banks', async (_req, res) => {
+    const banks = await getNigerianBankDirectory();
+    res.json({ ok: true, banks });
+  });
+
+  // Resolve Nigerian NUBAN account holder name before sending from JN CONNECT to another bank
+  app.post('/api/wallet/bank/resolve', express.json({ limit: '16kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+    if (!paystackSecret) {
+      res.status(503).json({
+        ok: false,
+        error: 'Paystack bank verification requires PAYSTACK_SECRET_KEY configured on the server.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as { accountNumber?: string; bankCode?: string; bankName?: string };
+    const accountNumber = (body.accountNumber || '').replace(/\D/g, '');
+    if (!/^\d{10}$/.test(accountNumber)) {
+      res.status(400).json({ ok: false, error: 'Enter a valid 10-digit NUBAN bank account number.' });
+      return;
+    }
+
+    let bankCode = (body.bankCode || '').trim();
+    if (!bankCode && body.bankName) {
+      const directory = await getNigerianBankDirectory();
+      const match = directory.find((b) => b.name === body.bankName?.trim());
+      bankCode = match?.code || NIGERIAN_BANK_CODES[body.bankName.trim()] || '';
+    }
+    if (!/^[a-zA-Z0-9_-]{2,16}$/.test(bankCode)) {
+      res.status(400).json({ ok: false, error: 'Select a valid Nigerian bank.' });
+      return;
+    }
+
+    try {
+      const psResp = await fetch(
+        `https://api.paystack.co/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${paystackSecret}` },
+        }
+      );
+      const psJson = (await psResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: { account_number?: string; account_name?: string };
+      };
+      if (!psResp.ok || !psJson.status || !psJson.data?.account_name) {
+        res.status(400).json({
+          ok: false,
+          error: psJson.message || 'Could not resolve bank account name. Check the account number and bank.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        accountNumber: psJson.data.account_number || accountNumber,
+        accountName: psJson.data.account_name,
+        bankCode,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Unable to reach Nigerian bank verification service. Try again shortly.',
+      });
+    }
+  });
+
+  // Provision or retrieve Paystack Dedicated Virtual Account (or fallback bank-transfer instructions) for receiving from other Nigerian banks
+  app.post('/api/wallet/bank-receive/account', express.json({ limit: '16kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+    if (!paystackSecret) {
+      res.status(200).json({
+        ok: true,
+        virtualAccountAvailable: false,
+        mode: 'bank_transfer_checkout',
+        message: 'Configure PAYSTACK_SECRET_KEY on the server to receive money directly from any Nigerian bank into your JN wallet.',
+      });
+      return;
+    }
+
+    const profileDoc = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
+    const displayName =
+      (profileDoc.status === 'found' ? readFirestoreString(profileDoc.fields, 'displayName') : '') ||
+      'JN Connect User';
+    const nameParts = displayName.trim().split(/\s+/);
+    const firstName = nameParts[0] || 'JN';
+    const lastName = nameParts.slice(1).join(' ') || 'Member';
+    const customerEmail = authUser.email || `${authUser.uid}@jnconnect.app`;
+
+    try {
+      const custResp = await fetch('https://api.paystack.co/customer', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${paystackSecret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: customerEmail,
+          first_name: firstName.slice(0, 40),
+          last_name: lastName.slice(0, 40),
+          phone: authUser.phoneNumber || undefined,
+          metadata: { uid: authUser.uid },
+        }),
+      });
+      const custJson = (await custResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: { customer_code?: string; id?: number };
+      };
+      const customerCode = custJson.data?.customer_code || '';
+      if (!custResp.ok || !custJson.status || !customerCode) {
+        res.status(200).json({
+          ok: true,
+          virtualAccountAvailable: false,
+          mode: 'bank_transfer_checkout',
+          message: custJson.message || 'Use Instant Bank Transfer via Paystack to receive funds from any Nigerian bank.',
+        });
+        return;
+      }
+
+      // Check existing dedicated account for this customer first
+      const fetchCustResp = await fetch(`https://api.paystack.co/customer/${encodeURIComponent(customerCode)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${paystackSecret}` },
+      });
+      const fetchCustJson = (await fetchCustResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        data?: {
+          dedicated_account?: {
+            bank?: { name?: string };
+            account_number?: string;
+            account_name?: string;
+            active?: boolean;
+          } | null;
+        };
+      };
+      const existingDva = fetchCustJson.data?.dedicated_account;
+      if (existingDva?.account_number && existingDva.active !== false) {
+        res.json({
+          ok: true,
+          virtualAccountAvailable: true,
+          mode: 'dedicated_virtual_account',
+          customerCode,
+          bankName: existingDva.bank?.name || 'Wema Bank',
+          accountNumber: existingDva.account_number,
+          accountName: existingDva.account_name || displayName,
+        });
+        return;
+      }
+
+      const dvaResp = await fetch('https://api.paystack.co/dedicated_account', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${paystackSecret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          customer: customerCode,
+          preferred_bank: 'wema-bank',
+        }),
+      });
+      const dvaJson = (await dvaResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: {
+          bank?: { name?: string };
+          account_number?: string;
+          account_name?: string;
+        };
+      };
+      if (dvaResp.ok && dvaJson.status && dvaJson.data?.account_number) {
+        res.json({
+          ok: true,
+          virtualAccountAvailable: true,
+          mode: 'dedicated_virtual_account',
+          customerCode,
+          bankName: dvaJson.data.bank?.name || 'Wema Bank',
+          accountNumber: dvaJson.data.account_number,
+          accountName: dvaJson.data.account_name || displayName,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        virtualAccountAvailable: false,
+        mode: 'bank_transfer_checkout',
+        customerCode,
+        message:
+          dvaJson.message ||
+          'Use Instant Bank Transfer via Paystack below to generate a Nigerian bank account number for transfers from GTBank, Access, OPay, Zenith, or any other bank.',
+      });
+    } catch {
+      res.status(200).json({
+        ok: true,
+        virtualAccountAvailable: false,
+        mode: 'bank_transfer_checkout',
+        message: 'Use Instant Bank Transfer via Paystack below to receive funds from any Nigerian bank.',
+      });
+    }
+  });
+
+  // Check Paystack customer transactions for settled bank transfers (DVA / bank_transfer) so uncredited references can be verified
+  app.get('/api/wallet/bank-receive/check', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+    if (!paystackSecret) {
+      res.status(503).json({ ok: false, error: 'Paystack is not configured on the server yet.' });
+      return;
+    }
+
+    const customerEmail = authUser.email || `${authUser.uid}@jnconnect.app`;
+    try {
+      const custResp = await fetch(`https://api.paystack.co/customer/${encodeURIComponent(customerEmail)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${paystackSecret}` },
+      });
+      const custJson = (await custResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        data?: { id?: number; customer_code?: string };
+      };
+      const customerId = custJson.data?.id;
+      if (!custResp.ok || !custJson.status || !customerId) {
+        res.json({ ok: true, references: [] });
+        return;
+      }
+
+      const txResp = await fetch(
+        `https://api.paystack.co/transaction?customer=${encodeURIComponent(String(customerId))}&status=success&perPage=15`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${paystackSecret}` },
+        }
+      );
+      const txJson = (await txResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        data?: Array<{
+          reference?: string;
+          amount?: number;
+          currency?: string;
+          channel?: string;
+          paid_at?: string;
+        }>;
+      };
+      if (!txResp.ok || !txJson.status || !Array.isArray(txJson.data)) {
+        res.json({ ok: true, references: [] });
+        return;
+      }
+
+      const references: Array<{ reference: string; amount: number; channel: string; paidAt: string }> = [];
+      for (const tx of txJson.data) {
+        const ref = (tx.reference || '').trim();
+        if (!ref || !SAFE_PAYSTACK_REF.test(ref)) continue;
+        if ((tx.currency || '').toUpperCase() !== 'NGN') continue;
+        const verifiedTxDocId = `ps_${sanitizeTxId(ref)}`;
+        const existingDoc = await getFirestoreDoc(`walletTransactions/${verifiedTxDocId}`, authUser.idToken);
+        if (existingDoc.status === 'not_found') {
+          references.push({
+            reference: ref,
+            amount: Number(((tx.amount || 0) / 100).toFixed(2)),
+            channel: tx.channel || 'bank_transfer',
+            paidAt: tx.paid_at || '',
+          });
+        }
+      }
+
+      res.json({ ok: true, references });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to check incoming bank transfers right now.' });
+    }
   });
 
   // HTTPS callback bridge for Android Chrome Custom Tabs -> returns into jnconnect://paystack-callback
@@ -722,6 +1249,7 @@ async function startServer() {
       idempotencyKey?: string;
       callbackUrl?: string;
       platform?: string;
+      channels?: string[];
     };
 
     const idempotencyKey = (body.idempotencyKey || '').trim();
@@ -735,6 +1263,11 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Paystack deposit amount must be between ₦100.00 and ₦1,000,000.00.' });
       return;
     }
+
+    const allowedChannels = new Set(['card', 'bank', 'ussd', 'bank_transfer', 'qr']);
+    const requestedChannels = Array.isArray(body.channels)
+      ? body.channels.filter((c): c is string => typeof c === 'string' && allowedChannels.has(c))
+      : [];
 
     const reference = `JNPS_${Date.now().toString(36).toUpperCase()}_${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
     const callbackUrl = resolveCallbackUrl(body.callbackUrl, req, body.platform);
@@ -752,6 +1285,7 @@ async function startServer() {
           currency: 'NGN',
           reference,
           callback_url: callbackUrl,
+          ...(requestedChannels.length > 0 ? { channels: requestedChannels } : {}),
           metadata: {
             uid: authUser.uid,
             idempotencyKey,
@@ -1011,6 +1545,7 @@ async function startServer() {
       recipientHandle?: string;
       accountHolderName?: string;
       bankName?: string;
+      bankCode?: string;
       accountNumber?: string;
       network?: string;
       phoneNumber?: string;
@@ -1157,9 +1692,16 @@ async function startServer() {
           amount: Number(amount.toFixed(2)),
         };
       } else if (txType === 'withdrawal') {
-        const bankName = (body.bankName || '').trim();
+        const bankDirectory = await getNigerianBankDirectory();
+        const rawBankName = (body.bankName || '').trim();
+        const rawBankCode = (body.bankCode || '').trim();
+        const matchedBank = bankDirectory.find(
+          (b) => (rawBankCode && b.code === rawBankCode) || (rawBankName && b.name === rawBankName)
+        );
+        const bankName = (matchedBank?.name || rawBankName).slice(0, 60);
+        const bankCode = matchedBank?.code || NIGERIAN_BANK_CODES[bankName] || (rawBankCode && /^[a-zA-Z0-9_-]{2,16}$/.test(rawBankCode) ? rawBankCode : '');
         const acct = (body.accountNumber || '').replace(/\D/g, '');
-        if (!NIGERIAN_BANKS.includes(bankName as (typeof NIGERIAN_BANKS)[number])) {
+        if (!bankName || !bankCode) {
           res.status(400).json({ gatewayStatus: 'failed', error: 'Select a valid Nigerian bank.' });
           return;
         }
@@ -1172,12 +1714,11 @@ async function startServer() {
         if (!paystackSecret) {
           res.status(503).json({
             gatewayStatus: 'failed',
-            error: 'Bank withdrawals require Paystack live payout credentials configured on the server. Your wallet balance was not changed.',
+            error: 'Bank transfers require Paystack live payout credentials configured on the server. Your wallet balance was not changed.',
           });
           return;
         }
 
-        const bankCode = NIGERIAN_BANK_CODES[bankName as (typeof NIGERIAN_BANKS)[number]];
         const recResp = await fetch('https://api.paystack.co/transferrecipient', {
           method: 'POST',
           headers: {
@@ -1195,15 +1736,18 @@ async function startServer() {
         const recJson = (await recResp.json().catch(() => ({}))) as {
           status?: boolean;
           message?: string;
-          data?: { recipient_code?: string };
+          data?: { recipient_code?: string; details?: { account_name?: string } };
         };
         if (!recResp.ok || !recJson.status || !recJson.data?.recipient_code) {
           res.status(400).json({
             gatewayStatus: 'failed',
-            error: recJson.message || 'Could not verify bank payout recipient with Paystack. Wallet balance unchanged.',
+            error: recJson.message || 'Could not verify bank transfer recipient with Paystack. Wallet balance unchanged.',
           });
           return;
         }
+
+        const resolvedHolderName =
+          recJson.data.details?.account_name || (body.accountHolderName || bankName).slice(0, 80);
 
         const trfResp = await fetch('https://api.paystack.co/transfer', {
           method: 'POST',
@@ -1215,7 +1759,7 @@ async function startServer() {
             source: 'balance',
             amount: Math.round(amount * 100),
             recipient: recJson.data.recipient_code,
-            reason: cleanNote || `JN Wallet withdrawal to ${bankName}`,
+            reason: cleanNote || `JN Wallet transfer to ${bankName}`,
             reference,
           }),
         });
@@ -1240,13 +1784,13 @@ async function startServer() {
           reference: trfJson.data?.reference || reference,
           idempotencyKey,
           provider: `${bankName} (Paystack NIP)`,
-          title: `Bank Payout · ${bankName}`.slice(0, 120),
-          counterpartyName: bankName,
+          title: `Bank Transfer · ${bankName}`.slice(0, 120),
+          counterpartyName: resolvedHolderName.slice(0, 80),
           counterpartyHandle: 'ngn_payout',
           targetIdentifier: `${bankName} · ••••••${acct.slice(-4)}`,
-          packageName: 'NIBSS Instant Payout',
+          packageName: 'NIBSS Instant Bank Transfer',
           tokenCode: '',
-          note: cleanNote || `Withdrawal to ${bankName} (${acct})`,
+          note: cleanNote || `Transfer to ${resolvedHolderName} (${bankName} · ${acct})`,
           amount: Number(amount.toFixed(2)),
         };
       } else if (txType === 'airtime') {
@@ -1468,7 +2012,7 @@ async function startServer() {
     const resolved = resolveMediaExtension(mimeType, filename);
     if (!resolved) {
       res.status(400).json({
-        error: 'Unsupported file format. Please choose an MP4, MOV, WebM, M4V, 3GP, or JPEG/PNG image.',
+        error: 'Unsupported file format. Please choose an MP4, MOV, WebM, M4V, 3GP, MKV, AVI, or JPEG/PNG image.',
       });
       return;
     }
@@ -1486,10 +2030,9 @@ async function startServer() {
     }
 
     const uploadId = crypto.randomBytes(16).toString('hex');
-    const tmpPath = path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
-    await fs.promises.writeFile(tmpPath, Buffer.alloc(0));
+    await fs.promises.writeFile(getUploadPartPath(uploadId), Buffer.alloc(0));
 
-    uploadSessions.set(uploadId, {
+    await saveUploadSession(uploadId, {
       uid,
       ext: resolved.ext,
       mimeType: resolved.mimeType,
@@ -1498,10 +2041,10 @@ async function startServer() {
       createdAt: Date.now(),
     });
 
-    res.status(201).json({ uploadId, maxChunkBytes: 4 * 1024 * 1024 });
+    res.status(201).json({ uploadId, maxChunkBytes: DEFAULT_CHUNK_BYTES });
   });
 
-  // Chunked upload: Step 2 — Append chunk
+  // Chunked upload: Step 2 — Append chunk (offset-idempotent & disk-backed)
   app.post(
     '/api/upload/chunk/:uploadId',
     express.raw({
@@ -1521,7 +2064,7 @@ async function startServer() {
         return;
       }
 
-      const session = uploadSessions.get(uploadId);
+      const session = await loadUploadSession(uploadId);
       if (!session || session.uid !== uid) {
         res.status(404).json({ error: 'Upload session not found or expired. Please retry.' });
         return;
@@ -1533,16 +2076,38 @@ async function startServer() {
         return;
       }
 
-      if (session.receivedBytes + chunk.length > MAX_UPLOAD_BYTES) {
-        uploadSessions.delete(uploadId);
-        await fs.promises.unlink(path.join(TMP_UPLOAD_DIR, `${uploadId}.part`)).catch(() => undefined);
+      const rawOffsetHeader = req.headers['x-chunk-offset'];
+      const rawOffset = typeof rawOffsetHeader === 'string' ? Number.parseInt(rawOffsetHeader, 10) : NaN;
+      let writeSlice = chunk;
+
+      if (Number.isFinite(rawOffset) && rawOffset >= 0) {
+        if (rawOffset > session.receivedBytes) {
+          res.status(409).json({
+            error: 'Upload chunk sequence mismatch. Resuming from server offset.',
+            receivedBytes: session.receivedBytes,
+          });
+          return;
+        }
+        if (rawOffset < session.receivedBytes) {
+          const overlap = session.receivedBytes - rawOffset;
+          if (overlap >= chunk.length) {
+            res.status(200).json({ receivedBytes: session.receivedBytes });
+            return;
+          }
+          writeSlice = chunk.subarray(overlap);
+        }
+      }
+
+      if (session.receivedBytes + writeSlice.length > MAX_UPLOAD_BYTES) {
+        await deleteUploadSessionFiles(uploadId);
         res.status(413).json({ error: 'File exceeds the 100 MB upload limit.' });
         return;
       }
 
-      const tmpPath = path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
-      await fs.promises.appendFile(tmpPath, chunk);
-      session.receivedBytes += chunk.length;
+      const tmpPath = getUploadPartPath(uploadId);
+      await fs.promises.appendFile(tmpPath, writeSlice);
+      session.receivedBytes += writeSlice.length;
+      await saveUploadSession(uploadId, session);
 
       res.status(200).json({ receivedBytes: session.receivedBytes });
     }
@@ -1562,21 +2127,110 @@ async function startServer() {
       return;
     }
 
-    const session = uploadSessions.get(uploadId);
-    if (!session || session.uid !== uid) {
-      res.status(200).json({ ok: true });
-      return;
-    }
-
-    uploadSessions.delete(uploadId);
-    const tmpPath = path.resolve(TMP_UPLOAD_DIR, `${uploadId}.part`);
-    if (tmpPath.startsWith(TMP_UPLOAD_DIR + path.sep)) {
-      await fs.promises.unlink(tmpPath).catch(() => undefined);
+    const session = await loadUploadSession(uploadId);
+    if (session && session.uid === uid) {
+      await deleteUploadSessionFiles(uploadId);
     }
     res.status(200).json({ ok: true });
   });
 
-  // Chunked upload: Step 3 — Finalize upload
+  async function ensureBrowserPlayableVideo(
+    inputPath: string,
+    currentExt: string,
+    currentMime: string
+  ): Promise<{ finalFilename: string; mimeType: string; size: number }> {
+    const originalStat = await fs.promises.stat(inputPath);
+    const originalName = path.basename(inputPath);
+    if (!VIDEO_EXTS.has(currentExt.toLowerCase())) {
+      return { finalFilename: originalName, mimeType: currentMime, size: originalStat.size };
+    }
+
+    try {
+      const { stdout } = await execFileAsync(
+        'ffprobe',
+        ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name,pix_fmt', '-of', 'json', inputPath],
+        { timeout: 20000, maxBuffer: 1024 * 1024 }
+      );
+      const probe = JSON.parse(stdout) as {
+        streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+      };
+      const streams = probe.streams || [];
+      const videoStream = streams.find((s) => s.codec_type === 'video');
+      if (!videoStream) {
+        return { finalFilename: originalName, mimeType: currentMime, size: originalStat.size };
+      }
+      const audioStream = streams.find((s) => s.codec_type === 'audio');
+      const vCodec = (videoStream.codec_name || '').toLowerCase();
+      const pixFmt = (videoStream.pix_fmt || '').toLowerCase();
+      const aCodec = (audioStream?.codec_name || '').toLowerCase();
+
+      const isWebmNative =
+        currentExt === 'webm' &&
+        (vCodec === 'vp8' || vCodec === 'vp9') &&
+        (!aCodec || aCodec === 'opus' || aCodec === 'vorbis');
+      if (isWebmNative) {
+        return { finalFilename: originalName, mimeType: 'video/webm', size: originalStat.size };
+      }
+
+      const isMp4Native =
+        (currentExt === 'mp4' || currentExt === 'm4v') &&
+        vCodec === 'h264' &&
+        (!pixFmt || pixFmt === 'yuv420p') &&
+        (!aCodec || aCodec === 'aac' || aCodec === 'mp3');
+
+      const baseName = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+      const outFilename = `${baseName}.mp4`;
+      const outPath = path.join(UPLOAD_DIR, outFilename);
+
+      if (isMp4Native) {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-i', inputPath, '-c', 'copy', '-movflags', '+faststart', outPath],
+          { timeout: 45000, maxBuffer: 2 * 1024 * 1024 }
+        );
+      } else {
+        const preset = originalStat.size > 20 * 1024 * 1024 ? 'ultrafast' : 'veryfast';
+        const args = [
+          '-y',
+          '-i',
+          inputPath,
+          '-c:v',
+          'libx264',
+          '-preset',
+          preset,
+          '-threads',
+          '0',
+          '-crf',
+          '24',
+          '-pix_fmt',
+          'yuv420p',
+          '-profile:v',
+          'main',
+          '-level',
+          '4.0',
+          '-vf',
+          "scale='min(1280,iw)':-2",
+          ...(audioStream ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2'] : ['-an']),
+          '-movflags',
+          '+faststart',
+          outPath,
+        ];
+        await execFileAsync('ffmpeg', args, { timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
+      }
+
+      const outStat = await fs.promises.stat(outPath).catch(() => null);
+      if (outStat && outStat.size > 0) {
+        await fs.promises.unlink(inputPath).catch(() => undefined);
+        return { finalFilename: outFilename, mimeType: 'video/mp4', size: outStat.size };
+      }
+      await fs.promises.unlink(outPath).catch(() => undefined);
+    } catch (err) {
+      console.warn('Video optimization fallback to original file:', err instanceof Error ? err.message : err);
+    }
+    return { finalFilename: originalName, mimeType: currentMime, size: originalStat.size };
+  }
+
+  // Chunked upload: Step 3 — Finalize upload (fast sync or async background job to avoid proxy 504 timeouts)
   app.post('/api/upload/complete/:uploadId', async (req, res) => {
     const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
     if (!uid) {
@@ -1590,38 +2244,163 @@ async function startServer() {
       return;
     }
 
-    const session = uploadSessions.get(uploadId);
+    // Idempotent handling if client retries /complete while job already started or finished
+    const existingJob = await loadUploadJob(uploadId);
+    if (existingJob) {
+      if (existingJob.uid !== uid) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+      if (existingJob.status === 'done' && existingJob.url) {
+        res.status(201).json({
+          url: existingJob.url,
+          mimeType: existingJob.mimeType || 'video/mp4',
+          size: existingJob.size || 0,
+        });
+        return;
+      }
+      if (existingJob.status === 'error') {
+        res.status(500).json({ error: existingJob.error || 'Video optimization failed.' });
+        return;
+      }
+      res.status(202).json({ processing: true, status: 'processing', uploadId });
+      return;
+    }
+
+    const session = await loadUploadSession(uploadId);
     if (!session || session.uid !== uid) {
       res.status(404).json({ error: 'Upload session not found. Please try uploading again.' });
       return;
     }
 
-    const tmpPath = path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
-    if (!fs.existsSync(tmpPath) || session.receivedBytes === 0) {
-      uploadSessions.delete(uploadId);
+    const tmpPath = getUploadPartPath(uploadId);
+    const stat = await fs.promises.stat(tmpPath).catch(() => null);
+    if (!stat || stat.size === 0) {
+      await deleteUploadSessionFiles(uploadId);
       res.status(400).json({ error: 'No video data was received by the server.' });
       return;
     }
 
-    const finalFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${session.ext}`;
-    const finalPath = path.join(UPLOAD_DIR, finalFilename);
+    const rawFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${session.ext}`;
+    const rawFinalPath = path.join(UPLOAD_DIR, rawFilename);
     try {
-      await fs.promises.rename(tmpPath, finalPath);
+      await fs.promises.rename(tmpPath, rawFinalPath);
     } catch (renameErr) {
       const code = (renameErr as NodeJS.ErrnoException)?.code;
       if (code === 'EXDEV') {
-        await fs.promises.copyFile(tmpPath, finalPath);
+        await fs.promises.copyFile(tmpPath, rawFinalPath);
         await fs.promises.unlink(tmpPath).catch(() => undefined);
       } else {
         throw renameErr;
       }
     }
     uploadSessions.delete(uploadId);
+    await fs.promises.unlink(getUploadMetaPath(uploadId)).catch(() => undefined);
+
+    const job: UploadJobState = {
+      uploadId,
+      uid,
+      status: 'processing',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    await saveUploadJob(job);
+
+    const jobPromise = (async (): Promise<UploadJobState> => {
+      try {
+        const processed = await ensureBrowserPlayableVideo(rawFinalPath, session.ext, session.mimeType);
+        const doneJob: UploadJobState = {
+          uploadId,
+          uid,
+          status: 'done',
+          url: `/api/media/${processed.finalFilename}`,
+          mimeType: processed.mimeType,
+          size: processed.size,
+          createdAt: job.createdAt,
+          updatedAt: Date.now(),
+        };
+        await saveUploadJob(doneJob);
+        return doneJob;
+      } catch (err) {
+        const errJob: UploadJobState = {
+          uploadId,
+          uid,
+          status: 'error',
+          error: err instanceof Error ? err.message : 'Unable to finalize uploaded video.',
+          createdAt: job.createdAt,
+          updatedAt: Date.now(),
+        };
+        await saveUploadJob(errJob);
+        return errJob;
+      } finally {
+        uploadJobPromises.delete(uploadId);
+      }
+    })();
+
+    uploadJobPromises.set(uploadId, jobPromise);
+
+    const fastResult = await Promise.race<'timeout' | UploadJobState>([
+      jobPromise,
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 8000)),
+    ]);
+
+    if (fastResult === 'timeout') {
+      res.status(202).json({
+        processing: true,
+        status: 'processing',
+        uploadId,
+      });
+      return;
+    }
+
+    if (fastResult.status === 'error') {
+      res.status(500).json({ error: fastResult.error || 'Failed to optimize uploaded video.' });
+      return;
+    }
 
     res.status(201).json({
-      url: `/api/media/${finalFilename}`,
-      mimeType: session.mimeType,
-      size: session.receivedBytes,
+      url: fastResult.url,
+      mimeType: fastResult.mimeType,
+      size: fastResult.size,
+    });
+  });
+
+  // Chunked upload: Step 4 — Poll async video finalization status
+  app.get('/api/upload/status/:uploadId', async (req, res) => {
+    const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication expired. Please sign in and retry.' });
+      return;
+    }
+
+    const { uploadId } = req.params;
+    if (!SAFE_UPLOAD_ID.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid upload session.' });
+      return;
+    }
+
+    const job = await loadUploadJob(uploadId);
+    if (!job || job.uid !== uid) {
+      res.status(404).json({ error: 'Upload job not found or expired.' });
+      return;
+    }
+
+    if (job.status === 'processing') {
+      res.status(202).json({ processing: true, status: 'processing', uploadId });
+      return;
+    }
+
+    if (job.status === 'error') {
+      res.status(500).json({ processing: false, status: 'error', error: job.error || 'Video optimization failed.' });
+      return;
+    }
+
+    res.status(200).json({
+      processing: false,
+      status: 'done',
+      url: job.url,
+      mimeType: job.mimeType,
+      size: job.size,
     });
   });
 
@@ -1656,43 +2435,151 @@ async function startServer() {
       const targetPath = path.join(UPLOAD_DIR, filename);
       await fs.promises.writeFile(targetPath, body);
 
+      let finalUrl = `/api/media/${filename}`;
+      let finalMime = resolved.mimeType;
+      let finalSize = body.length;
+      if (resolved.mimeType.startsWith('video/')) {
+        try {
+          const { stdout } = await execFileAsync(
+            'ffprobe',
+            ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name,pix_fmt', '-of', 'json', targetPath],
+            { timeout: 20000 }
+          );
+          const probe = JSON.parse(stdout) as {
+            streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+          };
+          const streams = probe.streams || [];
+          const v = streams.find((s) => s.codec_type === 'video');
+          const a = streams.find((s) => s.codec_type === 'audio');
+          const vCodec = (v?.codec_name || '').toLowerCase();
+          const aCodec = (a?.codec_name || '').toLowerCase();
+          const pixFmt = (v?.pix_fmt || '').toLowerCase();
+          const isNativeMp4 =
+            (resolved.ext === 'mp4' || resolved.ext === 'm4v') &&
+            vCodec === 'h264' &&
+            (!pixFmt || pixFmt === 'yuv420p') &&
+            (!aCodec || aCodec === 'aac' || aCodec === 'mp3');
+          if (v && !(resolved.ext === 'webm' && (vCodec === 'vp8' || vCodec === 'vp9'))) {
+            const mp4Name = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.mp4`;
+            const mp4Path = path.join(UPLOAD_DIR, mp4Name);
+            const args = isNativeMp4
+              ? ['-y', '-i', targetPath, '-c', 'copy', '-movflags', '+faststart', mp4Path]
+              : [
+                  '-y',
+                  '-i',
+                  targetPath,
+                  '-c:v',
+                  'libx264',
+                  '-preset',
+                  'veryfast',
+                  '-crf',
+                  '23',
+                  '-pix_fmt',
+                  'yuv420p',
+                  '-profile:v',
+                  'main',
+                  '-level',
+                  '4.0',
+                  '-vf',
+                  "scale='min(1280,iw)':-2",
+                  ...(a ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2'] : ['-an']),
+                  '-movflags',
+                  '+faststart',
+                  mp4Path,
+                ];
+            await execFileAsync('ffmpeg', args, { timeout: 120000 });
+            const st = await fs.promises.stat(mp4Path).catch(() => null);
+            if (st && st.size > 0) {
+              await fs.promises.unlink(targetPath).catch(() => undefined);
+              finalUrl = `/api/media/${mp4Name}`;
+              finalMime = 'video/mp4';
+              finalSize = st.size;
+            }
+          }
+        } catch {
+          // Keep original uploaded file if ffmpeg is unavailable
+        }
+      }
+
       res.status(201).json({
-        url: `/api/media/${filename}`,
-        mimeType: resolved.mimeType,
-        size: body.length,
+        url: finalUrl,
+        mimeType: finalMime,
+        size: finalSize,
       });
     }
   );
 
-  app.get('/api/media/:filename', (req, res) => {
+  function serveMediaFile(req: Request, res: Response) {
     const { filename } = req.params;
     if (!SAFE_MEDIA_FILENAME.test(filename)) {
+      res.setHeader('Cache-Control', 'no-store');
       res.status(400).json({ error: 'Invalid media filename.' });
       return;
     }
     const resolved = path.resolve(UPLOAD_DIR, filename);
     if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
+      res.setHeader('Cache-Control', 'no-store');
       res.status(403).json({ error: 'Forbidden' });
       return;
     }
     if (!fs.existsSync(resolved)) {
+      res.setHeader('Cache-Control', 'no-store');
       res.status(404).json({ error: 'Media not found.' });
       return;
     }
 
+    const stat = fs.statSync(resolved);
+    const totalSize = stat.size;
     const ext = path.extname(filename).slice(1).toLowerCase();
-    if (ext in EXT_MIME_MAP) {
-      res.type(EXT_MIME_MAP[ext]);
-    }
+    const mimeType = EXT_MIME_MAP[ext] || 'application/octet-stream';
+
+    res.setHeader('Content-Type', mimeType);
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Encoding', 'identity');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.sendFile(resolved, (err) => {
-      if (err && !res.headersSent) {
-        res.status(404).json({ error: 'Media unavailable.' });
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+      if (!match) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
       }
-    });
-  });
+      const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(Number.parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      const chunkLength = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(chunkLength));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(resolved, { start, end });
+      req.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    const stream = fs.createReadStream(resolved);
+    req.on('close', () => stream.destroy());
+    stream.pipe(res);
+  }
+
+  app.head('/api/media/:filename', serveMediaFile);
+  app.get('/api/media/:filename', serveMediaFile);
 
   app.delete('/api/media/:filename', async (req, res) => {
     const auth = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
@@ -1708,21 +2595,29 @@ async function startServer() {
     }
 
     const postId = typeof req.query.postId === 'string' ? req.query.postId.trim() : '';
-    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(postId)) {
-      res.status(400).json({ error: 'Valid postId is required.' });
+    const storyId = typeof req.query.storyId === 'string' ? req.query.storyId.trim() : '';
+
+    const docPath = /^[a-zA-Z0-9_-]{4,128}$/.test(postId)
+      ? `posts/${postId}`
+      : /^[a-zA-Z0-9_-]{4,128}$/.test(storyId)
+      ? `stories/${storyId}`
+      : '';
+
+    if (!docPath) {
+      res.status(400).json({ error: 'Valid postId or storyId is required.' });
       return;
     }
 
-    const postDoc = await getFirestoreDoc(`posts/${postId}`, auth.idToken);
-    if (postDoc.status !== 'found' || !postDoc.fields) {
-      res.status(postDoc.status === 'forbidden' ? 403 : 404).json({ error: 'Post not found.' });
+    const ownerDoc = await getFirestoreDoc(docPath, auth.idToken);
+    if (ownerDoc.status !== 'found' || !ownerDoc.fields) {
+      res.status(ownerDoc.status === 'forbidden' ? 403 : 404).json({ error: 'Media owner record not found.' });
       return;
     }
 
-    const authorUid = readFirestoreString(postDoc.fields, 'authorUid');
-    const postMediaUrl = readFirestoreString(postDoc.fields, 'mediaUrl');
-    if (authorUid !== auth.uid || postMediaUrl !== `/api/media/${filename}`) {
-      res.status(403).json({ error: 'You can only delete media from your own post.' });
+    const authorUid = readFirestoreString(ownerDoc.fields, 'authorUid');
+    const docMediaUrl = readFirestoreString(ownerDoc.fields, 'mediaUrl');
+    if (authorUid !== auth.uid || docMediaUrl !== `/api/media/${filename}`) {
+      res.status(403).json({ error: 'You can only delete media from your own post or story.' });
       return;
     }
 
@@ -2041,7 +2936,265 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  interface LiveHostPeer {
+    clientId: string;
+    uid: string;
+    ws: WebSocket;
+    videoEnabled: boolean;
+    audioEnabled: boolean;
+  }
+
+  interface LiveViewerPeer {
+    clientId: string;
+    uid: string;
+    displayName: string;
+    ws: WebSocket;
+  }
+
+  interface LiveRoomState {
+    host: LiveHostPeer | null;
+    viewers: Map<string, LiveViewerPeer>;
+  }
+
+  const liveRooms = new Map<string, LiveRoomState>();
+  const liveWss = new WebSocketServer({ noServer: true });
+
+  const safeWsSend = (ws: WebSocket, payload: Record<string, unknown>) => {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  };
+
+  const broadcastLiveRoomState = (streamId: string) => {
+    const room = liveRooms.get(streamId);
+    if (!room) return;
+    const payload = {
+      type: 'room-state',
+      streamId,
+      viewerCount: room.viewers.size,
+      hostOnline: Boolean(room.host),
+      videoEnabled: room.host?.videoEnabled ?? true,
+      audioEnabled: room.host?.audioEnabled ?? true,
+    };
+    if (room.host) safeWsSend(room.host.ws, payload);
+    for (const viewer of room.viewers.values()) {
+      safeWsSend(viewer.ws, payload);
+    }
+  };
+
+  const pingInterval = setInterval(() => {
+    for (const client of liveWss.clients) {
+      if (client.readyState === client.OPEN) {
+        client.ping();
+      }
+    }
+  }, 25000);
+  pingInterval.unref();
+
+  liveWss.on('connection', (ws: WebSocket) => {
+    const clientId = crypto.randomUUID();
+    let joinedStreamId = '';
+    let joinedRole: 'host' | 'viewer' | null = null;
+    let joinedUid = '';
+
+    ws.on('message', async (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = typeof msg.type === 'string' ? msg.type : '';
+      if (type === 'join') {
+        const streamId = typeof msg.streamId === 'string' ? msg.streamId.trim() : '';
+        const role = msg.role === 'host' ? 'host' : msg.role === 'viewer' ? 'viewer' : null;
+        const idToken = typeof msg.idToken === 'string' ? msg.idToken.trim() : '';
+        const displayName = typeof msg.displayName === 'string' ? msg.displayName.trim().slice(0, 60) : 'Viewer';
+
+        if (!role || !/^[a-zA-Z0-9_-]{3,128}$/.test(streamId) || !idToken) {
+          safeWsSend(ws, { type: 'error', message: 'Invalid live session request.' });
+          ws.close();
+          return;
+        }
+
+        const authUser = await verifyFirebaseAuth(idToken);
+        if (!authUser) {
+          safeWsSend(ws, { type: 'error', message: 'Authentication expired. Sign in again.' });
+          ws.close();
+          return;
+        }
+
+        if (role === 'host') {
+          const profDoc = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
+          const followersCount = readFirestoreNumber(profDoc.fields, 'followersCount') ?? 0;
+          const createdAtMs = readFirestoreTimestampMs(profDoc.fields, 'createdAt');
+          const eligibility = computeLiveEligibility(followersCount, createdAtMs);
+          if (!eligibility.eligible) {
+            safeWsSend(ws, {
+              type: 'error',
+              message: 'Going Live requires at least 2,000 followers/friends or a 7-month-old account.',
+            });
+            ws.close();
+            return;
+          }
+        }
+
+        joinedStreamId = streamId;
+        joinedRole = role;
+        joinedUid = authUser.uid;
+
+        let room = liveRooms.get(streamId);
+        if (!room) {
+          room = { host: null, viewers: new Map() };
+          liveRooms.set(streamId, room);
+        }
+
+        if (role === 'host') {
+          if (room.host && room.host.ws !== ws) {
+            room.host.ws.close();
+          }
+          const videoEnabled = msg.videoEnabled !== false;
+          const audioEnabled = msg.audioEnabled !== false;
+          room.host = { clientId, uid: authUser.uid, ws, videoEnabled, audioEnabled };
+          safeWsSend(ws, { type: 'joined', clientId, role: 'host', streamId });
+          for (const viewer of room.viewers.values()) {
+            safeWsSend(viewer.ws, {
+              type: 'host-online',
+              videoEnabled,
+              audioEnabled,
+            });
+            safeWsSend(ws, {
+              type: 'viewer-joined',
+              viewerId: viewer.clientId,
+              uid: viewer.uid,
+              displayName: viewer.displayName,
+            });
+          }
+        } else {
+          room.viewers.set(clientId, { clientId, uid: authUser.uid, displayName, ws });
+          safeWsSend(ws, {
+            type: 'joined',
+            clientId,
+            role: 'viewer',
+            streamId,
+            hostOnline: Boolean(room.host),
+            videoEnabled: room.host?.videoEnabled ?? true,
+            audioEnabled: room.host?.audioEnabled ?? true,
+          });
+          if (room.host) {
+            safeWsSend(room.host.ws, {
+              type: 'viewer-joined',
+              viewerId: clientId,
+              uid: authUser.uid,
+              displayName,
+            });
+          }
+        }
+        broadcastLiveRoomState(streamId);
+        return;
+      }
+
+      if (!joinedStreamId || !joinedRole || !joinedUid) return;
+      const room = liveRooms.get(joinedStreamId);
+      if (!room) return;
+
+      if (type === 'offer' && joinedRole === 'host') {
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+        const viewer = room.viewers.get(targetId);
+        if (viewer) {
+          safeWsSend(viewer.ws, {
+            type: 'offer',
+            fromId: clientId,
+            sdp: msg.sdp,
+          });
+        }
+      } else if (type === 'answer' && joinedRole === 'viewer') {
+        if (room.host) {
+          safeWsSend(room.host.ws, {
+            type: 'answer',
+            fromId: clientId,
+            sdp: msg.sdp,
+          });
+        }
+      } else if (type === 'ice-candidate') {
+        if (joinedRole === 'host') {
+          const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+          const viewer = room.viewers.get(targetId);
+          if (viewer) {
+            safeWsSend(viewer.ws, {
+              type: 'ice-candidate',
+              fromId: clientId,
+              candidate: msg.candidate,
+            });
+          }
+        } else if (room.host) {
+          safeWsSend(room.host.ws, {
+            type: 'ice-candidate',
+            fromId: clientId,
+            candidate: msg.candidate,
+          });
+        }
+      } else if (type === 'host-media-state' && joinedRole === 'host' && room.host) {
+        room.host.videoEnabled = msg.videoEnabled !== false;
+        room.host.audioEnabled = msg.audioEnabled !== false;
+        for (const viewer of room.viewers.values()) {
+          safeWsSend(viewer.ws, {
+            type: 'host-media-state',
+            videoEnabled: room.host.videoEnabled,
+            audioEnabled: room.host.audioEnabled,
+          });
+        }
+      } else if (type === 'reaction') {
+        const emoji = typeof msg.emoji === 'string' ? msg.emoji.slice(0, 8) : '❤️';
+        const senderName = typeof msg.senderName === 'string' ? msg.senderName.slice(0, 40) : '';
+        const payload = { type: 'reaction', emoji, senderName };
+        if (room.host) safeWsSend(room.host.ws, payload);
+        for (const viewer of room.viewers.values()) {
+          safeWsSend(viewer.ws, payload);
+        }
+      } else if (type === 'host-ended' && joinedRole === 'host') {
+        for (const viewer of room.viewers.values()) {
+          safeWsSend(viewer.ws, { type: 'host-ended' });
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (!joinedStreamId || !joinedRole) return;
+      const room = liveRooms.get(joinedStreamId);
+      if (!room) return;
+      if (joinedRole === 'host' && room.host?.clientId === clientId) {
+        room.host = null;
+        for (const viewer of room.viewers.values()) {
+          safeWsSend(viewer.ws, { type: 'host-offline' });
+        }
+      } else if (joinedRole === 'viewer') {
+        room.viewers.delete(clientId);
+        if (room.host) {
+          safeWsSend(room.host.ws, { type: 'viewer-left', viewerId: clientId });
+        }
+      }
+      if (!room.host && room.viewers.size === 0) {
+        liveRooms.delete(joinedStreamId);
+      } else {
+        broadcastLiveRoomState(joinedStreamId);
+      }
+    });
+  });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    const reqPath = (req.url || '').split('?')[0];
+    if (reqPath === '/ws/live') {
+      liveWss.handleUpgrade(req, socket, head, (ws) => {
+        liveWss.emit('connection', ws, req);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`JN CONNECT server listening on http://0.0.0.0:${port}`);
   });
 }

@@ -112,9 +112,11 @@ fun SettingsScreen(
     var currentPw by remember { mutableStateOf("") }
     var newPw by remember { mutableStateOf("") }
     var confirmPw by remember { mutableStateOf("") }
+    var pinForPwCheck by remember { mutableStateOf("") }
     var curPin by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
     var confPin by remember { mutableStateOf("") }
+    var loginPwForPin by remember { mutableStateOf("") }
     var supportCat by remember { mutableStateOf("Wallet & Payments") }
     var supportSub by remember { mutableStateOf("") }
     var supportMsg by remember { mutableStateOf("") }
@@ -136,6 +138,8 @@ fun SettingsScreen(
             ) {
                 IconButton(onClick = {
                     statusMsg = null; errorMsg = null
+                    currentPw = ""; newPw = ""; confirmPw = ""; pinForPwCheck = ""
+                    curPin = ""; newPin = ""; confPin = ""; loginPwForPin = ""
                     if (section == SettingsSection.MENU) onBackToProfile() else section = SettingsSection.MENU
                 }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -180,7 +184,11 @@ fun SettingsScreen(
                             HorizontalDivider(color = Slate200)
                             SettingsNavRow(Icons.Default.Security, "Security Settings", "Verification, login alerts & confirmation") { section = SettingsSection.SECURITY }
                             HorizontalDivider(color = Slate200)
-                            SettingsNavRow(Icons.Default.Pin, "Wallet PIN Settings", if (settings.pinSet) "4-digit PIN active" else "Required for payments") { section = SettingsSection.WALLET_PIN }
+                            SettingsNavRow(
+                                Icons.Default.Pin,
+                                "Wallet PIN Settings",
+                                "${if (settings.pinSet) "4-digit PIN active" else "Required for payments"} · Different from password"
+                            ) { section = SettingsSection.WALLET_PIN }
                             HorizontalDivider(color = Slate200)
                             SettingsNavRow(Icons.Default.Block, "Blocked Users", "${blockedUsers.size} blocked account(s)") { section = SettingsSection.BLOCKED }
                             HorizontalDivider(color = Slate200)
@@ -270,38 +278,79 @@ fun SettingsScreen(
                     item {
                         JnCard {
                             val hasPw = firebaseUser.providerData.any { it.providerId == "password" }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Emerald50,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Login Password must be at least 8 characters and strictly different from your 4-digit Wallet Transfer PIN.",
+                                    color = Emerald700,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
                             if (hasPw) {
                                 OutlinedTextField(
                                     value = currentPw, onValueChange = { currentPw = it },
-                                    label = { Text("Current Password") }, visualTransformation = PasswordVisualTransformation(),
+                                    label = { Text("Current Login Password") }, visualTransformation = PasswordVisualTransformation(),
                                     singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                             }
                             OutlinedTextField(
                                 value = newPw, onValueChange = { newPw = it },
-                                label = { Text("New Password (min 8 chars)") }, visualTransformation = PasswordVisualTransformation(),
+                                label = { Text("New Login Password (min 8 chars)") }, visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             OutlinedTextField(
                                 value = confirmPw, onValueChange = { confirmPw = it },
-                                label = { Text("Confirm Password") }, visualTransformation = PasswordVisualTransformation(),
+                                label = { Text("Confirm Login Password") }, visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
                             )
+                            if (settings.pinSet) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = pinForPwCheck,
+                                    onValueChange = { pinForPwCheck = it.filter(Char::isDigit).take(4) },
+                                    label = { Text("Current 4-Digit Wallet PIN (verifies Password ≠ PIN)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.height(10.dp))
                             JnPrimaryButton(
-                                text = if (busy) "Updating..." else if (hasPw) "Update Password" else "Create Password",
+                                text = if (busy) "Updating..." else if (hasPw) "Update Login Password" else "Create Login Password",
                                 enabled = !busy,
                                 onClick = {
                                     if (newPw != confirmPw) {
                                         errorMsg = "Passwords do not match."
                                         return@JnPrimaryButton
                                     }
+                                    if (settings.pinSet && !Validation.PIN_REGEX.matches(pinForPwCheck)) {
+                                        errorMsg = "Enter your 4-digit Wallet Transfer PIN to confirm your Login Password is different."
+                                        return@JnPrimaryButton
+                                    }
                                     scope.launch {
                                         busy = true; errorMsg = null; statusMsg = null
-                                        runCatching { repository.changeOrCreatePassword(currentPw, newPw) }
-                                            .onSuccess { statusMsg = it; currentPw = ""; newPw = ""; confirmPw = "" }
+                                        runCatching {
+                                            repository.changeOrCreatePassword(
+                                                currentPassword = currentPw,
+                                                newPassword = newPw,
+                                                currentPinCheck = pinForPwCheck.ifBlank { null },
+                                                pinSet = settings.pinSet,
+                                                existingPinHash = settings.pinHash
+                                            )
+                                        }
+                                            .onSuccess {
+                                                statusMsg = it
+                                                currentPw = ""; newPw = ""; confirmPw = ""; pinForPwCheck = ""
+                                            }
                                             .onFailure { errorMsg = it.message }
                                         busy = false
                                     }
@@ -377,25 +426,45 @@ fun SettingsScreen(
                 SettingsSection.WALLET_PIN -> {
                     item {
                         JnCard {
-                            Text(
-                                "PINs are hashed on the backend using salted scrypt and never stored as plain text.",
-                                fontSize = 12.sp,
-                                color = Slate500
-                            )
+                            val hasPw = firebaseUser.providerData.any { it.providerId == "password" }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Emerald50,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Your 4-digit Wallet Transfer PIN must be different from your Login Password. PINs are hashed with salted scrypt and never stored in plain text.",
+                                    color = Emerald700,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.height(10.dp))
                             if (settings.pinSet) {
                                 OutlinedTextField(
                                     value = curPin, onValueChange = { curPin = it.filter(Char::isDigit).take(4) },
-                                    label = { Text("Current 4-Digit PIN") },
+                                    label = { Text("Current 4-Digit Wallet PIN") },
                                     visualTransformation = PasswordVisualTransformation(),
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                     singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                             }
+                            if (hasPw) {
+                                OutlinedTextField(
+                                    value = loginPwForPin,
+                                    onValueChange = { loginPwForPin = it },
+                                    label = { Text("Current Login Password (verifies PIN ≠ Password)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
                             OutlinedTextField(
                                 value = newPin, onValueChange = { newPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("New 4-Digit PIN") },
+                                label = { Text("New 4-Digit Wallet PIN") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
@@ -403,7 +472,7 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             OutlinedTextField(
                                 value = confPin, onValueChange = { confPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("Confirm 4-Digit PIN") },
+                                label = { Text("Confirm 4-Digit Wallet PIN") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
@@ -417,13 +486,26 @@ fun SettingsScreen(
                                         errorMsg = "PINs must match and contain exactly 4 digits."
                                         return@JnPrimaryButton
                                     }
+                                    if (hasPw && loginPwForPin.isBlank()) {
+                                        errorMsg = "Enter your current Login Password to verify your Wallet PIN is different."
+                                        return@JnPrimaryButton
+                                    }
+                                    Validation.validatePinDistinctFromPassword(newPin, loginPwForPin.ifBlank { null })?.let {
+                                        errorMsg = it
+                                        return@JnPrimaryButton
+                                    }
                                     scope.launch {
                                         busy = true; errorMsg = null; statusMsg = null
                                         runCatching {
-                                            repository.setOrChangeWalletPin(settings, newPin, if (settings.pinSet) curPin else null)
+                                            repository.setOrChangeWalletPin(
+                                                settings = settings,
+                                                newPin = newPin,
+                                                currentPin = if (settings.pinSet) curPin else null,
+                                                loginPassword = loginPwForPin.ifBlank { null }
+                                            )
                                         }.onSuccess {
-                                            statusMsg = "Wallet PIN saved securely."
-                                            curPin = ""; newPin = ""; confPin = ""
+                                            statusMsg = "Wallet Transfer PIN saved securely (separate from your Login Password)."
+                                            curPin = ""; newPin = ""; confPin = ""; loginPwForPin = ""
                                         }.onFailure { errorMsg = it.message }
                                         busy = false
                                     }

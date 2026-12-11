@@ -6,32 +6,58 @@ import {
   Heart,
   ImagePlus,
   MessageCircle,
-  Plus,
+  Radio,
   RotateCcw,
   Search,
   Send,
   Trash2,
   Type,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import { SHOWCASE_POSTS, type ShowcasePost } from '../data/showcaseContent';
 import { useViewportVideoController } from '../hooks/useViewportVideoController';
 import { formatRelativeTime } from '../lib/validation';
-import type { MediaType, Post, PublicProfile } from '../types';
+import type {
+  MediaType,
+  Page,
+  Post,
+  PublicProfile,
+  Story,
+  StoryGradient,
+  StoryMediaType,
+  StoryReaction,
+  StoryView,
+} from '../types';
 import { Avatar } from './Avatar';
+import { MediaVideo } from './MediaVideo';
+import { StoriesBar } from './StoriesBar';
 
 interface FeedViewProps {
   currentUser: PublicProfile;
   posts: Post[];
   profiles: PublicProfile[];
+  pages?: Page[];
   followingIds: Set<string>;
   likedPostIds: Set<string>;
+  stories?: Story[];
+  viewedStoryIds?: Set<string>;
   loading: boolean;
   searchQuery?: string;
+  activeLiveCount?: number;
   onClearSearch?: () => void;
   onOpenCompose: (defaultType: MediaType) => void;
+  onOpenLive?: () => void;
+  onOpenPages?: (pageId?: string) => void;
+  onCreateStory?: (input: {
+    mediaType: StoryMediaType;
+    mediaUrl: string;
+    text: string;
+    bgGradient: StoryGradient;
+  }) => Promise<void>;
+  onDeleteStory?: (storyId: string) => Promise<void>;
+  onMarkStoryViewed?: (storyId: string, reaction?: StoryReaction) => Promise<void>;
+  onGetStoryViewers?: (storyId: string) => Promise<StoryView[]>;
+  onSendStoryReply?: (target: PublicProfile, text: string) => Promise<void>;
   onToggleLike: (postId: string) => Promise<void>;
   onOpenComments: (postId: string, authorName: string) => void;
   onDeletePost: (postId: string) => Promise<void>;
@@ -47,12 +73,23 @@ export function FeedView({
   currentUser,
   posts,
   profiles,
+  pages = [],
   followingIds,
   likedPostIds,
+  stories = [],
+  viewedStoryIds = new Set<string>(),
   loading,
   searchQuery = '',
+  activeLiveCount = 0,
   onClearSearch,
   onOpenCompose,
+  onOpenLive,
+  onOpenPages,
+  onCreateStory,
+  onDeleteStory,
+  onMarkStoryViewed,
+  onGetStoryViewers,
+  onSendStoryReply,
   onToggleLike,
   onOpenComments,
   onDeletePost,
@@ -69,6 +106,11 @@ export function FeedView({
   const [showcaseDraft, setShowcaseDraft] = useState('');
   const [mediaErrorIds, setMediaErrorIds] = useState<Record<string, boolean>>({});
   const [retryVersions, setRetryVersions] = useState<Record<string, number>>({});
+  const [lightboxPhoto, setLightboxPhoto] = useState<{
+    url: string;
+    caption: string;
+    authorName: string;
+  } | null>(null);
 
   const effectiveQuery = (searchQuery || mobileSearch).trim().toLowerCase();
 
@@ -77,6 +119,12 @@ export function FeedView({
     profiles.forEach((p) => map.set(p.uid, p));
     return map;
   }, [profiles]);
+
+  const pageMap = useMemo(() => {
+    const map = new Map<string, Page>();
+    pages.forEach((pg) => map.set(pg.id, pg));
+    return map;
+  }, [pages]);
 
   const discoverPeople = useMemo(
     () => profiles.filter((p) => p.uid !== currentUser.uid),
@@ -96,7 +144,7 @@ export function FeedView({
       }
 
       if (effectiveQuery) {
-        const hay = `${post.authorName} ${post.authorHandle} ${post.caption} ${post.category}`.toLowerCase();
+        const hay = `${post.pageName || ''} ${post.pageHandle || ''} ${post.authorName} ${post.authorHandle} ${post.caption} ${post.category}`.toLowerCase();
         if (!hay.includes(effectiveQuery)) return false;
       }
       return true;
@@ -179,14 +227,24 @@ export function FeedView({
           {item.caption}
         </p>
 
-        <div className="bg-slate-100 aspect-[4/3] w-full overflow-hidden">
+        <button
+          type="button"
+          onClick={() =>
+            setLightboxPhoto({
+              url: item.mediaUrl,
+              caption: item.caption,
+              authorName: item.authorName,
+            })
+          }
+          className="block bg-slate-100 aspect-[4/3] w-full overflow-hidden cursor-pointer"
+        >
           <img
             src={item.mediaUrl}
             alt={item.caption}
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover"
           />
-        </div>
+        </button>
 
         <div className="px-4 py-2 flex items-center justify-between text-xs text-slate-500">
           <span className="font-mono-num">{totalLikes} likes</span>
@@ -294,97 +352,63 @@ export function FeedView({
           <button
             type="button"
             onClick={() => onOpenCompose('text')}
-            className="flex-1 min-h-[42px] px-4 rounded-2xl bg-[#F0F2F5] hover:bg-slate-200/75 text-left text-sm text-slate-500 transition-colors cursor-pointer truncate"
+            className="flex-1 min-h-[44px] px-4 rounded-full bg-[#F0F2F5] hover:bg-slate-200/80 text-left text-sm sm:text-[15px] text-slate-500 transition-colors cursor-pointer truncate"
           >
             What&apos;s on your mind, {firstName}?
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1 mt-3 pt-2.5 border-t border-slate-100">
+        <div className="grid grid-cols-4 gap-1 mt-3 pt-2.5 border-t border-slate-100">
           <button
             type="button"
-            onClick={() => onOpenCompose('video')}
-            className="min-h-[42px] rounded-xl hover:bg-slate-100 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+            onClick={() => onOpenLive?.()}
+            className="min-h-[42px] px-1 rounded-xl hover:bg-rose-50/70 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
           >
-            <Film className="w-4 h-4 text-rose-600" />
-            <span>Video Reel</span>
+            <Radio className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{activeLiveCount > 0 ? `Live (${activeLiveCount})` : 'Live'}</span>
           </button>
           <button
             type="button"
             onClick={() => onOpenCompose('photo')}
-            className="min-h-[42px] rounded-xl hover:bg-slate-100 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+            className="min-h-[42px] px-1 rounded-xl hover:bg-slate-100 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
           >
-            <ImagePlus className="w-4 h-4 text-emerald-600" />
+            <ImagePlus className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>Photo</span>
           </button>
           <button
             type="button"
-            onClick={() => onOpenCompose('text')}
-            className="min-h-[42px] rounded-xl hover:bg-slate-100 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+            onClick={() => onOpenCompose('video')}
+            className="min-h-[42px] px-1 rounded-xl hover:bg-slate-100 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
           >
-            <Type className="w-4 h-4 text-slate-700" />
-            <span>Write Post</span>
+            <Film className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span>Reel</span>
           </button>
-        </div>
-      </div>
-
-      {/* FB-Style Stories & Moments Strip */}
-      <div className="bg-white rounded-2xl border border-slate-200/85 p-3 shadow-2xs">
-        <div className="flex gap-2.5 overflow-x-auto no-scrollbar">
-          {/* Create Story / Moment Tile */}
           <button
             type="button"
-            onClick={() => onOpenCompose('photo')}
-            className="w-24 h-36 shrink-0 rounded-2xl border border-slate-200 overflow-hidden bg-slate-50 flex flex-col justify-between text-center group cursor-pointer"
+            onClick={() => onOpenCompose('text')}
+            className="min-h-[42px] px-1 rounded-xl hover:bg-slate-100 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
           >
-            <div className="h-24 w-full bg-slate-200 overflow-hidden relative">
-              {currentUser.avatarUrl ? (
-                <img
-                  src={currentUser.avatarUrl}
-                  alt={currentUser.displayName}
-                  className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                />
-              ) : (
-                <div className="w-full h-full bg-emerald-700 flex items-center justify-center text-white font-display font-bold text-lg">
-                  {firstName.slice(0, 1).toUpperCase()}
-                </div>
-              )}
-            </div>
-            <div className="relative flex-1 flex flex-col items-center justify-end pb-2 px-1 bg-white">
-              <span className="w-7 h-7 rounded-xl bg-emerald-600 text-white border-2 border-white flex items-center justify-center -mt-4 shadow-xs">
-                <Plus className="w-4 h-4" />
-              </span>
-              <span className="text-[11px] font-bold text-slate-900 mt-1 leading-tight">
-                Create Moment
-              </span>
-            </div>
+            <Type className="w-4 h-4 text-slate-700 shrink-0" />
+            <span>Write</span>
           </button>
-
-          {/* Featured Moments */}
-          {SHOWCASE_POSTS.map((item) => (
-            <button
-              key={`story_${item.id}`}
-              type="button"
-              onClick={() => onOpenCompose('photo')}
-              className="w-24 h-36 shrink-0 rounded-2xl overflow-hidden relative bg-slate-900 text-left group cursor-pointer"
-            >
-              <img
-                src={item.mediaUrl}
-                alt={item.authorName}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent" />
-              <div className="absolute top-2 left-2 ring-2 ring-emerald-500 rounded-full">
-                <Avatar src={item.authorAvatar} name={item.authorName} size="xs" />
-              </div>
-              <p className="absolute bottom-2 left-2 right-2 text-[11px] font-semibold text-white leading-tight line-clamp-2">
-                {item.authorName}
-              </p>
-            </button>
-          ))}
         </div>
       </div>
+
+      {/* Facebook-Style 24-Hour Stories Strip */}
+      {onCreateStory && (
+        <StoriesBar
+          currentUser={currentUser}
+          profiles={profiles}
+          stories={stories}
+          viewedStoryIds={viewedStoryIds}
+          onCreateStory={onCreateStory}
+          onDeleteStory={onDeleteStory || (async () => undefined)}
+          onMarkStoryViewed={onMarkStoryViewed || (async () => undefined)}
+          onGetStoryViewers={onGetStoryViewers || (async () => [])}
+          onSendStoryReply={onSendStoryReply || (async () => undefined)}
+          onViewProfile={onViewProfile}
+        />
+      )}
 
       {/* Feed Filter Tabs */}
       <div className="flex items-center gap-1 p-1 bg-white border border-slate-200/85 rounded-2xl overflow-x-auto no-scrollbar shadow-2xs">
@@ -501,12 +525,32 @@ export function FeedView({
           const isLiked = likedPostIds.has(post.id);
           const authorProfile =
             profileMap.get(post.authorUid) || (isMine ? currentUser : undefined);
-          const displayAuthorName = authorProfile?.displayName || post.authorName;
-          const displayAuthorHandle = authorProfile?.handle || post.authorHandle;
-          const displayAuthorAvatar = authorProfile ? authorProfile.avatarUrl : post.authorAvatar;
+          const linkedPage = post.pageId ? pageMap.get(post.pageId) : undefined;
+          const isPagePost = Boolean(post.pageId && (linkedPage || post.pageName));
+          const displayAuthorName = isPagePost
+            ? linkedPage?.name || post.pageName || post.authorName
+            : authorProfile?.displayName || post.authorName;
+          const displayAuthorHandle = isPagePost
+            ? linkedPage?.handle || post.pageHandle || post.authorHandle
+            : authorProfile?.handle || post.authorHandle;
+          const displayAuthorAvatar = isPagePost
+            ? linkedPage
+              ? linkedPage.avatarUrl
+              : post.pageAvatar || post.authorAvatar
+            : authorProfile
+            ? authorProfile.avatarUrl
+            : post.authorAvatar;
           const isFollowing = followingIds.has(post.authorUid);
           const hasMediaError = Boolean(mediaErrorIds[post.id]);
           const retryVersion = retryVersions[post.id] || 0;
+
+          const handleHeaderClick = () => {
+            if (isPagePost && post.pageId && onOpenPages) {
+              onOpenPages(post.pageId);
+            } else if (authorProfile) {
+              onViewProfile(authorProfile);
+            }
+          };
 
           return (
             <article
@@ -517,7 +561,7 @@ export function FeedView({
                 <div className="flex items-center gap-3 min-w-0">
                   <button
                     type="button"
-                    onClick={() => authorProfile && onViewProfile(authorProfile)}
+                    onClick={handleHeaderClick}
                     className="shrink-0 cursor-pointer"
                   >
                     <Avatar src={displayAuthorAvatar} name={displayAuthorName} size="md" />
@@ -526,12 +570,15 @@ export function FeedView({
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         type="button"
-                        onClick={() => authorProfile && onViewProfile(authorProfile)}
+                        onClick={handleHeaderClick}
                         className="text-sm font-bold text-slate-900 hover:underline truncate cursor-pointer text-left"
                       >
                         {displayAuthorName}
                       </button>
-                      {!isMine && authorProfile && (
+                      {isPagePost && (
+                        <span className="text-[11px] font-semibold text-emerald-700">Page</span>
+                      )}
+                      {!isPagePost && !isMine && authorProfile && (
                         <>
                           <span aria-hidden="true" className="text-slate-400">
                             ·
@@ -587,13 +634,19 @@ export function FeedView({
               </div>
 
               {post.caption && (
-                <p className="px-4 pb-3 text-sm sm:text-[15px] text-slate-800 leading-relaxed whitespace-pre-wrap break-words">
+                <p
+                  className={`px-4 pb-3 whitespace-pre-wrap break-words ${
+                    post.mediaType === 'text' && post.caption.length <= 140
+                      ? 'text-[17px] sm:text-lg text-slate-900 leading-snug'
+                      : 'text-sm sm:text-[15px] text-slate-800 leading-relaxed'
+                  }`}
+                >
                   {post.caption}
                 </p>
               )}
 
               {post.mediaType === 'photo' && post.mediaUrl && (
-                <div className="bg-slate-100 w-full max-h-[540px] overflow-hidden">
+                <div className="bg-slate-100 w-full max-h-[560px] overflow-hidden">
                   {hasMediaError ? (
                     <div className="py-12 px-4 text-center space-y-2">
                       <p className="text-xs text-slate-500">Photo could not be displayed.</p>
@@ -613,78 +666,48 @@ export function FeedView({
                       </button>
                     </div>
                   ) : (
-                    <img
-                      key={`${post.id}_img_${retryVersion}`}
-                      src={post.mediaUrl}
-                      alt={post.caption || `Photo by ${displayAuthorName}`}
-                      referrerPolicy="no-referrer"
-                      onError={() =>
-                        setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightboxPhoto({
+                          url: post.mediaUrl,
+                          caption: post.caption,
+                          authorName: displayAuthorName,
+                        })
                       }
-                      className="w-full h-full max-h-[540px] object-cover"
-                    />
+                      className="block w-full bg-slate-100 cursor-pointer"
+                    >
+                      <img
+                        key={`${post.id}_img_${retryVersion}`}
+                        src={post.mediaUrl}
+                        alt={post.caption || `Photo by ${displayAuthorName}`}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
+                        }
+                        className="w-full max-h-[560px] object-contain mx-auto"
+                      />
+                    </button>
                   )}
                 </div>
               )}
 
               {post.mediaType === 'video' && post.mediaUrl && (
-                <div
-                  ref={registerContainer(post.id)}
-                  className="relative bg-black w-full max-h-[540px] overflow-hidden"
-                >
-                  {hasMediaError ? (
-                    <div className="py-12 px-4 text-center space-y-2">
-                      <p className="text-xs text-slate-300">
-                        Video could not load or uses a codec unsupported by this browser.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMediaErrorIds((prev) => ({ ...prev, [post.id]: false }));
-                          setRetryVersions((prev) => ({
-                            ...prev,
-                            [post.id]: (prev[post.id] || 0) + 1,
-                          }));
-                        }}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400 hover:underline cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        Retry video
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <video
-                        key={`${post.id}_vid_${retryVersion}`}
-                        ref={registerVideo(post.id)}
-                        src={post.mediaUrl}
-                        controls
-                        playsInline
-                        loop
-                        preload="metadata"
-                        muted={activeVideoId === post.id ? videoMuted : true}
-                        onPlay={() => handleVideoPlay(post.id)}
-                        onPause={() => handleVideoPause(post.id)}
-                        onVolumeChange={() => handleVideoVolumeChange(post.id)}
-                        onError={() =>
-                          setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
-                        }
-                        className="w-full max-h-[540px] object-contain mx-auto"
-                      />
-                      <button
-                        type="button"
-                        onClick={toggleMute}
-                        aria-label={videoMuted ? 'Unmute video' : 'Mute video'}
-                        className="absolute top-3 right-3 z-10 min-h-[38px] min-w-[38px] rounded-xl bg-black/60 hover:bg-black/80 backdrop-blur-sm text-white flex items-center justify-center cursor-pointer"
-                      >
-                        {videoMuted ? (
-                          <VolumeX className="w-4 h-4" />
-                        ) : (
-                          <Volume2 className="w-4 h-4" />
-                        )}
-                      </button>
-                    </>
-                  )}
+                <div ref={registerContainer(post.id)} className="w-full overflow-hidden">
+                  <MediaVideo
+                    postId={post.id}
+                    src={post.mediaUrl}
+                    videoRefCallback={registerVideo(post.id)}
+                    muted={activeVideoId === post.id ? videoMuted : true}
+                    controls
+                    variant="feed"
+                    isMine={isMine}
+                    onToggleMute={toggleMute}
+                    onPlay={() => handleVideoPlay(post.id)}
+                    onPause={() => handleVideoPause(post.id)}
+                    onVolumeChange={() => handleVideoVolumeChange(post.id)}
+                    onDeletePost={isMine ? () => onDeletePost(post.id) : undefined}
+                  />
                 </div>
               )}
 
@@ -746,6 +769,42 @@ export function FeedView({
 
       {/* Curated Community Showcase */}
       {showShowcase && SHOWCASE_POSTS.map(renderShowcaseCard)}
+
+      {/* Facebook-style Full-Screen Photo Lightbox */}
+      {lightboxPhoto && (
+        <div
+          className="fixed inset-0 z-50 bg-black/92 backdrop-blur-xs flex flex-col justify-between p-4 pb-safe"
+          onClick={() => setLightboxPhoto(null)}
+        >
+          <div className="flex items-center justify-between gap-3 text-white">
+            <p className="text-sm font-bold truncate">{lightboxPhoto.authorName}</p>
+            <button
+              type="button"
+              onClick={() => setLightboxPhoto(null)}
+              aria-label="Close photo"
+              className="min-h-[42px] min-w-[42px] rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div
+            className="flex-1 flex items-center justify-center min-h-0 py-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={lightboxPhoto.url}
+              alt={lightboxPhoto.caption || lightboxPhoto.authorName}
+              referrerPolicy="no-referrer"
+              className="max-w-full max-h-full object-contain rounded-lg"
+            />
+          </div>
+          {lightboxPhoto.caption && (
+            <p className="text-sm text-white/90 text-center max-w-xl mx-auto line-clamp-3 pb-2">
+              {lightboxPhoto.caption}
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -2,7 +2,7 @@ import { auth } from '../firebase';
 import { VALIDATION } from './validation';
 
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i;
-const VIDEO_EXT_REGEX = /\.(mp4|mov|webm|m4v|3gp|3g2|mkv|ogv|mpeg|mpg)$/i;
+const VIDEO_EXT_REGEX = /\.(mp4|mov|webm|m4v|3gp|3g2|mkv|ogv|mpeg|mpg|avi|wmv|flv|ts|mts|m2ts)$/i;
 
 export const MAX_VIDEO_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB
 const MAX_GIF_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
@@ -19,7 +19,7 @@ export function isImageFile(file: File): boolean {
 export function isVideoFile(file: File): boolean {
   const mime = file.type.split(';')[0].trim().toLowerCase();
   if (mime.startsWith('video/')) return true;
-  if (!mime || mime === 'application/octet-stream') {
+  if (!mime || mime === 'application/octet-stream' || mime === 'application/mp4') {
     return VIDEO_EXT_REGEX.test(file.name);
   }
   return false;
@@ -159,9 +159,11 @@ export async function compressImageToDataUrl(
 
 class HttpUploadError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  receivedBytes?: number;
+  constructor(status: number, message: string, receivedBytes?: number) {
     super(message);
     this.status = status;
+    this.receivedBytes = receivedBytes;
   }
 }
 
@@ -169,14 +171,18 @@ function uploadChunkWithXhr(
   url: string,
   chunk: Blob,
   idToken: string,
+  offset: number,
   onChunkProgress: (loadedBytes: number) => void,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<number | undefined> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    xhr.timeout = 45000;
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Firebase-Auth', idToken);
+    xhr.setRequestHeader('X-Chunk-Offset', String(offset));
 
     const onAbort = () => {
       xhr.abort();
@@ -200,17 +206,31 @@ function uploadChunkWithXhr(
       signal?.removeEventListener('abort', onAbort);
       if (xhr.status >= 200 && xhr.status < 300) {
         onChunkProgress(chunk.size);
-        resolve();
+        let receivedBytes: number | undefined;
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { receivedBytes?: number };
+          if (typeof parsed.receivedBytes === 'number') receivedBytes = parsed.receivedBytes;
+        } catch {
+          // Ignore non-JSON ack
+        }
+        resolve(receivedBytes);
       } else {
         let message = `Upload failed (HTTP ${xhr.status}).`;
+        let receivedBytes: number | undefined;
         try {
-          const parsed = JSON.parse(xhr.responseText) as { error?: string };
+          const parsed = JSON.parse(xhr.responseText) as { error?: string; receivedBytes?: number };
           if (parsed.error) message = parsed.error;
+          if (typeof parsed.receivedBytes === 'number') receivedBytes = parsed.receivedBytes;
         } catch {
           // Keep status message
         }
-        reject(new HttpUploadError(xhr.status, message));
+        reject(new HttpUploadError(xhr.status, message, receivedBytes));
       }
+    };
+
+    xhr.ontimeout = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new HttpUploadError(408, 'Upload chunk timed out. Retrying...'));
     };
 
     xhr.onerror = () => {
@@ -225,6 +245,42 @@ function uploadChunkWithXhr(
 
     xhr.send(chunk);
   });
+}
+
+async function uploadChunkWithFetch(
+  url: string,
+  chunk: Blob,
+  idToken: string,
+  offset: number,
+  signal?: AbortSignal
+): Promise<number | undefined> {
+  const resp = await fetch(url, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Firebase-Auth': idToken,
+      'X-Chunk-Offset': String(offset),
+    },
+    body: chunk,
+    signal,
+  });
+
+  if (!resp.ok) {
+    let message = `Upload failed (HTTP ${resp.status}).`;
+    let receivedBytes: number | undefined;
+    try {
+      const parsed = (await resp.json()) as { error?: string; receivedBytes?: number };
+      if (parsed.error) message = parsed.error;
+      if (typeof parsed.receivedBytes === 'number') receivedBytes = parsed.receivedBytes;
+    } catch {
+      // Keep HTTP status fallback
+    }
+    throw new HttpUploadError(resp.status, message, receivedBytes);
+  }
+
+  const okBody = (await resp.json().catch(() => ({}))) as { receivedBytes?: number };
+  return typeof okBody.receivedBytes === 'number' ? okBody.receivedBytes : undefined;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -265,6 +321,7 @@ async function uploadChunkedMediaFile(
 
   let initResp = await fetch('/api/upload/init', {
     method: 'POST',
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       'X-Firebase-Auth': idToken,
@@ -281,6 +338,7 @@ async function uploadChunkedMediaFile(
     idToken = await user.getIdToken(true);
     initResp = await fetch('/api/upload/init', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
         'X-Firebase-Auth': idToken,
@@ -296,39 +354,62 @@ async function uploadChunkedMediaFile(
 
   if (!initResp.ok) {
     const errBody = (await initResp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Could not start ${kind} upload.`);
+    throw new Error(errBody.error || `Could not start ${kind} upload (HTTP ${initResp.status}).`);
   }
 
   const { uploadId, maxChunkBytes } = (await initResp.json()) as {
     uploadId: string;
     maxChunkBytes: number;
   };
-  const chunkSize = maxChunkBytes || 4 * 1024 * 1024;
+  let chunkSize = Math.min(Math.max(maxChunkBytes || 512 * 1024, 128 * 1024), 512 * 1024);
+  let finalizeStarted = false;
 
   try {
-    let uploadedSoFar = 0;
-    for (let offset = 0; offset < file.size; offset += chunkSize) {
+    let offset = 0;
+    let adaptiveShrinks = 0;
+
+    while (offset < file.size) {
       if (signal?.aborted) {
         throw new Error('Upload cancelled.');
       }
+
       const slice = file.slice(offset, Math.min(offset + chunkSize, file.size));
       let chunkDone = false;
+      let shrinkAndRetrySlice = false;
       let lastChunkErr: unknown = null;
 
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
         if (signal?.aborted) throw new Error('Upload cancelled.');
         try {
-          await uploadChunkWithXhr(
-            `/api/upload/chunk/${encodeURIComponent(uploadId)}`,
-            slice,
-            idToken,
-            (chunkLoaded) => {
-              const totalLoaded = Math.min(file.size, uploadedSoFar + chunkLoaded);
-              const pct = Math.min(96, Math.max(3, Math.round((totalLoaded / file.size) * 94) + 2));
-              onProgress?.(pct);
-            },
-            signal
-          );
+          const chunkUrl = `/api/upload/chunk/${encodeURIComponent(uploadId)}`;
+          let serverReceived: number | undefined;
+          try {
+            serverReceived = await uploadChunkWithXhr(
+              chunkUrl,
+              slice,
+              idToken,
+              offset,
+              (chunkLoaded) => {
+                const totalLoaded = Math.min(file.size, offset + chunkLoaded);
+                const pct = Math.min(96, Math.max(3, Math.round((totalLoaded / file.size) * 94) + 2));
+                onProgress?.(pct);
+              },
+              signal
+            );
+          } catch (xhrErr) {
+            if (xhrErr instanceof HttpUploadError && xhrErr.status === 0) {
+              serverReceived = await uploadChunkWithFetch(chunkUrl, slice, idToken, offset, signal);
+              onProgress?.(Math.min(96, Math.max(3, Math.round(((offset + slice.size) / file.size) * 94) + 2)));
+            } else {
+              throw xhrErr;
+            }
+          }
+
+          if (typeof serverReceived === 'number' && serverReceived >= offset) {
+            offset = Math.min(file.size, serverReceived);
+          } else {
+            offset += slice.size;
+          }
           chunkDone = true;
           break;
         } catch (err) {
@@ -337,12 +418,24 @@ async function uploadChunkedMediaFile(
             throw err;
           }
           if (err instanceof HttpUploadError) {
-            if (err.status === 401 && attempt < 2) {
+            if (err.status === 401 && attempt < 3) {
               idToken = await user.getIdToken(true);
               continue;
             }
-            if ((err.status === 0 || err.status >= 500 || err.status === 429) && attempt < 2) {
-              await sleep(700 * (attempt + 1), signal);
+            if (err.status === 409 && typeof err.receivedBytes === 'number' && err.receivedBytes >= 0) {
+              offset = Math.min(file.size, err.receivedBytes);
+              shrinkAndRetrySlice = true;
+              break;
+            }
+            if ((err.status === 413 || err.status === 408 || err.status === 0) && chunkSize > 128 * 1024 && adaptiveShrinks < 4) {
+              chunkSize = Math.max(128 * 1024, Math.floor(chunkSize / 2));
+              adaptiveShrinks += 1;
+              shrinkAndRetrySlice = true;
+              await sleep(350, signal);
+              break;
+            }
+            if ((err.status === 0 || err.status === 408 || err.status >= 500 || err.status === 429) && attempt < 3) {
+              await sleep(650 * (attempt + 1), signal);
               continue;
             }
           }
@@ -350,14 +443,20 @@ async function uploadChunkedMediaFile(
         }
       }
 
+      if (shrinkAndRetrySlice) {
+        continue;
+      }
       if (!chunkDone) {
         throw lastChunkErr instanceof Error ? lastChunkErr : new Error('Failed to upload media chunk.');
       }
-      uploadedSoFar += slice.size;
     }
+
+    finalizeStarted = true;
+    onProgress?.(97);
 
     let completeResp = await fetch(`/api/upload/complete/${encodeURIComponent(uploadId)}`, {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'X-Firebase-Auth': idToken,
       },
@@ -368,6 +467,7 @@ async function uploadChunkedMediaFile(
       idToken = await user.getIdToken(true);
       completeResp = await fetch(`/api/upload/complete/${encodeURIComponent(uploadId)}`, {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'X-Firebase-Auth': idToken,
         },
@@ -375,18 +475,69 @@ async function uploadChunkedMediaFile(
       });
     }
 
-    if (!completeResp.ok) {
+    if (!completeResp.ok && completeResp.status !== 202) {
       const errBody = (await completeResp.json().catch(() => ({}))) as { error?: string };
       throw new Error(errBody.error || `Failed to finalize uploaded ${kind}.`);
     }
 
-    const result = (await completeResp.json()) as { url: string };
+    let result = (await completeResp.json().catch(() => ({}))) as {
+      url?: string;
+      processing?: boolean;
+      status?: string;
+      error?: string;
+    };
+
+    // If video transcoding exceeds 8s, poll status until complete (avoids 60s reverse-proxy timeout)
+    if (completeResp.status === 202 || result.processing || !result.url) {
+      for (let poll = 0; poll < 160; poll += 1) {
+        await sleep(1500, signal);
+        onProgress?.(poll % 2 === 0 ? 98 : 99);
+
+        let statusResp = await fetch(`/api/upload/status/${encodeURIComponent(uploadId)}`, {
+          method: 'GET',
+          credentials: 'include',
+          headers: { 'X-Firebase-Auth': idToken },
+          signal,
+        });
+
+        if (statusResp.status === 401) {
+          idToken = await user.getIdToken(true);
+          statusResp = await fetch(`/api/upload/status/${encodeURIComponent(uploadId)}`, {
+            method: 'GET',
+            credentials: 'include',
+            headers: { 'X-Firebase-Auth': idToken },
+            signal,
+          });
+        }
+
+        const statusBody = (await statusResp.json().catch(() => ({}))) as {
+          processing?: boolean;
+          status?: string;
+          url?: string;
+          error?: string;
+        };
+
+        if (statusResp.status === 200 && statusBody.url) {
+          result = statusBody;
+          break;
+        }
+        if (statusResp.status !== 202) {
+          throw new Error(statusBody.error || `Failed to optimize uploaded ${kind}.`);
+        }
+      }
+    }
+
+    if (!result.url) {
+      throw new Error(`Video processing took too long. Please try a shorter clip.`);
+    }
+
     onProgress?.(100);
     return result.url;
   } catch (err) {
-    if (signal?.aborted || (err instanceof Error && err.message.includes('cancelled'))) {
+    if (!finalizeStarted) {
       void fetch(`/api/upload/abort/${encodeURIComponent(uploadId)}`, {
         method: 'DELETE',
+        credentials: 'include',
         headers: { 'X-Firebase-Auth': idToken },
       }).catch(() => undefined);
     }
@@ -395,8 +546,8 @@ async function uploadChunkedMediaFile(
 }
 
 /**
- * Uploads a video file in 4 MB chunks with live progress callbacks and automatic chunk retry,
- * supporting mobile gallery formats up to 100 MB.
+ * Uploads a video file in resilient 512 KB chunks with live progress callbacks, adaptive chunk sizing,
+ * automatic chunk retry, and async transcode polling for mobile gallery formats up to 100 MB.
  */
 export async function uploadVideoFile(
   file: File,
@@ -404,7 +555,7 @@ export async function uploadVideoFile(
   signal?: AbortSignal
 ): Promise<string> {
   if (!isVideoFile(file)) {
-    throw new Error('Supported video formats: MP4, MOV, WebM, M4V, 3GP, or MKV.');
+    throw new Error('Supported video formats: MP4, MOV, WebM, M4V, 3GP, MKV, or AVI.');
   }
   if (file.size === 0) {
     throw new Error('The selected video file is empty.');
@@ -415,24 +566,57 @@ export async function uploadVideoFile(
   return uploadChunkedMediaFile(file, 'video', onProgress, signal);
 }
 
-export async function deleteUploadedMedia(mediaUrl: string, postId: string): Promise<void> {
-  if (!mediaUrl.startsWith('/api/media/') || !postId) return;
+/**
+ * Compresses standard photos to fast inline data URLs and falls back to chunked server upload
+ * for HEIC/high-res photos that cannot be compressed cleanly in-browser.
+ */
+export async function preparePhotoForPost(
+  file: File,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  if (!isImageFile(file)) {
+    throw new Error('Please choose a valid photo (JPEG, PNG, WebP, HEIC, or GIF) from your gallery.');
+  }
+  if (file.size === 0) {
+    throw new Error('The selected photo file appears to be empty.');
+  }
+  try {
+    return await compressImageToDataUrl(file, 1080, 420000, onProgress, signal);
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.message.includes('cancelled'))) {
+      throw err;
+    }
+    if (file.size <= MAX_GIF_UPLOAD_BYTES && auth.currentUser) {
+      return uploadChunkedMediaFile(file, 'image', onProgress, signal);
+    }
+    throw err;
+  }
+}
+
+export async function deleteUploadedMedia(
+  mediaUrl: string,
+  ownerId: string,
+  ownerType: 'post' | 'story' = 'post'
+): Promise<void> {
+  if (!mediaUrl.startsWith('/api/media/') || !ownerId) return;
   const filename = mediaUrl.slice('/api/media/'.length).split('?')[0];
   if (!filename || filename.includes('/')) return;
   const user = auth.currentUser;
   if (!user) return;
   try {
     const idToken = await user.getIdToken();
+    const paramName = ownerType === 'story' ? 'storyId' : 'postId';
     await fetch(
-      `/api/media/${encodeURIComponent(filename)}?postId=${encodeURIComponent(postId)}`,
+      `/api/media/${encodeURIComponent(filename)}?${paramName}=${encodeURIComponent(ownerId)}`,
       {
         method: 'DELETE',
         headers: {
-          'X-Firebase-Auth': `Bearer ${idToken}`,
+          'X-Firebase-Auth': idToken,
         },
       }
     );
   } catch {
-    // Best-effort file cleanup; post deletion continues
+    // Best-effort file cleanup; deletion continues
   }
 }

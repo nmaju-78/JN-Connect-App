@@ -103,24 +103,37 @@ export const CABLE_PACKAGES: CablePackageOption[] = [
   { id: 'startimes_super', provider: 'StarTimes', name: 'StarTimes Super', price: 9000, vtpassVariation: 'super' },
 ];
 
-export const NIGERIAN_BANKS = [
-  'Access Bank',
-  'GTBank (Guaranty Trust)',
-  'Zenith Bank',
-  'First Bank of Nigeria',
-  'UBA (United Bank for Africa)',
-  'Kuda Microfinance Bank',
-  'Moniepoint MFB',
-  'OPay Digital Services',
-] as const;
+export interface NigerianBankOption {
+  name: string;
+  code: string;
+}
 
-export const NIGERIAN_BANK_CODES: Record<(typeof NIGERIAN_BANKS)[number], string> = {
-  'Access Bank': '044',
-  'GTBank (Guaranty Trust)': '058',
-  'Zenith Bank': '057',
-  'First Bank of Nigeria': '011',
-  'UBA (United Bank for Africa)': '033',
-  'Kuda Microfinance Bank': '50211',
-  'Moniepoint MFB': '50515',
-  'OPay Digital Services': '999992',
-};
+export const NIGERIAN_BANK_OPTIONS: NigerianBankOption[] = [
+  { name: 'Access Bank', code: '044' },
+  { name: 'GTBank (Guaranty Trust)', code: '058' },
+  { name: 'Zenith Bank', code: '057' },
+  { name: 'First Bank of Nigeria', code: '011' },
+  { name: 'UBA (United Bank for Africa)', code: '033' },
+  { name: 'OPay Digital Services', code: '999992' },
+  { name: 'PalmPay', code: '999991' },
+  { name: 'Moniepoint MFB', code: '50515' },
+  { name: 'Kuda Microfinance Bank', code: '50211' },
+  { name: 'Fidelity Bank', code: '070' },
+  { name: 'First City Monument Bank (FCMB)', code: '214' },
+  { name: 'Polaris Bank', code: '076' },
+  { name: 'Stanbic IBTC Bank', code: '221' },
+  { name: 'Sterling Bank', code: '232' },
+  { name: 'Union Bank of Nigeria', code: '032' },
+  { name: 'Unity Bank', code: '215' },
+  { name: 'Wema Bank', code: '035' },
+  { name: 'Providus Bank', code: '101' },
+  { name: 'Ecobank Nigeria', code: '050' },
+  { name: 'Keystone Bank', code: '082' },
+  { name: 'Jaiz Bank', code: '301' },
+];
+
+export const NIGERIAN_BANKS = NIGERIAN_BANK_OPTIONS.map((b) => b.name);
+
+export const NIGERIAN_BANK_CODES: Record<string, string> = Object.fromEntries(
+  NIGERIAN_BANK_OPTIONS.map((b) => [b.name, b.code])
+);

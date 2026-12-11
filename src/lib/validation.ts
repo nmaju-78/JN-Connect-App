@@ -27,7 +27,46 @@ export const VALIDATION = {
   TX_NOTE_MAX: 200,
   TX_AMOUNT_MAX: 1000000,
   WALLET_BALANCE_MAX: 50000000,
+  LIVE_MIN_FOLLOWERS: 2000,
+  LIVE_MIN_ACCOUNT_MONTHS: 7,
+  LIVE_MIN_ACCOUNT_DAYS: 210,
+  LIVE_TITLE_MIN: 3,
+  LIVE_TITLE_MAX: 120,
+  LIVE_COMMENT_MAX: 400,
+  PAGE_NAME_MIN: 2,
+  PAGE_NAME_MAX: 60,
+  PAGE_WEBSITE_MAX: 160,
+  STORY_TEXT_MAX: 280,
+  STORY_DURATION_MS: 24 * 60 * 60 * 1000,
 } as const;
+
+export const STORY_GRADIENTS = [
+  { id: 'emerald', label: 'Emerald', bgClass: 'from-emerald-600 via-emerald-700 to-teal-900' },
+  { id: 'slate', label: 'Midnight', bgClass: 'from-slate-800 via-slate-900 to-zinc-950' },
+  { id: 'sunset', label: 'Sunset', bgClass: 'from-amber-500 via-orange-600 to-rose-700' },
+  { id: 'indigo', label: 'Royal', bgClass: 'from-indigo-600 via-violet-700 to-purple-900' },
+  { id: 'rose', label: 'Crimson', bgClass: 'from-rose-500 via-pink-600 to-fuchsia-900' },
+] as const;
+
+export const STORY_REACTIONS = ['❤️', '🔥', '👏', '😂', '😮'] as const;
+
+export const PAGE_CATEGORIES = [
+  'Business & Brand',
+  'Creator & Public Figure',
+  'Community',
+  'Media & Entertainment',
+  'Local Shop',
+  'Nonprofit',
+] as const;
+
+export const LIVE_TOPICS = [
+  'General',
+  'Music & Culture',
+  'Business & Tech',
+  'Faith & Community',
+  'Sports & Gaming',
+  'Q&A',
+] as const;
 
 export const RELATIONSHIP_OPTIONS = [
   '',
@@ -75,6 +114,85 @@ export function validatePassword(password: string): string | null {
     return 'Password must include at least one letter and one number.';
   }
   return null;
+}
+
+export function validatePinDistinctFromPassword(pin: string, loginPassword?: string): string | null {
+  if (!VALIDATION.PIN_PATTERN.test(pin)) {
+    return 'Wallet PIN must be exactly 4 numeric digits.';
+  }
+  if (!loginPassword) return null;
+  const trimmedPw = loginPassword.trim();
+  const pwDigits = trimmedPw.replace(/\D/g, '');
+  if (trimmedPw === pin || pwDigits === pin) {
+    return 'Wallet Transfer PIN must be different from your Login Password (cannot reuse your password digits).';
+  }
+  return null;
+}
+
+export function validatePasswordDistinctFromPin(password: string, walletPin?: string): string | null {
+  const passErr = validatePassword(password);
+  if (passErr) return passErr;
+  if (!walletPin || !VALIDATION.PIN_PATTERN.test(walletPin)) return null;
+  const trimmedPw = password.trim();
+  const pwDigits = trimmedPw.replace(/\D/g, '');
+  if (trimmedPw === walletPin || pwDigits === walletPin) {
+    return 'Login Password must be different from your 4-digit Wallet Transfer PIN (cannot reuse your PIN digits).';
+  }
+  return null;
+}
+
+export interface LiveEligibilityInfo {
+  isEligible: boolean;
+  eligibleByFollowers: boolean;
+  eligibleByAge: boolean;
+  followersCount: number;
+  followersRemaining: number;
+  followersPercent: number;
+  accountAgeDays: number;
+  daysRemaining: number;
+  agePercent: number;
+}
+
+export function getLiveEligibility(
+  followersCountRaw: number | undefined,
+  createdAt: { toDate?: () => Date; seconds?: number } | Date | string | null | undefined
+): LiveEligibilityInfo {
+  const followersCount = Math.max(0, Math.floor(followersCountRaw || 0));
+  const minFollowers = VALIDATION.LIVE_MIN_FOLLOWERS;
+  const minDays = VALIDATION.LIVE_MIN_ACCOUNT_DAYS;
+
+  let createdMs: number | null = null;
+  if (createdAt instanceof Date) {
+    createdMs = createdAt.getTime();
+  } else if (typeof createdAt === 'string') {
+    const parsed = Date.parse(createdAt);
+    createdMs = Number.isFinite(parsed) ? parsed : null;
+  } else if (createdAt && typeof createdAt === 'object') {
+    if (typeof createdAt.toDate === 'function') {
+      createdMs = createdAt.toDate().getTime();
+    } else if (typeof createdAt.seconds === 'number') {
+      createdMs = createdAt.seconds * 1000;
+    }
+  }
+
+  const accountAgeDays =
+    createdMs !== null && Number.isFinite(createdMs)
+      ? Math.max(0, Math.floor((Date.now() - createdMs) / 86_400_000))
+      : 0;
+
+  const eligibleByFollowers = followersCount >= minFollowers;
+  const eligibleByAge = accountAgeDays >= minDays;
+  return {
+    isEligible: eligibleByFollowers || eligibleByAge,
+    eligibleByFollowers,
+    eligibleByAge,
+    followersCount,
+    followersRemaining: Math.max(0, minFollowers - followersCount),
+    followersPercent: Math.min(100, Math.round((followersCount / minFollowers) * 100)),
+    accountAgeDays,
+    daysRemaining: Math.max(0, minDays - accountAgeDays),
+    agePercent: Math.min(100, Math.round((accountAgeDays / minDays) * 100)),
+  };
 }
 
 export function formatToE164(dialCode: string, rawLocalPhone: string): string | null {
@@ -171,6 +289,26 @@ export function validateDisplayName(name: string): string | null {
   const trimmed = name.trim();
   if (trimmed.length < VALIDATION.DISPLAY_NAME_MIN || trimmed.length > VALIDATION.DISPLAY_NAME_MAX) {
     return `Full name must be ${VALIDATION.DISPLAY_NAME_MIN}–${VALIDATION.DISPLAY_NAME_MAX} characters.`;
+  }
+  return null;
+}
+
+export function validatePageName(name: string): string | null {
+  const trimmed = name.trim();
+  if (trimmed.length < VALIDATION.PAGE_NAME_MIN || trimmed.length > VALIDATION.PAGE_NAME_MAX) {
+    return `Page name must be ${VALIDATION.PAGE_NAME_MIN}–${VALIDATION.PAGE_NAME_MAX} characters.`;
+  }
+  return null;
+}
+
+export function validateWebsite(rawUrl: string): string | null {
+  const clean = rawUrl.trim();
+  if (!clean) return null;
+  if (clean.length > VALIDATION.PAGE_WEBSITE_MAX) {
+    return `Website URL must be ${VALIDATION.PAGE_WEBSITE_MAX} characters or fewer.`;
+  }
+  if (!/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(clean)) {
+    return 'Website must start with https:// or http:// (or leave blank).';
   }
   return null;
 }

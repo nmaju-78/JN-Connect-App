@@ -3,6 +3,7 @@ package com.jnconnect.app.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,11 +31,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Settings
@@ -49,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,10 +69,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.Post
 import com.jnconnect.app.model.PrivacyLevel
 import com.jnconnect.app.model.PublicProfile
@@ -76,11 +82,11 @@ import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnPrimaryButton
 import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.ui.components.rememberImageModel
-import com.jnconnect.app.ui.theme.Emerald50
 import com.jnconnect.app.ui.theme.Emerald600
 import com.jnconnect.app.ui.theme.Emerald700
 import com.jnconnect.app.ui.theme.Rose600
 import com.jnconnect.app.ui.theme.Slate100
+import com.jnconnect.app.ui.theme.Slate200
 import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate700
 import com.jnconnect.app.ui.theme.Slate900
@@ -95,15 +101,17 @@ fun ProfileScreen(
     currentUser: PublicProfile,
     targetProfile: PublicProfile,
     posts: List<Post>,
+    pages: List<Page> = emptyList(),
     isFollowing: Boolean,
-    walletBalance: Double,
     soundOn: Boolean,
     onToggleSound: () -> Unit,
     repository: JnRepository,
     openEditorInitially: Boolean = false,
+    openCreatePageInitially: Boolean = false,
+    onConsumeOpenCreatePage: () -> Unit = {},
     onBack: (() -> Unit)? = null,
     onOpenSettings: () -> Unit,
-    onOpenWallet: () -> Unit,
+    onOpenPage: (String) -> Unit = {},
     onToggleFollow: (PublicProfile) -> Unit,
     onOpenChat: (PublicProfile) -> Unit,
     onOpenSendMoney: (PublicProfile) -> Unit,
@@ -113,7 +121,17 @@ fun ProfileScreen(
     val userPosts = remember(posts, targetProfile.uid) {
         posts.filter { it.authorUid == targetProfile.uid }
     }
+    val profilePages = remember(pages, targetProfile.uid) {
+        pages.filter { it.ownerUid == targetProfile.uid }
+    }
     var editorOpen by remember(openEditorInitially) { mutableStateOf(openEditorInitially) }
+    var createPageOpen by remember { mutableStateOf(openCreatePageInitially && isMe) }
+    LaunchedEffect(openCreatePageInitially, isMe) {
+        if (openCreatePageInitially && isMe) {
+            createPageOpen = true
+            onConsumeOpenCreatePage()
+        }
+    }
     val listState = rememberLazyListState()
 
     val activeVideoPostId by remember(userPosts) {
@@ -237,22 +255,14 @@ fun ProfileScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Edit Profile", fontSize = 12.sp)
                         }
-                        Surface(
+                        OutlinedButton(
+                            onClick = { createPageOpen = true },
                             shape = RoundedCornerShape(14.dp),
-                            color = Emerald50,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { onOpenWallet() }
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Emerald700, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(Validation.formatCurrency(walletBalance), color = Emerald700, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            }
+                            Icon(Icons.Default.Flag, contentDescription = null, tint = Emerald700, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Create Page", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
                         }
                     }
                 } else {
@@ -312,26 +322,120 @@ fun ProfileScreen(
             }
         }
 
+        // Pages managed from Profile
+        item(key = "profile_pages_section") {
+            JnCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Pages (${profilePages.size})",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = Slate900
+                    )
+                    if (isMe) {
+                        TextButton(onClick = { createPageOpen = true }) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = Emerald700, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Create Page", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                        }
+                    }
+                }
+                if (profilePages.isEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (isMe) {
+                            "Launch a public Page from your Profile for your brand, shop, or community."
+                        } else {
+                            "No public Pages created yet."
+                        },
+                        fontSize = 12.sp,
+                        color = Slate500
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        profilePages.forEach { pg ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Slate100,
+                                border = BorderStroke(1.dp, Slate200),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenPage(pg.id) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    UserAvatar(avatarUrl = pg.avatarUrl, name = pg.name, size = 40.dp)
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = pg.name,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = Slate900,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "@${pg.handle} · ${pg.followersCount} followers",
+                                            fontSize = 11.sp,
+                                            color = Slate500,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isMe) "Manage" else "Open",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Emerald700
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Text("Posts (${userPosts.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Slate900)
         }
         items(userPosts, key = { it.id }) { post ->
             JnCard {
-                Text(post.caption, fontSize = 13.sp, color = Slate900)
+                if (post.caption.isNotBlank()) {
+                    val isShortStatus = post.mediaType == "text" && post.caption.length <= 140
+                    Text(
+                        text = post.caption,
+                        fontSize = if (isShortStatus) 16.sp else 13.sp,
+                        lineHeight = if (isShortStatus) 22.sp else 19.sp,
+                        color = Slate900
+                    )
+                }
                 if (post.mediaType == "photo" && post.mediaUrl.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(8.dp))
+                    if (post.caption.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                     AsyncImage(
                         model = rememberImageModel(post.mediaUrl),
                         contentDescription = post.caption,
-                        contentScale = ContentScale.Crop,
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 10f)
+                            .heightIn(max = 400.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(Slate100)
                     )
                 } else if (post.mediaType == "video" && post.mediaUrl.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(8.dp))
+                    if (post.caption.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                     VisibilityVideoPlayer(
                         mediaUrl = post.mediaUrl,
                         isActive = activeVideoPostId == post.id,
@@ -342,13 +446,13 @@ fun ProfileScreen(
                             .aspectRatio(4f / 5f)
                             .clip(RoundedCornerShape(14.dp))
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "${post.likesCount} likes · ${post.commentsCount} comments",
-                        fontSize = 11.sp,
-                        color = Slate500
-                    )
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "${post.likesCount} likes · ${post.commentsCount} comments",
+                    fontSize = 11.sp,
+                    color = Slate500
+                )
             }
         }
     }
@@ -358,6 +462,16 @@ fun ProfileScreen(
             profile = currentUser,
             repository = repository,
             onDismiss = { editorOpen = false }
+        )
+    }
+
+    if (createPageOpen && isMe) {
+        PageEditorBottomSheet(
+            currentUser = currentUser,
+            initialPage = null,
+            repository = repository,
+            onDismiss = { createPageOpen = false },
+            onSaved = { createPageOpen = false }
         )
     }
 }

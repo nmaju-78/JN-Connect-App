@@ -130,7 +130,11 @@ fun VisibilityVideoPlayer(
 
                 override fun onPlayerError(error: PlaybackException) {
                     isBuffering = false
-                    playerError = "Video unavailable or format not supported on this device."
+                    playerError = if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+                        "This video is no longer available on the server. Tap to retry."
+                    } else {
+                        "Video format could not be played on this device. Tap to retry."
+                    }
                 }
             }
             exoPlayer.addListener(listener)

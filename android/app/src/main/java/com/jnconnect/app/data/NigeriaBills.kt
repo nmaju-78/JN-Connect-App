@@ -27,6 +27,11 @@ data class CablePackageOption(
     val price: Double
 )
 
+data class NigerianBankOption(
+    val name: String,
+    val code: String
+)
+
 object NigeriaBills {
     val TELECOM_NETWORKS = listOf(
         TelecomNetworkInfo("MTN", "MTN Nigeria"),
@@ -85,14 +90,29 @@ object NigeriaBills {
         CablePackageOption("startimes_super", "StarTimes", "StarTimes Super", 9000.0)
     )
 
-    val NIGERIAN_BANKS = listOf(
-        "Access Bank",
-        "GTBank (Guaranty Trust)",
-        "Zenith Bank",
-        "First Bank of Nigeria",
-        "UBA (United Bank for Africa)",
-        "Kuda Microfinance Bank",
-        "Moniepoint MFB",
-        "OPay Digital Services"
+    val NIGERIAN_BANK_OPTIONS = listOf(
+        NigerianBankOption("Access Bank", "044"),
+        NigerianBankOption("GTBank (Guaranty Trust)", "058"),
+        NigerianBankOption("Zenith Bank", "057"),
+        NigerianBankOption("First Bank of Nigeria", "011"),
+        NigerianBankOption("UBA (United Bank for Africa)", "033"),
+        NigerianBankOption("OPay Digital Services", "999992"),
+        NigerianBankOption("PalmPay", "999991"),
+        NigerianBankOption("Moniepoint MFB", "50515"),
+        NigerianBankOption("Kuda Microfinance Bank", "50211"),
+        NigerianBankOption("Fidelity Bank", "070"),
+        NigerianBankOption("First City Monument Bank (FCMB)", "214"),
+        NigerianBankOption("Polaris Bank", "076"),
+        NigerianBankOption("Stanbic IBTC Bank", "221"),
+        NigerianBankOption("Sterling Bank", "232"),
+        NigerianBankOption("Union Bank of Nigeria", "032"),
+        NigerianBankOption("Unity Bank", "215"),
+        NigerianBankOption("Wema Bank", "035"),
+        NigerianBankOption("Providus Bank", "101"),
+        NigerianBankOption("Ecobank Nigeria", "050"),
+        NigerianBankOption("Keystone Bank", "082"),
+        NigerianBankOption("Jaiz Bank", "301")
     )
+
+    val NIGERIAN_BANKS = NIGERIAN_BANK_OPTIONS.map { it.name }
 }

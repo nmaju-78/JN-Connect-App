@@ -665,7 +665,7 @@ fun AuthPortalScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Use at least 8 characters with both letters and numbers.",
+                        text = "Use at least 8 characters with letters and numbers. Must differ from your 4-digit Wallet PIN.",
                         fontSize = 11.sp,
                         color = Slate500
                     )
@@ -735,7 +735,12 @@ fun AuthPortalScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Your Login Password signs you in; your 4-digit Wallet Transfer PIN in Settings stays separate.",
+                        fontSize = 11.sp,
+                        color = Slate500
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     JnPrimaryButton(
                         text = if (authBusy) "Logging In..." else "Log In",
                         enabled = !busy,

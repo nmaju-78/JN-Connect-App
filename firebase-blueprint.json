@@ -173,6 +173,10 @@
         "mediaUrl": { "type": "string", "maxLength": 600000 },
         "caption": { "type": "string", "minLength": 0, "maxLength": 2000 },
         "category": { "type": "string", "enum": ["Moment", "Reel", "Update"] },
+        "pageId": { "type": "string", "maxLength": 128 },
+        "pageName": { "type": "string", "maxLength": 60 },
+        "pageHandle": { "type": "string", "maxLength": 24 },
+        "pageAvatar": { "type": "string", "maxLength": 400000 },
         "likesCount": { "type": "number" },
         "commentsCount": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -349,6 +353,210 @@
         "status",
         "createdAt"
       ]
+    },
+    "LiveStream": {
+      "title": "LiveStream",
+      "description": "Live creator broadcast gated to accounts with 2,000+ followers/friends or at least 7 months (210 days) account age.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "hostHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "hostAvatar": { "type": "string", "maxLength": 400000 },
+        "hostFollowersCount": { "type": "number" },
+        "title": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "topic": {
+          "type": "string",
+          "enum": ["General", "Music & Culture", "Business & Tech", "Faith & Community", "Sports & Gaming", "Q&A"]
+        },
+        "status": { "type": "string", "enum": ["live", "ended"] },
+        "viewerCount": { "type": "number" },
+        "likesCount": { "type": "number" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "hostUid",
+        "hostName",
+        "hostHandle",
+        "hostAvatar",
+        "hostFollowersCount",
+        "title",
+        "topic",
+        "status",
+        "viewerCount",
+        "likesCount",
+        "startedAt",
+        "updatedAt"
+      ]
+    },
+    "LiveComment": {
+      "title": "LiveComment",
+      "description": "Real-time chat message or Naira gift notice inside a live broadcast.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "streamId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "authorAvatar": { "type": "string", "maxLength": 400000 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "kind": { "type": "string", "enum": ["chat", "tip"] },
+        "tipAmount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "streamId",
+        "authorUid",
+        "authorName",
+        "authorHandle",
+        "authorAvatar",
+        "text",
+        "kind",
+        "tipAmount",
+        "createdAt"
+      ]
+    },
+    "LiveViewer": {
+      "title": "LiveViewer",
+      "description": "Active viewer presence marker inside a live broadcast.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "streamId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "avatarUrl": { "type": "string", "maxLength": 400000 },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "streamId", "displayName", "handle", "avatarUrl", "joinedAt"]
+    },
+    "PageHandleReservation": {
+      "title": "PageHandleReservation",
+      "description": "Unique lowercase @handle reservation for creator and business Pages.",
+      "type": "object",
+      "properties": {
+        "handle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "pageId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["handle", "pageId", "ownerUid", "createdAt"]
+    },
+    "Page": {
+      "title": "Page",
+      "description": "Public creator, business, community, or brand Page created and managed by a user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Business & Brand",
+            "Creator & Public Figure",
+            "Community",
+            "Media & Entertainment",
+            "Local Shop",
+            "Nonprofit"
+          ]
+        },
+        "bio": { "type": "string", "maxLength": 240 },
+        "avatarUrl": { "type": "string", "maxLength": 400000 },
+        "coverUrl": { "type": "string", "maxLength": 480000 },
+        "location": { "type": "string", "maxLength": 60 },
+        "website": { "type": "string", "maxLength": 160 },
+        "isPublic": { "type": "boolean" },
+        "followersCount": { "type": "number" },
+        "postsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "name",
+        "handle",
+        "category",
+        "bio",
+        "avatarUrl",
+        "coverUrl",
+        "location",
+        "website",
+        "isPublic",
+        "followersCount",
+        "postsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PageFollow": {
+      "title": "PageFollow",
+      "description": "Follow relationship between a user and a public Page.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "followerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pageId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "followerUid", "pageId", "createdAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "Ephemeral 24-hour photo, video, or text-card story displayed at the top of the feed.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "authorAvatar": { "type": "string", "maxLength": 400000 },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "mediaType": { "type": "string", "enum": ["photo", "video", "text"] },
+        "mediaUrl": { "type": "string", "maxLength": 600000 },
+        "text": { "type": "string", "minLength": 0, "maxLength": 280 },
+        "bgGradient": { "type": "string", "enum": ["emerald", "slate", "sunset", "indigo", "rose"] },
+        "viewsCount": { "type": "number" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "authorUid",
+        "authorName",
+        "authorHandle",
+        "authorAvatar",
+        "visibility",
+        "mediaType",
+        "mediaUrl",
+        "text",
+        "bgGradient",
+        "viewsCount",
+        "expiresAt",
+        "createdAt"
+      ]
+    },
+    "StoryView": {
+      "title": "StoryView",
+      "description": "Per-viewer read and quick emoji reaction marker for a 24-hour story.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "viewerName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "viewerHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
+        "viewerAvatar": { "type": "string", "maxLength": 400000 },
+        "reaction": { "type": "string", "enum": ["", "❤️", "🔥", "👏", "😂", "😮"] },
+        "viewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "storyId", "viewerName", "viewerHandle", "viewerAvatar", "reaction", "viewedAt"]
     }
   },
   "firestore": {
@@ -411,6 +619,38 @@
     "/walletTransactions/{txId}": {
       "schema": { "$ref": "#/entities/WalletTransaction" },
       "description": "Immutable financial transaction ledger entries."
+    },
+    "/liveStreams/{streamId}": {
+      "schema": { "$ref": "#/entities/LiveStream" },
+      "description": "Live video broadcasts hosted by creators with 2,000+ followers/friends or 7+ months account age."
+    },
+    "/liveStreams/{streamId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/LiveComment" },
+      "description": "Real-time live stream chat comments and gift notices."
+    },
+    "/liveStreams/{streamId}/viewers/{userId}": {
+      "schema": { "$ref": "#/entities/LiveViewer" },
+      "description": "Active viewer presence markers inside a live broadcast."
+    },
+    "/pageHandles/{handle}": {
+      "schema": { "$ref": "#/entities/PageHandleReservation" },
+      "description": "Unique lowercase handle reservation records for public Pages."
+    },
+    "/pages/{pageId}": {
+      "schema": { "$ref": "#/entities/Page" },
+      "description": "Public creator, business, and community Pages managed by authenticated owners."
+    },
+    "/pageFollows/{followId}": {
+      "schema": { "$ref": "#/entities/PageFollow" },
+      "description": "User follow markers linked to public Pages."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/Story" },
+      "description": "24-hour ephemeral photo, video, and text stories shared at the top of Feed."
+    },
+    "/stories/{storyId}/views/{viewerId}": {
+      "schema": { "$ref": "#/entities/StoryView" },
+      "description": "Viewer read markers and emoji reactions for a 24-hour story."
     }
   }
 }

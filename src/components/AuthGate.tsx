@@ -638,7 +638,8 @@ export function AuthGate({
                     </button>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Use at least 8 characters with both letters and numbers.
+                    Use at least 8 characters with both letters and numbers. Your Login Password is
+                    strictly separate from your 4-digit Wallet Transfer PIN.
                   </p>
                 </div>
 
@@ -733,6 +734,10 @@ export function AuthGate({
                   {authBusy && <Loader2 className="w-4 h-4 animate-spin" />}
                   <span>{authBusy ? 'Logging In...' : 'Log In'}</span>
                 </button>
+                <p className="text-[11px] text-slate-500 text-center">
+                  Your Account Login Password and 4-digit Wallet Transfer PIN are kept separate for
+                  payment protection.
+                </p>
               </form>
             )}
 

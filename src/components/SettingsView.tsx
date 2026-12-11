@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
+import { sendEmailVerification, type User } from 'firebase/auth';
 import {
   ArrowLeft,
   Bell,
@@ -15,6 +15,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Mail,
   Shield,
   ShieldAlert,
   User as UserIcon,
@@ -59,8 +60,16 @@ interface SettingsViewProps {
   onUpdateProfile: (payload: ProfileUpdatePayload) => Promise<void>;
   onSaveSettings: (partial: SettingsUpdatePayload) => Promise<void>;
   onUpdatePhone: (phone: string) => Promise<void>;
-  onSetOrChangePin: (newPin: string, currentPin?: string) => Promise<void>;
-  onChangePassword: (currentPassword: string, newPassword: string) => Promise<string>;
+  onSetOrChangePin: (
+    newPin: string,
+    currentPin?: string,
+    loginPassword?: string
+  ) => Promise<void>;
+  onChangePassword: (
+    currentPassword: string,
+    newPassword: string,
+    currentPinCheck?: string
+  ) => Promise<string>;
   onUnblockUser: (blockedUid: string) => Promise<void>;
   onSubmitSupport: (input: {
     category: SupportCategory;
@@ -98,18 +107,21 @@ export function SettingsView({
   // Account info
   const [phoneInput, setPhoneInput] = useState(account?.phone || '');
   const [copiedAcct, setCopiedAcct] = useState(false);
+  const [sendingVerification, setSendingVerification] = useState(false);
 
   // Change password
   const hasPasswordProvider = firebaseUser.providerData.some((p) => p.providerId === 'password');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordVerifyPin, setPasswordVerifyPin] = useState('');
   const [showPasswords, setShowPasswords] = useState(false);
 
   // Wallet PIN
   const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
+  const [pinVerifyPassword, setPinVerifyPassword] = useState('');
 
   // Help & Support
   const [supportCategory, setSupportCategory] = useState<SupportCategory>('Wallet & Payments');
@@ -146,6 +158,14 @@ export function SettingsView({
   const openSection = (next: SettingsSection) => {
     setStatusMessage(null);
     setErrorMessage(null);
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setPasswordVerifyPin('');
+    setCurrentPin('');
+    setNewPin('');
+    setConfirmPin('');
+    setPinVerifyPassword('');
     setSection(next);
   };
 
@@ -175,6 +195,28 @@ export function SettingsView({
     }
   };
 
+  const handleSendVerificationEmail = async () => {
+    if (!firebaseUser.email || firebaseUser.emailVerified || sendingVerification) return;
+    setSendingVerification(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      await sendEmailVerification(firebaseUser);
+      setStatusMessage(
+        `Verification link sent to ${firebaseUser.email}. Check your inbox or spam folder.`
+      );
+    } catch (err) {
+      const code = typeof err === 'object' && err && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'auth/too-many-requests') {
+        setErrorMessage('Too many verification emails requested recently. Please wait a few minutes before retrying.');
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to send verification email.');
+      }
+    } finally {
+      setSendingVerification(false);
+    }
+  };
+
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
@@ -185,11 +227,16 @@ export function SettingsView({
     }
     setSaving(true);
     try {
-      const msg = await onChangePassword(currentPassword, newPassword);
+      const msg = await onChangePassword(
+        currentPassword,
+        newPassword,
+        settings.pinSet ? passwordVerifyPin : undefined
+      );
       setStatusMessage(msg);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      setPasswordVerifyPin('');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Password update failed.');
     } finally {
@@ -211,7 +258,11 @@ export function SettingsView({
     }
     setSaving(true);
     try {
-      await onSetOrChangePin(newPin, settings.pinSet ? currentPin : undefined);
+      await onSetOrChangePin(
+        newPin,
+        settings.pinSet ? currentPin : undefined,
+        hasPasswordProvider ? pinVerifyPassword : undefined
+      );
       setStatusMessage(
         settings.pinSet
           ? 'Wallet PIN changed and secured with salted scrypt hash.'
@@ -220,6 +271,7 @@ export function SettingsView({
       setCurrentPin('');
       setNewPin('');
       setConfirmPin('');
+      setPinVerifyPassword('');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to update Wallet PIN.');
     } finally {
@@ -638,6 +690,28 @@ export function SettingsView({
                   {account?.email || firebaseUser.email || 'Not linked (Phone Sign-In)'}
                 </span>
               </div>
+              {firebaseUser.email && (
+                <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
+                  <span className="text-xs text-slate-500">Email Status</span>
+                  {firebaseUser.emailVerified ? (
+                    <span className="text-xs font-semibold text-emerald-700">Verified</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleSendVerificationEmail()}
+                      disabled={sendingVerification}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {sendingVerification ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Mail className="w-3.5 h-3.5" />
+                      )}
+                      <span>{sendingVerification ? 'Sending...' : 'Send Verification Email'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
               {firebaseUser.phoneNumber && (
                 <div className="flex items-center justify-between py-2 border-b border-slate-100 gap-4">
                   <span className="text-xs text-slate-500">Verified Phone</span>
@@ -701,11 +775,15 @@ export function SettingsView({
         {section === 'password' && (
           <form onSubmit={handlePasswordSubmit} className="p-5 sm:p-6 space-y-4">
             {renderFeedback()}
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 leading-relaxed">
+              <strong>Security Rule:</strong> Your Account Login Password and your 4-Digit Wallet
+              Transfer PIN must always remain different.
+            </div>
             <p className="text-xs text-slate-600 leading-relaxed">
               {!firebaseUser.email
                 ? 'You signed in with Phone Number SMS verification, so your account uses 6-digit OTP verification instead of a password.'
                 : hasPasswordProvider
-                ? 'Verify your current password before setting a new password (minimum 8 characters).'
+                ? 'Verify your current password before setting a new password (minimum 8 characters with letters and numbers).'
                 : 'Your account currently signs in via Google. Creating a password links an email/password credential to your existing account.'}
             </p>
 
@@ -736,7 +814,7 @@ export function SettingsView({
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                New Password
+                New Login Password
               </label>
               <input
                 type={showPasswords ? 'text' : 'password'}
@@ -744,7 +822,7 @@ export function SettingsView({
                 minLength={8}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="At least 8 characters"
+                placeholder="At least 8 characters (letters + numbers)"
                 className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
               />
             </div>
@@ -762,6 +840,27 @@ export function SettingsView({
                 className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
               />
             </div>
+
+            {settings.pinSet && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Current 4-Digit Wallet PIN (confirms Password ≠ PIN)
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  pattern="\d{4}"
+                  maxLength={4}
+                  required
+                  value={passwordVerifyPin}
+                  onChange={(e) =>
+                    setPasswordVerifyPin(e.target.value.replace(/\D/g, '').slice(0, 4))
+                  }
+                  placeholder="••••"
+                  className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-lg tracking-widest"
+                />
+              </div>
+            )}
 
             <button
               type="submit"
@@ -937,9 +1036,29 @@ export function SettingsView({
         {section === 'wallet_pin' && (
           <form onSubmit={handlePinSubmit} className="p-5 sm:p-6 space-y-4">
             {renderFeedback()}
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 leading-relaxed">
+              <strong>Security Rule:</strong> Your 4-digit Wallet Transfer PIN must be completely
+              different from your Account Login Password.
+            </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Your 4-digit Wallet PIN authorizes transfers, withdrawals, airtime, data, electricity, and cable TV payments. PINs are hashed on the backend using salted <span className="font-mono">scrypt</span> and are never stored as plain text.
+              Your 4-digit Wallet PIN authorizes transfers, bank payouts, airtime, data, electricity, and cable TV payments. PINs are hashed on the backend using salted <span className="font-mono">scrypt</span> and are never stored as plain text.
             </p>
+
+            {hasPasswordProvider && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Current Login Password (verifies PIN ≠ Password)
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={pinVerifyPassword}
+                  onChange={(e) => setPinVerifyPassword(e.target.value)}
+                  placeholder="Enter your Login Password"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                />
+              </div>
+            )}
 
             {settings.pinSet && (
               <div>

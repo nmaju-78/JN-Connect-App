@@ -31,12 +31,17 @@ import {
   CABLE_PROVIDERS,
   DATA_PLANS,
   ELECTRICITY_DISCOS,
-  NIGERIAN_BANKS,
+  NIGERIAN_BANK_OPTIONS,
   TELECOM_NETWORKS,
   type CableProvider,
+  type NigerianBankOption,
   type TelecomNetwork,
 } from '../data/nigeriaBills';
 import type {
+  BankReceiveAccountResult,
+  BankResolveResult,
+  BankTransferCheckRef,
+  NigerianBankItem,
   PaystackInitResult,
   PaystackVerifyResult,
   WalletProcessInput,
@@ -106,6 +111,7 @@ interface WalletViewProps {
   currentUser: PublicProfile;
   wallet: Wallet;
   settings: UserSettings;
+  hasPasswordProvider: boolean;
   profiles: PublicProfile[];
   transactions: WalletTransaction[];
   initialMode?: WalletActionMode;
@@ -114,10 +120,28 @@ interface WalletViewProps {
   onConsumeReturnPaystackRef?: () => void;
   onClearInitialIntent?: () => void;
   onOpenPinSettings: () => void;
+  onVerifyPin: (pin: string) => Promise<boolean>;
+  onSetOrChangePin: (
+    newPin: string,
+    currentPin?: string,
+    loginPassword?: string
+  ) => Promise<void>;
   onLookupRecipient: (identifier: string) => Promise<PublicProfile | null>;
-  onInitializePaystackDeposit: (amount: number, idempotencyKey: string) => Promise<PaystackInitResult>;
+  onInitializePaystackDeposit: (
+    amount: number,
+    idempotencyKey: string,
+    channels?: string[]
+  ) => Promise<PaystackInitResult>;
   onVerifyPaystackDeposit: (reference: string) => Promise<PaystackVerifyResult>;
   onCancelPaystackDeposit: (reference: string, amount: number) => Promise<void>;
+  onGetNigerianBanks: () => Promise<NigerianBankItem[]>;
+  onResolveBankAccount: (
+    accountNumber: string,
+    bankCode: string,
+    bankName?: string
+  ) => Promise<BankResolveResult>;
+  onGetBankReceiveAccount: () => Promise<BankReceiveAccountResult>;
+  onCheckBankReceiveDeposits: () => Promise<BankTransferCheckRef[]>;
   onExecuteTransaction: (input: WalletProcessInput) => Promise<WalletReceiptResult>;
 }
 
@@ -139,6 +163,7 @@ export function WalletView({
   currentUser,
   wallet,
   settings,
+  hasPasswordProvider,
   profiles,
   transactions,
   initialMode = null,
@@ -147,12 +172,25 @@ export function WalletView({
   onConsumeReturnPaystackRef,
   onClearInitialIntent,
   onOpenPinSettings,
+  onVerifyPin,
+  onSetOrChangePin,
   onLookupRecipient,
   onInitializePaystackDeposit,
   onVerifyPaystackDeposit,
   onCancelPaystackDeposit,
+  onGetNigerianBanks,
+  onResolveBankAccount,
+  onGetBankReceiveAccount,
+  onCheckBankReceiveDeposits,
   onExecuteTransaction,
 }: WalletViewProps) {
+  const [walletUnlocked, setWalletUnlocked] = useState(false);
+  const [gatePin, setGatePin] = useState('');
+  const [gateConfirmPin, setGateConfirmPin] = useState('');
+  const [gateLoginPassword, setGateLoginPassword] = useState('');
+  const [gateSubmitting, setGateSubmitting] = useState(false);
+  const [gateError, setGateError] = useState<string | null>(null);
+
   const [hideBalance, setHideBalance] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
@@ -188,9 +226,22 @@ export function WalletView({
   );
   const [notifyInChat, setNotifyInChat] = useState(true);
 
-  // Withdrawal
-  const [withdrawBank, setWithdrawBank] = useState<string>(NIGERIAN_BANKS[0]);
+  // Any-Bank Transfer (Withdrawal) state
+  const [bankOptions, setBankOptions] = useState<NigerianBankOption[]>(NIGERIAN_BANK_OPTIONS);
+  const [bankSearchQuery, setBankSearchQuery] = useState('');
+  const [withdrawBankCode, setWithdrawBankCode] = useState<string>(NIGERIAN_BANK_OPTIONS[0].code);
+  const [withdrawBank, setWithdrawBank] = useState<string>(NIGERIAN_BANK_OPTIONS[0].name);
   const [withdrawAccount, setWithdrawAccount] = useState('');
+  const [resolvingBankAccount, setResolvingBankAccount] = useState(false);
+  const [verifiedBankHolder, setVerifiedBankHolder] = useState<BankResolveResult | null>(null);
+
+  // Receive from Other Banks state
+  const [loadingBankReceive, setLoadingBankReceive] = useState(false);
+  const [bankReceiveInfo, setBankReceiveInfo] = useState<BankReceiveAccountResult | null>(null);
+  const [checkingBankDeposits, setCheckingBankDeposits] = useState(false);
+  const [uncreditedBankRefs, setUncreditedBankRefs] = useState<BankTransferCheckRef[]>([]);
+  const [bankReceiveStatus, setBankReceiveStatus] = useState<string | null>(null);
+  const [bankReceiveAmount, setBankReceiveAmount] = useState('5000');
 
   // Airtime & Data
   const [network, setNetwork] = useState<TelecomNetwork>('MTN');
@@ -210,7 +261,7 @@ export function WalletView({
 
   const accountNumber = currentUser.accountNumber || deriveAccountNumber(currentUser.uid);
 
-  // Fetch real server payment provider configuration
+  // Fetch real server payment provider configuration & Nigerian bank list
   useEffect(() => {
     let active = true;
     fetch('/api/wallet/provider-status')
@@ -219,14 +270,57 @@ export function WalletView({
         if (active && data) setProviderStatus(data);
       })
       .catch(() => undefined);
+
+    void onGetNigerianBanks()
+      .then((banks) => {
+        if (!active || !banks.length) return;
+        const seenCodes = new Set<string>();
+        const merged: NigerianBankOption[] = [];
+        for (const b of [...NIGERIAN_BANK_OPTIONS, ...banks]) {
+          if (!seenCodes.has(b.code)) {
+            seenCodes.add(b.code);
+            merged.push(b);
+          }
+        }
+        setBankOptions(merged);
+      })
+      .catch(() => undefined);
+
     return () => {
       active = false;
     };
-  }, []);
+  }, [onGetNigerianBanks]);
+
+  // Load Dedicated Virtual Account details whenever Receive modal opens
+  useEffect(() => {
+    if (!walletUnlocked || activeModal !== 'receive') return;
+    let active = true;
+    setLoadingBankReceive(true);
+    setBankReceiveStatus(null);
+    void onGetBankReceiveAccount()
+      .then((info) => {
+        if (active) setBankReceiveInfo(info);
+      })
+      .catch((err) => {
+        if (active) {
+          setBankReceiveInfo({
+            virtualAccountAvailable: false,
+            mode: 'bank_transfer_checkout',
+            message: err instanceof Error ? err.message : 'Use Instant Bank Transfer below to receive from other Nigerian banks.',
+          });
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingBankReceive(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [walletUnlocked, activeModal, onGetBankReceiveAccount]);
 
   // Auto-verify Paystack redirect callback (?reference=... / ?trxref=...)
   useEffect(() => {
-    if (!returnPaystackRef || handledReturnRef.current === returnPaystackRef) return;
+    if (!walletUnlocked || !returnPaystackRef || handledReturnRef.current === returnPaystackRef) return;
     handledReturnRef.current = returnPaystackRef;
 
     const verifyReturn = async () => {
@@ -262,7 +356,7 @@ export function WalletView({
     };
 
     void verifyReturn();
-  }, [returnPaystackRef, onVerifyPaystackDeposit, onConsumeReturnPaystackRef]);
+  }, [walletUnlocked, returnPaystackRef, onVerifyPaystackDeposit, onConsumeReturnPaystackRef]);
 
   const friends = useMemo(
     () => profiles.filter((p) => p.uid !== currentUser.uid),
@@ -328,6 +422,13 @@ export function WalletView({
     }
   };
 
+  const filteredBanks = useMemo(() => {
+    const q = bankSearchQuery.trim().toLowerCase();
+    if (!q) return bankOptions;
+    const matches = bankOptions.filter((b) => b.name.toLowerCase().includes(q));
+    return matches.length > 0 ? matches : bankOptions;
+  }, [bankOptions, bankSearchQuery]);
+
   const openModal = (mode: WalletActionMode, presetRecipient?: PublicProfile | null) => {
     setActionError(null);
     setPinInput('');
@@ -335,6 +436,10 @@ export function WalletView({
     setAirtimeConfirmStep(false);
     setPendingPaystack(null);
     setManualVerifyRef('');
+    setVerifiedBankHolder(null);
+    setBankSearchQuery('');
+    setBankReceiveStatus(null);
+    setUncreditedBankRefs([]);
     setIdempotencyKey(makeIdempotencyKey());
     if (presetRecipient && presetRecipient.uid !== currentUser.uid) {
       setConfirmedRecipient(presetRecipient);
@@ -354,7 +459,74 @@ export function WalletView({
     setActionError(null);
     setPinInput('');
     setPendingPaystack(null);
+    setVerifiedBankHolder(null);
     onClearInitialIntent?.();
+  };
+
+  const handleResolveBankAccount = async (acctOverride?: string, codeOverride?: string, nameOverride?: string) => {
+    const acct = (acctOverride ?? withdrawAccount).replace(/\D/g, '').slice(0, 10);
+    const code = (codeOverride ?? withdrawBankCode).trim();
+    const bName = (nameOverride ?? withdrawBank).trim();
+    if (acct.length !== 10) {
+      setActionError('Enter a valid 10-digit Nigerian NUBAN account number first.');
+      return;
+    }
+    if (!code) {
+      setActionError('Select a destination bank first.');
+      return;
+    }
+    setResolvingBankAccount(true);
+    setActionError(null);
+    try {
+      const resolved = await onResolveBankAccount(acct, code, bName);
+      setVerifiedBankHolder(resolved);
+    } catch (err) {
+      setVerifiedBankHolder(null);
+      setActionError(err instanceof Error ? err.message : 'Unable to verify Nigerian bank account.');
+    } finally {
+      setResolvingBankAccount(false);
+    }
+  };
+
+  const handleCheckIncomingBankTransfers = async () => {
+    setCheckingBankDeposits(true);
+    setBankReceiveStatus(null);
+    try {
+      const refs = await onCheckBankReceiveDeposits();
+      setUncreditedBankRefs(refs);
+      if (refs.length === 0) {
+        setBankReceiveStatus('No new settled bank transfers found yet. Once your bank sends the transfer, tap Check again.');
+      } else {
+        setBankReceiveStatus(`Found ${refs.length} settled transfer(s). Tap Verify & Credit below.`);
+      }
+    } catch (err) {
+      setBankReceiveStatus(err instanceof Error ? err.message : 'Unable to check incoming transfers.');
+    } finally {
+      setCheckingBankDeposits(false);
+    }
+  };
+
+  const handleStartBankTransferReceive = async () => {
+    const amt = Number(bankReceiveAmount);
+    if (!Number.isFinite(amt) || amt < 100 || amt > 1000000) {
+      setBankReceiveStatus('Enter an amount between ₦100.00 and ₦1,000,000.00.');
+      return;
+    }
+    setSubmitting(true);
+    setBankReceiveStatus(null);
+    try {
+      const key = makeIdempotencyKey();
+      const init = await onInitializePaystackDeposit(amt, key, ['bank_transfer', 'bank', 'ussd']);
+      setAmountInput(String(amt));
+      setIdempotencyKey(key);
+      setPendingPaystack(init);
+      setManualVerifyRef(init.reference);
+      setActiveModal('topup');
+    } catch (err) {
+      setBankReceiveStatus(err instanceof Error ? err.message : 'Unable to generate bank transfer account.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleFindRecipient = async () => {
@@ -512,7 +684,9 @@ export function WalletView({
           amount: expectedAmount,
           pin: pinInput,
           bankName: withdrawBank,
+          bankCode: withdrawBankCode,
           accountNumber: withdrawAccount,
+          accountHolderName: verifiedBankHolder?.accountName || currentUser.displayName,
           note: noteInput,
         });
       } else if (activeModal === 'airtime') {
@@ -576,6 +750,248 @@ export function WalletView({
     }
   };
 
+  const handleGateUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGateError(null);
+
+    if (settings.pinSet) {
+      if (!/^\d{4}$/.test(gatePin)) {
+        setGateError('Enter your 4-digit Wallet PIN.');
+        return;
+      }
+      setGateSubmitting(true);
+      try {
+        await onVerifyPin(gatePin);
+        setGatePin('');
+        setWalletUnlocked(true);
+      } catch (err) {
+        setGatePin('');
+        setGateError(err instanceof Error ? err.message : 'Incorrect 4-digit Wallet PIN.');
+      } finally {
+        setGateSubmitting(false);
+      }
+      return;
+    }
+
+    if (!/^\d{4}$/.test(gatePin)) {
+      setGateError('Wallet PIN must be exactly 4 numeric digits.');
+      return;
+    }
+    if (gatePin !== gateConfirmPin) {
+      setGateError('New PIN and confirmation PIN do not match.');
+      return;
+    }
+
+    setGateSubmitting(true);
+    try {
+      await onSetOrChangePin(gatePin, undefined, gateLoginPassword || undefined);
+      setGatePin('');
+      setGateConfirmPin('');
+      setGateLoginPassword('');
+      setWalletUnlocked(true);
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : 'Could not create your Wallet PIN.');
+    } finally {
+      setGateSubmitting(false);
+    }
+  };
+
+  if (!walletUnlocked) {
+    return (
+      <div className="space-y-4 pb-24 lg:pb-10">
+        <div className="bg-white rounded-3xl border border-slate-200/85 p-6 sm:p-7 shadow-xs max-w-md mx-auto">
+          <div className="flex flex-col items-center text-center">
+            <div className="w-14 h-14 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center mb-3">
+              <Lock className="w-6 h-6" />
+            </div>
+            <h2 className="font-display text-lg font-bold text-slate-900">
+              {settings.pinSet ? 'Enter Wallet PIN' : 'Create Wallet PIN to Continue'}
+            </h2>
+            <p className="text-xs text-slate-500 mt-1 leading-relaxed max-w-xs">
+              {settings.pinSet
+                ? `Enter your 4-digit Wallet PIN to open @${currentUser.handle}'s Naira Wallet, transfers, and bills.`
+                : 'For your security, set a 4-digit Wallet PIN (different from your Login Password) before accessing your Wallet.'}
+            </p>
+          </div>
+
+          <form onSubmit={handleGateUnlockSubmit} className="mt-5 space-y-4">
+            {settings.pinSet ? (
+              <>
+                <div className="flex justify-center gap-3">
+                  {[0, 1, 2, 3].map((idx) => (
+                    <div
+                      key={idx}
+                      className={`w-12 h-12 rounded-2xl border-2 flex items-center justify-center font-mono-num text-xl font-bold transition-colors ${
+                        gatePin.length > idx
+                          ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-200 bg-slate-50 text-slate-300'
+                      }`}
+                    >
+                      {gatePin.length > idx ? '•' : ''}
+                    </div>
+                  ))}
+                </div>
+
+                <div>
+                  <label className="sr-only" htmlFor="wallet-gate-pin">
+                    4-Digit Wallet PIN
+                  </label>
+                  <input
+                    id="wallet-gate-pin"
+                    type="password"
+                    inputMode="numeric"
+                    pattern="\d{4}"
+                    maxLength={4}
+                    autoComplete="off"
+                    value={gatePin}
+                    onChange={(e) => {
+                      setGateError(null);
+                      setGatePin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    }}
+                    placeholder="Type 4-digit PIN"
+                    className="w-full min-h-[46px] px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-emerald-600 focus:outline-none font-mono-num text-base text-center tracking-[0.35em]"
+                  />
+                </div>
+
+                {/* Compact Numeric Keypad */}
+                <div className="grid grid-cols-3 gap-2 max-w-[260px] mx-auto">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
+                    <button
+                      key={digit}
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => {
+                        setGateError(null);
+                        setGatePin((prev) => (prev.length < 4 ? prev + digit : prev));
+                      }}
+                      className="min-h-[46px] rounded-2xl bg-slate-100 hover:bg-slate-200 active:scale-95 font-mono-num text-lg font-bold text-slate-900 cursor-pointer transition-all"
+                    >
+                      {digit}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={gateSubmitting}
+                    onClick={() => {
+                      setGateError(null);
+                      setGatePin('');
+                    }}
+                    className="min-h-[46px] rounded-2xl bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-500 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    disabled={gateSubmitting}
+                    onClick={() => {
+                      setGateError(null);
+                      setGatePin((prev) => (prev.length < 4 ? prev + '0' : prev));
+                    }}
+                    className="min-h-[46px] rounded-2xl bg-slate-100 hover:bg-slate-200 active:scale-95 font-mono-num text-lg font-bold text-slate-900 cursor-pointer transition-all"
+                  >
+                    0
+                  </button>
+                  <button
+                    type="button"
+                    disabled={gateSubmitting}
+                    onClick={() => setGatePin((prev) => prev.slice(0, -1))}
+                    className="min-h-[46px] rounded-2xl bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-600 cursor-pointer"
+                  >
+                    Back
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    New 4-Digit Wallet PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    pattern="\d{4}"
+                    maxLength={4}
+                    required
+                    value={gatePin}
+                    onChange={(e) => setGatePin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    className="w-full min-h-[46px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-xl tracking-[0.4em] text-center"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Confirm 4-Digit Wallet PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    pattern="\d{4}"
+                    maxLength={4}
+                    required
+                    value={gateConfirmPin}
+                    onChange={(e) =>
+                      setGateConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))
+                    }
+                    placeholder="••••"
+                    className="w-full min-h-[46px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-xl tracking-[0.4em] text-center"
+                  />
+                </div>
+                {hasPasswordProvider && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Login Password (to keep PIN separate)
+                    </label>
+                    <input
+                      type="password"
+                      value={gateLoginPassword}
+                      onChange={(e) => setGateLoginPassword(e.target.value)}
+                      placeholder="Enter your Login Password"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {gateError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 text-center">
+                {gateError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={gateSubmitting || gatePin.length !== 4}
+              className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
+            >
+              {gateSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>
+                {gateSubmitting
+                  ? settings.pinSet
+                    ? 'Verifying PIN...'
+                    : 'Saving PIN...'
+                  : settings.pinSet
+                  ? 'Unlock Wallet'
+                  : 'Save PIN & Open Wallet'}
+              </span>
+            </button>
+
+            {settings.pinSet && (
+              <button
+                type="button"
+                onClick={onOpenPinSettings}
+                className="w-full py-2 text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+              >
+                Manage or change Wallet PIN in Settings
+              </button>
+            )}
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4 pb-24 lg:pb-10">
       {bannerStatus && (
@@ -618,14 +1034,29 @@ export function WalletView({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void copyText('acct', accountNumber)}
-            className="min-h-[36px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-mono-num flex items-center gap-1.5 text-emerald-50 cursor-pointer transition-colors"
-          >
-            {copiedId === 'acct' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>Acct {accountNumber}</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setWalletUnlocked(false);
+                setGatePin('');
+                setGateError(null);
+              }}
+              aria-label="Lock Wallet"
+              title="Lock Wallet"
+              className="min-h-[36px] min-w-[36px] rounded-xl bg-white/10 hover:bg-white/15 text-emerald-50 flex items-center justify-center cursor-pointer transition-colors"
+            >
+              <Lock className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyText('acct', accountNumber)}
+              className="min-h-[36px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-mono-num flex items-center gap-1.5 text-emerald-50 cursor-pointer transition-colors"
+            >
+              {copiedId === 'acct' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>Acct {accountNumber}</span>
+            </button>
+          </div>
         </div>
 
         <div className="mt-3 mb-4">
@@ -667,7 +1098,7 @@ export function WalletView({
         </div>
       </div>
 
-      {/* Primary Money Actions (Add via Paystack, Send, Receive, Withdraw) */}
+      {/* Primary Money Actions (Add via Paystack, Send, Receive, To Any Bank) */}
       <div className="bg-white rounded-3xl border border-slate-200/85 p-3 sm:p-4 shadow-xs">
         <div className="grid grid-cols-4 gap-2">
           <WalletGridButton
@@ -690,7 +1121,7 @@ export function WalletView({
           />
           <WalletGridButton
             icon={Building2}
-            label="Withdraw"
+            label="To Any Bank"
             iconClass="bg-slate-100 text-slate-700"
             onClick={() => openModal('withdrawal')}
           />
@@ -779,7 +1210,7 @@ export function WalletView({
                 { id: 'all', label: 'All' },
                 { id: 'transfer', label: 'Transfers' },
                 { id: 'topup', label: 'Deposits' },
-                { id: 'withdrawal', label: 'Withdrawals' },
+                { id: 'withdrawal', label: 'Bank Transfers' },
                 { id: 'airtime', label: 'Airtime' },
                 { id: 'data', label: 'Data' },
                 { id: 'electricity', label: 'Electricity' },
@@ -903,11 +1334,11 @@ export function WalletView({
         )}
       </div>
 
-      {/* Receive Money Modal */}
+      {/* Receive Money Modal (From JN CONNECT Users & From Other Nigerian Banks) */}
       {activeModal === 'receive' && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center">
-          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 shadow-xl pb-safe max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between mb-4">
+          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 shadow-xl pb-safe max-h-[90vh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-bold text-slate-900">Receive Money</h3>
               <button
                 type="button"
@@ -921,7 +1352,7 @@ export function WalletView({
 
             <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200 p-4 space-y-3">
               <p className="text-xs font-semibold text-emerald-800">
-                Share any identifier below to receive verified JN Naira transfers
+                From JN CONNECT Users (Instant Internal NGN Transfer)
               </p>
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between bg-white rounded-xl p-3 border border-emerald-100">
@@ -965,16 +1396,131 @@ export function WalletView({
               </div>
             </div>
 
-            <div className="mt-5">
+            {/* Receive From Other Nigerian Banks */}
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <Building2 className="w-4 h-4 text-emerald-700" />
+                  <span>Receive from Other Nigerian Banks</span>
+                </p>
+                <button
+                  type="button"
+                  disabled={checkingBankDeposits}
+                  onClick={() => void handleCheckIncomingBankTransfers()}
+                  className="text-[11px] font-semibold text-emerald-700 hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                >
+                  {checkingBankDeposits ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  <span>Check Incoming</span>
+                </button>
+              </div>
+
+              {loadingBankReceive ? (
+                <div className="flex items-center gap-2 text-xs text-slate-500 py-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                  <span>Loading Nigerian bank receiving account...</span>
+                </div>
+              ) : bankReceiveInfo?.virtualAccountAvailable && bankReceiveInfo.accountNumber ? (
+                <div className="space-y-2 text-xs">
+                  <div className="bg-white rounded-xl p-3 border border-slate-200 flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-slate-500">{bankReceiveInfo.bankName || 'Dedicated Virtual Bank'}</p>
+                      <p className="font-mono-num text-base font-bold text-slate-900">
+                        {bankReceiveInfo.accountNumber}
+                      </p>
+                      <p className="text-[11px] text-slate-600">{bankReceiveInfo.accountName}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('recv_dva', bankReceiveInfo.accountNumber || '')}
+                      className="min-h-[36px] px-3 rounded-lg bg-emerald-600 text-white font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      {copiedId === 'recv_dva' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedId === 'recv_dva' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Transfer from GTBank, Access, Zenith, First Bank, UBA, OPay, PalmPay, or Moniepoint to this account, then tap <strong>Check Incoming</strong> to verify and credit.
+                  </p>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  {bankReceiveInfo?.message ||
+                    'Generate an instant Nigerian bank transfer account number via Paystack so any bank (GTBank, Access, OPay, Zenith, UBA, First Bank) can send money straight to your JN wallet.'}
+                </p>
+              )}
+
+              {uncreditedBankRefs.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  {uncreditedBankRefs.map((item) => (
+                    <div
+                      key={item.reference}
+                      className="p-2.5 rounded-xl bg-white border border-emerald-200 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-mono-num font-bold text-slate-900">
+                          {formatCurrency(item.amount)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate font-mono">
+                          {item.reference} · {item.channel}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={verifyingPaystack}
+                        onClick={() => void handleVerifyPaystackRef(item.reference)}
+                        className="min-h-[34px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                      >
+                        {verifyingPaystack ? 'Crediting...' : 'Verify & Credit'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {bankReceiveStatus && (
+                <p className="text-[11px] text-slate-700 font-medium">{bankReceiveStatus}</p>
+              )}
+
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                <label className="block text-[11px] font-semibold text-slate-700">
+                  Instant Bank Transfer Checkout (Any Nigerian Bank)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    min={100}
+                    max={1000000}
+                    value={bankReceiveAmount}
+                    onChange={(e) => setBankReceiveAmount(e.target.value)}
+                    placeholder="Amount (₦)"
+                    className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white font-mono-num text-sm"
+                  />
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleStartBankTransferReceive()}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                  >
+                    {submitting ? 'Starting...' : 'Get Transfer Account'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
               <h4 className="text-xs font-semibold text-slate-500 mb-2">
                 Verified Incoming Transactions ({incomingTransactions.length})
               </h4>
               {incomingTransactions.length === 0 ? (
-                <p className="text-xs text-slate-500 py-4 text-center">
+                <p className="text-xs text-slate-500 py-3 text-center">
                   No verified incoming transfers or Paystack deposits yet.
                 </p>
               ) : (
-                <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                <div className="divide-y divide-slate-100 max-h-48 overflow-y-auto">
                   {incomingTransactions.slice(0, 8).map((tx) => (
                     <div key={tx.id} className="py-2.5 flex items-center justify-between text-xs">
                       <div className="min-w-0">
@@ -1002,7 +1548,7 @@ export function WalletView({
                 <h3 className="font-display text-lg font-bold text-slate-900">
                   {activeModal === 'topup' && 'Add Money via Paystack'}
                   {activeModal === 'transfer' && 'Send Money'}
-                  {activeModal === 'withdrawal' && 'Withdraw to Nigerian Bank'}
+                  {activeModal === 'withdrawal' && 'Transfer to Any Nigerian Bank'}
                   {activeModal === 'airtime' && 'Buy Airtime'}
                   {activeModal === 'data' && 'Buy Mobile Data'}
                   {activeModal === 'electricity' && 'Pay Electricity Bill'}
@@ -1227,21 +1773,34 @@ export function WalletView({
                   </div>
                 )}
 
-                {/* Withdrawal */}
+                {/* Transfer to Any Nigerian Bank */}
                 {activeModal === 'withdrawal' && (
                   <div className="space-y-3">
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Nigerian Bank
+                        Search & Select Nigerian Bank ({bankOptions.length} banks supported)
                       </label>
+                      <input
+                        type="text"
+                        value={bankSearchQuery}
+                        onChange={(e) => setBankSearchQuery(e.target.value)}
+                        placeholder="Filter bank (e.g. OPay, GTBank, Access, Zenith, Moniepoint)"
+                        className="w-full min-h-[40px] px-3.5 mb-2 rounded-xl border border-slate-200 bg-white text-xs"
+                      />
                       <select
-                        value={withdrawBank}
-                        onChange={(e) => setWithdrawBank(e.target.value)}
+                        value={withdrawBankCode}
+                        onChange={(e) => {
+                          const code = e.target.value;
+                          const matched = bankOptions.find((b) => b.code === code);
+                          setWithdrawBankCode(code);
+                          setWithdrawBank(matched?.name || 'Nigerian Bank');
+                          setVerifiedBankHolder(null);
+                        }}
                         className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
                       >
-                        {NIGERIAN_BANKS.map((bank) => (
-                          <option key={bank} value={bank}>
-                            {bank}
+                        {filteredBanks.map((bank) => (
+                          <option key={bank.code} value={bank.code}>
+                            {bank.name}
                           </option>
                         ))}
                       </select>
@@ -1250,19 +1809,48 @@ export function WalletView({
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                         10-Digit NUBAN Account Number
                       </label>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={10}
-                        required
-                        value={withdrawAccount}
-                        onChange={(e) =>
-                          setWithdrawAccount(e.target.value.replace(/\D/g, '').slice(0, 10))
-                        }
-                        placeholder="0123456789"
-                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-sm"
-                      />
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={10}
+                          required
+                          value={withdrawAccount}
+                          onChange={(e) => {
+                            const digits = e.target.value.replace(/\D/g, '').slice(0, 10);
+                            setWithdrawAccount(digits);
+                            setVerifiedBankHolder(null);
+                          }}
+                          placeholder="0123456789"
+                          className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-sm"
+                        />
+                        <button
+                          type="button"
+                          disabled={resolvingBankAccount || withdrawAccount.length !== 10}
+                          onClick={() => void handleResolveBankAccount()}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                        >
+                          {resolvingBankAccount ? 'Verifying...' : 'Verify Name'}
+                        </button>
+                      </div>
                     </div>
+
+                    {verifiedBankHolder && (
+                      <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-semibold text-emerald-700">
+                            Verified Account Holder
+                          </p>
+                          <p className="text-xs font-bold text-slate-900 truncate">
+                            {verifiedBankHolder.accountName}
+                          </p>
+                          <p className="text-[11px] text-slate-600 font-mono">
+                            {verifiedBankHolder.bankName} · {verifiedBankHolder.accountNumber}
+                          </p>
+                        </div>
+                        <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1556,7 +2144,7 @@ export function WalletView({
                   (activeModal !== 'airtime' || airtimeConfirmStep) && (
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Confirm with 4-Digit Wallet PIN
+                        Confirm with 4-Digit Wallet PIN (different from Login Password)
                       </label>
                       <input
                         type="password"

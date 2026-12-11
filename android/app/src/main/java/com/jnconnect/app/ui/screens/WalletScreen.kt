@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.filled.AccountBalance
@@ -34,7 +35,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
@@ -47,6 +51,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.text.style.TextAlign
+import com.google.firebase.auth.EmailAuthProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,6 +74,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jnconnect.app.data.JnRepository
 import com.jnconnect.app.data.NigeriaBills
+import com.jnconnect.app.model.BankOption
+import com.jnconnect.app.model.BankReceiveAccountResult
+import com.jnconnect.app.model.BankResolveResult
+import com.jnconnect.app.model.BankTransferCheckRef
 import com.jnconnect.app.model.ProviderStatus
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.model.UserSettings
@@ -117,7 +128,7 @@ fun WalletScreen(
     onClearPendingPaystackRef: () -> Unit,
     onOpenPinSettings: () -> Unit,
     onVerifyPaystackDeposit: suspend (String) -> com.jnconnect.app.model.PaystackVerifyResult,
-    onInitializePaystackDeposit: suspend (Double, String) -> com.jnconnect.app.model.PaystackInitResult
+    onInitializePaystackDeposit: suspend (Double, String, List<String>?) -> com.jnconnect.app.model.PaystackInitResult
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -159,16 +170,69 @@ fun WalletScreen(
     var smartcardNumber by remember { mutableStateOf("") }
     var selectedCableId by remember { mutableStateOf(NigeriaBills.CABLE_PACKAGES.first().id) }
 
-    // Bank Withdrawal state
-    var selectedBank by remember { mutableStateOf(NigeriaBills.NIGERIAN_BANKS.first()) }
+    // Any-bank Withdrawal / Transfer state
+    var banksDirectory by remember {
+        mutableStateOf(NigeriaBills.NIGERIAN_BANK_OPTIONS.map { BankOption(it.name, it.code) })
+    }
+    var bankSearchQuery by remember { mutableStateOf("") }
+    var selectedBankOption by remember {
+        mutableStateOf(
+            NigeriaBills.NIGERIAN_BANK_OPTIONS.first().let { BankOption(it.name, it.code) }
+        )
+    }
     var bankAccountNum by remember { mutableStateOf("") }
     var withdrawAmount by remember { mutableStateOf("") }
+    var resolvedBankAccount by remember { mutableStateOf<BankResolveResult?>(null) }
+    var resolvingBank by remember { mutableStateOf(false) }
+
+    // Receive from Other Nigerian Banks state
+    var bankReceiveInfo by remember { mutableStateOf<BankReceiveAccountResult?>(null) }
+    var bankReceiveLoading by remember { mutableStateOf(false) }
+    var bankReceiveAmount by remember { mutableStateOf("5000") }
+    var incomingBankRefs by remember { mutableStateOf<List<BankTransferCheckRef>>(emptyList()) }
+    var checkingIncoming by remember { mutableStateOf(false) }
 
     // Generic PIN prompt for bills & withdrawal
     var billPin by remember { mutableStateOf("") }
 
+    // Mandatory Wallet entry PIN lock gate (locks every time user enters Wallet)
+    var walletUnlocked by remember { mutableStateOf(false) }
+    var gatePin by remember { mutableStateOf("") }
+    var setupLoginPw by remember { mutableStateOf("") }
+    var setupNewPin by remember { mutableStateOf("") }
+    var setupConfirmPin by remember { mutableStateOf("") }
+    var gateBusy by remember { mutableStateOf(false) }
+    var gateError by remember { mutableStateOf<String?>(null) }
+    val hasPasswordProvider = remember {
+        val u = repository.currentUser()
+        u != null &&
+            u.providerData.any { it.providerId == EmailAuthProvider.PROVIDER_ID } &&
+            !u.email.isNullOrBlank()
+    }
+
+    LaunchedEffect(Unit) {
+        val loaded = repository.getNigerianBanks()
+        if (loaded.isNotEmpty()) {
+            banksDirectory = loaded
+            if (loaded.none { it.code == selectedBankOption.code }) {
+                selectedBankOption = loaded.first()
+            }
+        }
+    }
+
+    LaunchedEffect(walletUnlocked, mode) {
+        if (!walletUnlocked) return@LaunchedEffect
+        if (mode == WalletMode.RECEIVE && bankReceiveInfo == null && !bankReceiveLoading) {
+            bankReceiveLoading = true
+            runCatching { repository.getBankReceiveAccount() }
+                .onSuccess { bankReceiveInfo = it }
+            bankReceiveLoading = false
+        }
+    }
+
     // Auto-verify returning Paystack reference from jnconnect://paystack-callback
-    LaunchedEffect(pendingPaystackRef) {
+    LaunchedEffect(walletUnlocked, pendingPaystackRef) {
+        if (!walletUnlocked) return@LaunchedEffect
         val ref = pendingPaystackRef ?: return@LaunchedEffect
         busy = true
         errorMsg = null
@@ -186,6 +250,266 @@ fun WalletScreen(
             .onFailure { errorMsg = it.message }
         busy = false
         onClearPendingPaystackRef()
+    }
+
+    if (!walletUnlocked) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(SurfaceBg)
+                .imePadding(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            item {
+                JnCard {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .background(Emerald50, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "Wallet locked",
+                                tint = Emerald700,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = if (settings.pinSet) "Enter Wallet PIN" else "Create Wallet PIN to Continue",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 18.sp,
+                            color = Slate900
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (settings.pinSet) {
+                                "Your Naira Wallet is locked. Enter your 4-digit Wallet PIN to view your balance and transact."
+                            } else {
+                                "For your security, set a 4-digit Wallet PIN (different from your Login Password) before opening your Wallet."
+                            },
+                            fontSize = 12.sp,
+                            color = Slate500,
+                            textAlign = TextAlign.Center
+                        )
+
+                        if (!gateError.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Rose50,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = gateError!!,
+                                    color = Rose600,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        if (settings.pinSet) {
+                            // 4-dot PIN indicator
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                repeat(4) { idx ->
+                                    val filled = idx < gatePin.length
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .background(
+                                                color = if (filled) Emerald600 else Slate200,
+                                                shape = CircleShape
+                                            )
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedTextField(
+                                value = gatePin,
+                                onValueChange = { raw ->
+                                    gatePin = raw.filter(Char::isDigit).take(4)
+                                    gateError = null
+                                },
+                                label = { Text("4-Digit Wallet PIN") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            // On-screen 0-9 keypad for quick PIN entry
+                            val rows = listOf(
+                                listOf("1", "2", "3"),
+                                listOf("4", "5", "6"),
+                                listOf("7", "8", "9"),
+                                listOf("C", "0", "DEL")
+                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                rows.forEach { row ->
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        row.forEach { key ->
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Slate100,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .clickable(enabled = !gateBusy) {
+                                                        gateError = null
+                                                        when (key) {
+                                                            "C" -> gatePin = ""
+                                                            "DEL" -> if (gatePin.isNotEmpty()) gatePin = gatePin.dropLast(1)
+                                                            else -> if (gatePin.length < 4) gatePin += key
+                                                        }
+                                                    }
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    if (key == "DEL") {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Filled.Backspace,
+                                                            contentDescription = "Backspace",
+                                                            tint = Slate700,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    } else {
+                                                        Text(
+                                                            text = key,
+                                                            fontSize = 16.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Slate900
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+                            JnPrimaryButton(
+                                text = if (gateBusy) "Verifying PIN..." else "Unlock Wallet",
+                                enabled = !gateBusy && gatePin.length == 4,
+                                onClick = {
+                                    scope.launch {
+                                        gateBusy = true
+                                        gateError = null
+                                        runCatching { repository.verifyWalletPin(gatePin, settings.pinHash) }
+                                            .onSuccess {
+                                                gatePin = ""
+                                                walletUnlocked = true
+                                            }
+                                            .onFailure {
+                                                gateError = it.message ?: "Incorrect 4-digit Wallet PIN."
+                                                gatePin = ""
+                                            }
+                                        gateBusy = false
+                                    }
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            TextButton(onClick = onOpenPinSettings, enabled = !gateBusy) {
+                                Text("Manage Wallet PIN in Settings", fontSize = 12.sp, color = Emerald700)
+                            }
+                        } else {
+                            if (hasPasswordProvider) {
+                                OutlinedTextField(
+                                    value = setupLoginPw,
+                                    onValueChange = { setupLoginPw = it; gateError = null },
+                                    label = { Text("Current Login Password (verifies PIN ≠ Password)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                            OutlinedTextField(
+                                value = setupNewPin,
+                                onValueChange = { setupNewPin = it.filter(Char::isDigit).take(4); gateError = null },
+                                label = { Text("New 4-Digit Wallet PIN") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = setupConfirmPin,
+                                onValueChange = { setupConfirmPin = it.filter(Char::isDigit).take(4); gateError = null },
+                                label = { Text("Confirm 4-Digit Wallet PIN") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            JnPrimaryButton(
+                                text = if (gateBusy) "Saving PIN..." else "Create PIN & Open Wallet",
+                                enabled = !gateBusy,
+                                onClick = {
+                                    if (!Validation.PIN_REGEX.matches(setupNewPin) || setupNewPin != setupConfirmPin) {
+                                        gateError = "PINs must match and contain exactly 4 digits."
+                                        return@JnPrimaryButton
+                                    }
+                                    if (hasPasswordProvider && setupLoginPw.isBlank()) {
+                                        gateError = "Enter your Login Password to confirm your Wallet PIN is different."
+                                        return@JnPrimaryButton
+                                    }
+                                    Validation.validatePinDistinctFromPassword(setupNewPin, setupLoginPw.ifBlank { null })?.let {
+                                        gateError = it
+                                        return@JnPrimaryButton
+                                    }
+                                    scope.launch {
+                                        gateBusy = true
+                                        gateError = null
+                                        runCatching {
+                                            repository.setOrChangeWalletPin(
+                                                settings = settings,
+                                                newPin = setupNewPin,
+                                                currentPin = null,
+                                                loginPassword = setupLoginPw.ifBlank { null }
+                                            )
+                                        }.onSuccess {
+                                            setupLoginPw = ""
+                                            setupNewPin = ""
+                                            setupConfirmPin = ""
+                                            walletUnlocked = true
+                                        }.onFailure {
+                                            gateError = it.message ?: "Unable to create Wallet PIN."
+                                        }
+                                        gateBusy = false
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
     }
 
     LazyColumn(
@@ -210,12 +534,32 @@ fun WalletScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("JN Naira Wallet", color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        Text(
-                            text = if (providerStatus.paystackConfigured) "Paystack Ready" else "Paystack Setup Pending",
-                            color = Color(0xFF6EE7B7),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = if (providerStatus.paystackConfigured) "Paystack Ready" else "Paystack Setup Pending",
+                                color = Color(0xFF6EE7B7),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color.White.copy(alpha = 0.14f),
+                                modifier = Modifier.clickable {
+                                    gatePin = ""
+                                    gateError = null
+                                    walletUnlocked = false
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Lock, contentDescription = "Lock Wallet", tint = Color.White, modifier = Modifier.size(12.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Lock", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
@@ -328,7 +672,7 @@ fun WalletScreen(
                     QuickTile("Cable TV", Icons.Default.Tv, mode == WalletMode.CABLE, Modifier.weight(1f)) {
                         mode = WalletMode.CABLE; errorMsg = null
                     }
-                    QuickTile("Withdraw", Icons.Default.AccountBalance, mode == WalletMode.WITHDRAWAL, Modifier.weight(1f)) {
+                    QuickTile("To Any Bank", Icons.Default.AccountBalance, mode == WalletMode.WITHDRAWAL, Modifier.weight(1f)) {
                         mode = WalletMode.WITHDRAWAL; errorMsg = null
                     }
                 }
@@ -367,7 +711,7 @@ fun WalletScreen(
                                         busy = true
                                         errorMsg = null
                                         runCatching {
-                                            onInitializePaystackDeposit(amt, Validation.newIdempotencyKey("psinit"))
+                                            onInitializePaystackDeposit(amt, Validation.newIdempotencyKey("psinit"), null)
                                         }.onSuccess { init ->
                                             activePaystackRef = init.reference
                                             CustomTabsIntent.Builder().build()
@@ -473,7 +817,7 @@ fun WalletScreen(
                             OutlinedTextField(
                                 value = sendPin,
                                 onValueChange = { sendPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("4-Digit Wallet PIN") },
+                                label = { Text("4-Digit Wallet PIN (different from Login Password)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true,
@@ -514,13 +858,202 @@ fun WalletScreen(
 
                         WalletMode.RECEIVE -> {
                             Text("Receive Money", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Slate900)
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("Share your JN Wallet details with senders:", fontSize = 12.sp, color = Slate500)
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text("1. From another JN CONNECT user:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Slate700)
+                            Spacer(modifier = Modifier.height(6.dp))
                             Surface(shape = RoundedCornerShape(14.dp), color = Slate100, modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text("Account Number: $accountNumber", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = Slate900)
-                                    Text("Username: @${currentUser.handle}", fontSize = 13.sp, color = Emerald700)
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text("JN Account: $accountNumber", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = Slate900)
+                                        Text("Username: @${currentUser.handle}", fontSize = 12.sp, color = Emerald700)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("JN Account", accountNumber))
+                                            feedbackMsg = "Copied JN wallet number: $accountNumber"
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy JN account", tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+                            HorizontalDivider(color = Slate200)
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("2. Receive from Other Nigerian Banks", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Slate900)
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            checkingIncoming = true
+                                            errorMsg = null
+                                            runCatching { repository.checkBankReceiveDeposits() }
+                                                .onSuccess { list ->
+                                                    incomingBankRefs = list
+                                                    feedbackMsg = if (list.isEmpty()) {
+                                                        "No new uncredited bank transfers found yet."
+                                                    } else {
+                                                        "Found ${list.size} settled bank transfer(s) ready to credit."
+                                                    }
+                                                }
+                                                .onFailure { errorMsg = it.message }
+                                            checkingIncoming = false
+                                        }
+                                    },
+                                    enabled = !checkingIncoming
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (checkingIncoming) "Checking..." else "Check Incoming", fontSize = 11.sp)
+                                }
+                            }
+
+                            if (bankReceiveLoading) {
+                                Text("Loading bank receiving account...", fontSize = 12.sp, color = Slate500)
+                            } else if (bankReceiveInfo?.virtualAccountAvailable == true) {
+                                val info = bankReceiveInfo!!
+                                Surface(shape = RoundedCornerShape(14.dp), color = Emerald50, modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("${info.bankName} · Dedicated Account", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                            Text(info.accountNumber, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace, color = Slate900)
+                                            Text(info.accountName, fontSize = 12.sp, color = Slate700)
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                cm.setPrimaryClip(ClipData.newPlainText("Bank Account", info.accountNumber))
+                                                feedbackMsg = "Copied ${info.bankName} account: ${info.accountNumber}"
+                                            }
+                                        ) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy bank account", tint = Emerald700, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = bankReceiveInfo?.message?.takeIf { it.isNotBlank() }
+                                        ?: "Receive transfers directly from GTBank, Access, Zenith, OPay, Kuda, or any Nigerian bank via Instant Bank Transfer.",
+                                    fontSize = 12.sp,
+                                    color = Slate500
+                                )
+                            }
+
+                            if (incomingBankRefs.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                incomingBankRefs.forEach { item ->
+                                    Surface(shape = RoundedCornerShape(12.dp), color = Emerald50, modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            modifier = Modifier.padding(10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(Validation.formatCurrency(item.amount), fontWeight = FontWeight.Bold, color = Slate900, fontFamily = FontFamily.Monospace)
+                                                Text("${item.channel} · ${item.reference}", fontSize = 10.sp, color = Emerald700)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        busy = true; errorMsg = null
+                                                        runCatching { onVerifyPaystackDeposit(item.reference) }
+                                                            .onSuccess { res ->
+                                                                if (res.verified && res.receipt != null) {
+                                                                    selectedReceipt = res.receipt
+                                                                    feedbackMsg = "Credited ${Validation.formatCurrency(res.amount)} from Nigerian bank transfer."
+                                                                    incomingBankRefs = incomingBankRefs.filterNot { it.reference == item.reference }
+                                                                } else {
+                                                                    errorMsg = res.message
+                                                                }
+                                                            }
+                                                            .onFailure { errorMsg = it.message }
+                                                        busy = false
+                                                    }
+                                                },
+                                                enabled = !busy,
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) {
+                                                Text("Verify & Credit", fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = bankReceiveAmount,
+                                onValueChange = { bankReceiveAmount = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                                label = { Text("Instant Bank Transfer Amount (₦)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            JnPrimaryButton(
+                                text = if (busy) "Opening Bank Transfer..." else "Get Transfer Account (Any Bank)",
+                                enabled = !busy,
+                                onClick = {
+                                    val amt = bankReceiveAmount.toDoubleOrNull() ?: 0.0
+                                    scope.launch {
+                                        busy = true; errorMsg = null
+                                        runCatching {
+                                            onInitializePaystackDeposit(
+                                                amt,
+                                                Validation.newIdempotencyKey("psbank"),
+                                                listOf("bank_transfer", "bank", "ussd")
+                                            )
+                                        }.onSuccess { init ->
+                                            activePaystackRef = init.reference
+                                            CustomTabsIntent.Builder().build()
+                                                .launchUrl(context, Uri.parse(init.authorizationUrl))
+                                        }.onFailure { errorMsg = it.message }
+                                        busy = false
+                                    }
+                                }
+                            )
+                            if (activePaystackRef.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true; errorMsg = null
+                                            runCatching { onVerifyPaystackDeposit(activePaystackRef) }
+                                                .onSuccess { res ->
+                                                    if (res.verified && res.receipt != null) {
+                                                        selectedReceipt = res.receipt
+                                                        feedbackMsg = "Verified ${Validation.formatCurrency(res.amount)} bank transfer."
+                                                        activePaystackRef = ""
+                                                    } else {
+                                                        errorMsg = res.message
+                                                    }
+                                                }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    enabled = !busy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Verify Bank Transfer Ref: $activePaystackRef", fontSize = 12.sp)
                                 }
                             }
                         }
@@ -560,7 +1093,7 @@ fun WalletScreen(
                             OutlinedTextField(
                                 value = billPin,
                                 onValueChange = { billPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("4-Digit Wallet PIN") },
+                                label = { Text("4-Digit Wallet PIN (different from Login Password)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true,
@@ -633,7 +1166,7 @@ fun WalletScreen(
                             OutlinedTextField(
                                 value = billPin,
                                 onValueChange = { billPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("4-Digit Wallet PIN") },
+                                label = { Text("4-Digit Wallet PIN (different from Login Password)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true,
@@ -702,7 +1235,7 @@ fun WalletScreen(
                             OutlinedTextField(
                                 value = billPin,
                                 onValueChange = { billPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("4-Digit Wallet PIN") },
+                                label = { Text("4-Digit Wallet PIN (different from Login Password)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true,
@@ -774,7 +1307,7 @@ fun WalletScreen(
                             OutlinedTextField(
                                 value = billPin,
                                 onValueChange = { billPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("4-Digit Wallet PIN") },
+                                label = { Text("4-Digit Wallet PIN (different from Login Password)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true,
@@ -805,26 +1338,87 @@ fun WalletScreen(
                         }
 
                         WalletMode.WITHDRAWAL -> {
-                            Text("Withdraw to Bank", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Slate900)
+                            Text("Transfer to Any Nigerian Bank", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Slate900)
                             Spacer(modifier = Modifier.height(8.dp))
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                NigeriaBills.NIGERIAN_BANKS.forEach { bank ->
-                                    FilterChip(
-                                        selected = selectedBank == bank,
-                                        onClick = { selectedBank = bank },
-                                        label = { Text(bank.substringBefore(" "), fontSize = 11.sp) }
-                                    )
-                                }
-                            }
                             OutlinedTextField(
-                                value = bankAccountNum,
-                                onValueChange = { bankAccountNum = it.filter(Char::isDigit).take(10) },
-                                label = { Text("10-Digit NUBAN Account Number") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                value = bankSearchQuery,
+                                onValueChange = { bankSearchQuery = it.take(40) },
+                                label = { Text("Search Nigerian bank (e.g. GTBank, OPay, Access)") },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(14.dp)
                             )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val filteredBanks = remember(banksDirectory, bankSearchQuery, selectedBankOption) {
+                                val q = bankSearchQuery.trim().lowercase()
+                                val matches = if (q.isBlank()) banksDirectory else banksDirectory.filter {
+                                    it.name.lowercase().contains(q) || it.code.contains(q)
+                                }
+                                val list = matches.take(12).toMutableList()
+                                if (list.none { it.code == selectedBankOption.code }) {
+                                    list.add(0, selectedBankOption)
+                                }
+                                list
+                            }
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                filteredBanks.forEach { bank ->
+                                    FilterChip(
+                                        selected = selectedBankOption.code == bank.code,
+                                        onClick = {
+                                            selectedBankOption = bank
+                                            resolvedBankAccount = null
+                                        },
+                                        label = { Text(bank.name.substringBefore(" ("), fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = bankAccountNum,
+                                    onValueChange = {
+                                        bankAccountNum = it.filter(Char::isDigit).take(10)
+                                        resolvedBankAccount = null
+                                    },
+                                    label = { Text("10-Digit NUBAN Account Number") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            resolvingBank = true
+                                            errorMsg = null
+                                            runCatching {
+                                                repository.resolveBankAccount(
+                                                    accountNumber = bankAccountNum,
+                                                    bankCode = selectedBankOption.code,
+                                                    bankName = selectedBankOption.name
+                                                )
+                                            }.onSuccess { resolvedBankAccount = it }
+                                                .onFailure { errorMsg = it.message }
+                                            resolvingBank = false
+                                        }
+                                    },
+                                    enabled = !resolvingBank && bankAccountNum.length == 10,
+                                    shape = RoundedCornerShape(14.dp)
+                                ) {
+                                    Text(if (resolvingBank) "..." else "Verify Name", fontSize = 11.sp)
+                                }
+                            }
+                            if (resolvedBankAccount != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Surface(shape = RoundedCornerShape(12.dp), color = Emerald50, modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(resolvedBankAccount!!.accountName, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Slate900)
+                                        Text("${selectedBankOption.name} · $bankAccountNum", fontSize = 11.sp, color = Emerald700)
+                                    }
+                                }
+                            }
                             Spacer(modifier = Modifier.height(8.dp))
                             OutlinedTextField(
                                 value = withdrawAmount,
@@ -839,7 +1433,7 @@ fun WalletScreen(
                             OutlinedTextField(
                                 value = billPin,
                                 onValueChange = { billPin = it.filter(Char::isDigit).take(4) },
-                                label = { Text("4-Digit Wallet PIN") },
+                                label = { Text("4-Digit Wallet PIN (different from Login Password)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 singleLine = true,
@@ -848,7 +1442,7 @@ fun WalletScreen(
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             JnPrimaryButton(
-                                text = if (busy) "Submitting..." else "Confirm Withdrawal",
+                                text = if (busy) "Sending..." else "Send to ${selectedBankOption.name.substringBefore(" ")}",
                                 enabled = !busy,
                                 onClick = {
                                     val amt = withdrawAmount.toDoubleOrNull() ?: 0.0
@@ -856,12 +1450,22 @@ fun WalletScreen(
                                         busy = true; errorMsg = null
                                         runCatching {
                                             repository.executeWalletTransaction(
-                                                me = currentUser, wallet = wallet, settings = settings,
+                                                me = currentUser,
+                                                wallet = wallet,
+                                                settings = settings,
                                                 idempotencyKey = Validation.newIdempotencyKey("wdr"),
-                                                type = "withdrawal", amount = amt, pin = billPin,
-                                                bankName = selectedBank, accountNumber = bankAccountNum
+                                                type = "withdrawal",
+                                                amount = amt,
+                                                pin = billPin,
+                                                bankName = selectedBankOption.name,
+                                                bankCode = selectedBankOption.code,
+                                                accountNumber = bankAccountNum,
+                                                resolvedAccountName = resolvedBankAccount?.accountName.orEmpty()
                                             )
-                                        }.onSuccess { selectedReceipt = it; billPin = ""; withdrawAmount = "" }
+                                        }.onSuccess {
+                                            selectedReceipt = it
+                                            billPin = ""; withdrawAmount = ""; resolvedBankAccount = null
+                                        }
                                             .onFailure { errorMsg = it.message }
                                         busy = false
                                     }

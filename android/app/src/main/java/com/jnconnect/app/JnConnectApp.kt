@@ -20,8 +20,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -40,7 +42,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,15 +53,20 @@ import com.jnconnect.app.ui.screens.AuthPortalScreen
 import com.jnconnect.app.ui.screens.CommentsBottomSheet
 import com.jnconnect.app.ui.screens.JnOpeningLogoScreen
 import com.jnconnect.app.ui.screens.ComposeBottomSheet
+import com.jnconnect.app.ui.screens.CreateStoryBottomSheet
 import com.jnconnect.app.ui.screens.FeedScreen
+import com.jnconnect.app.ui.screens.LiveScreen
 import com.jnconnect.app.ui.screens.MessagesScreen
+import com.jnconnect.app.ui.screens.PagesScreen
 import com.jnconnect.app.ui.screens.ProfileScreen
 import com.jnconnect.app.ui.screens.ProfileSetupScreen
 import com.jnconnect.app.ui.screens.ReelsScreen
 import com.jnconnect.app.ui.screens.SettingsScreen
 import com.jnconnect.app.ui.screens.SettingsSection
+import com.jnconnect.app.ui.screens.StoryViewerDialog
 import com.jnconnect.app.ui.screens.WalletMode
 import com.jnconnect.app.ui.screens.WalletScreen
+import com.jnconnect.app.ui.screens.buildStoryGroups
 import com.jnconnect.app.ui.theme.Emerald50
 import com.jnconnect.app.ui.theme.Emerald600
 import com.jnconnect.app.ui.theme.Emerald700
@@ -68,7 +74,6 @@ import com.jnconnect.app.ui.theme.ReelsDark
 import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.ui.theme.SurfaceBg
-import com.jnconnect.app.util.Validation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -84,6 +89,10 @@ fun JnConnectRoot(
 
     var composeOpen by remember { mutableStateOf(false) }
     var composeDefaultType by remember { mutableStateOf("photo") }
+    var composeDefaultPageId by remember { mutableStateOf<String?>(null) }
+    var createStoryOpen by remember { mutableStateOf(false) }
+    var activeStoryGroupIndex by remember { mutableStateOf<Int?>(null) }
+    var openCreatePageInProfile by remember { mutableStateOf(false) }
     var commentsPost by remember { mutableStateOf<Post?>(null) }
     var walletInitialMode by remember { mutableStateOf(WalletMode.NONE) }
     var walletInitialRecipient by remember { mutableStateOf<PublicProfile?>(null) }
@@ -151,6 +160,12 @@ fun JnConnectRoot(
     val blockedUids = remember(state.blockedUsers) {
         state.blockedUsers.map { it.blockedUid }.toSet()
     }
+    val storyGroups = remember(state.stories, blockedUids, state.viewedStoryIds, profile.uid) {
+        buildStoryGroups(state.stories, blockedUids, state.viewedStoryIds, profile.uid)
+    }
+    val activeLiveCount = remember(state.liveStreams, blockedUids) {
+        state.liveStreams.count { it.status == "live" && it.hostUid !in blockedUids }
+    }
     val isReels = state.activeTab == AppTab.REELS
 
     Column(
@@ -177,6 +192,22 @@ fun JnConnectRoot(
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { viewModel.openPages(null) }) {
+                            Icon(
+                                imageVector = Icons.Default.Flag,
+                                contentDescription = "Pages",
+                                tint = if (state.activeTab == AppTab.PAGES) Emerald600 else Slate500
+                            )
+                        }
+
+                        IconButton(onClick = { viewModel.selectTab(AppTab.LIVE) }) {
+                            Icon(
+                                imageVector = Icons.Default.Sensors,
+                                contentDescription = "Live",
+                                tint = if (state.activeTab == AppTab.LIVE || activeLiveCount > 0) Color(0xFFE11D48) else Slate500
+                            )
+                        }
+
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Emerald50,
@@ -189,11 +220,10 @@ fun JnConnectRoot(
                                 Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Emerald700, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = Validation.formatCurrency(wallet.balance),
+                                    text = "Wallet",
                                     color = Emerald700,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace
+                                    fontSize = 12.sp
                                 )
                             }
                         }
@@ -226,8 +256,18 @@ fun JnConnectRoot(
                     likedPostIds = state.likedPostIds,
                     blockedUids = blockedUids,
                     soundOn = state.globalSoundOn,
+                    activeLiveCount = activeLiveCount,
+                    storyGroups = storyGroups,
+                    onOpenCreateStory = { createStoryOpen = true },
+                    onOpenStoryGroup = { idx -> activeStoryGroupIndex = idx },
                     onToggleSound = { viewModel.toggleGlobalSound() },
-                    onOpenCompose = { type -> composeDefaultType = type; composeOpen = true },
+                    onOpenCompose = { type ->
+                        composeDefaultPageId = null
+                        composeDefaultType = type
+                        composeOpen = true
+                    },
+                    onOpenLive = { viewModel.selectTab(AppTab.LIVE) },
+                    onOpenPages = { pageId -> viewModel.openPages(pageId) },
                     onToggleLike = { post -> scope.launch { viewModel.toggleLike(post) } },
                     onOpenComments = { post -> commentsPost = post },
                     onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } },
@@ -238,7 +278,63 @@ fun JnConnectRoot(
                         walletInitialRecipient = target
                         viewModel.selectTab(AppTab.WALLET)
                     },
-                    onViewProfile = { target -> viewModel.openProfile(target) }
+                    onViewProfile = { target ->
+                        openCreatePageInProfile = false
+                        viewModel.openProfile(target)
+                    }
+                )
+
+                AppTab.PAGES -> PagesScreen(
+                    currentUser = profile,
+                    pages = state.pages,
+                    posts = state.posts,
+                    followingPageIds = state.followingPageIds,
+                    likedPostIds = state.likedPostIds,
+                    blockedUids = blockedUids,
+                    selectedPageId = state.selectedPageId,
+                    soundOn = state.globalSoundOn,
+                    repository = viewModel.repository,
+                    onCreatePageInProfile = {
+                        openCreatePageInProfile = true
+                        viewModel.selectTab(AppTab.PROFILE)
+                    },
+                    onSelectPage = { id -> viewModel.selectPage(id) },
+                    onToggleFollowPage = { page -> scope.launch { viewModel.toggleFollowPage(page) } },
+                    onCreatePostAsPage = { page, type ->
+                        composeDefaultPageId = page.id
+                        composeDefaultType = type
+                        composeOpen = true
+                    },
+                    onToggleLike = { post -> scope.launch { viewModel.toggleLike(post) } },
+                    onOpenComments = { post -> commentsPost = post },
+                    onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } },
+                    onToggleSound = { viewModel.toggleGlobalSound() }
+                )
+
+                AppTab.LIVE -> LiveScreen(
+                    currentUser = profile,
+                    profiles = state.profiles,
+                    liveStreams = state.liveStreams,
+                    followingIds = state.followingIds,
+                    blockedUids = blockedUids,
+                    repository = viewModel.repository,
+                    onStartLive = { title, topic -> viewModel.startLiveStream(title, topic) },
+                    onEndLive = { id -> viewModel.endLiveStream(id) },
+                    onJoinViewer = { id -> viewModel.joinLiveViewer(id) },
+                    onLeaveViewer = { id -> viewModel.leaveLiveViewer(id) },
+                    onLikeLive = { id -> viewModel.likeLiveStream(id) },
+                    onSendLiveComment = { id, text -> viewModel.sendLiveComment(id, text) },
+                    onToggleFollow = { target -> scope.launch { viewModel.toggleFollow(target) } },
+                    onOpenSendMoney = { target ->
+                        walletInitialMode = WalletMode.TRANSFER
+                        walletInitialRecipient = target
+                        viewModel.selectTab(AppTab.WALLET)
+                    },
+                    onViewProfile = { target -> viewModel.openProfile(target) },
+                    onOpenComposeVideo = {
+                        composeDefaultType = "video"
+                        composeOpen = true
+                    }
                 )
 
                 AppTab.REELS -> Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -280,7 +376,7 @@ fun JnConnectRoot(
                         viewModel.selectTab(AppTab.SETTINGS)
                     },
                     onVerifyPaystackDeposit = { ref -> viewModel.verifyPaystackDeposit(ref) },
-                    onInitializePaystackDeposit = { amt, key -> viewModel.initializePaystackDeposit(amt, key) }
+                    onInitializePaystackDeposit = { amt, key, channels -> viewModel.initializePaystackDeposit(amt, key, channels) }
                 )
 
                 AppTab.MESSAGES -> MessagesScreen(
@@ -306,19 +402,22 @@ fun JnConnectRoot(
                         currentUser = profile,
                         targetProfile = target,
                         posts = state.posts,
+                        pages = state.pages,
                         isFollowing = target.uid in state.followingIds,
-                        walletBalance = wallet.balance,
                         soundOn = state.globalSoundOn,
                         onToggleSound = { viewModel.toggleGlobalSound() },
                         repository = viewModel.repository,
                         openEditorInitially = openProfileEditor,
+                        openCreatePageInitially = openCreatePageInProfile,
+                        onConsumeOpenCreatePage = { openCreatePageInProfile = false },
                         onBack = if (target.uid != profile.uid) { { viewModel.selectTab(AppTab.FEED) } } else null,
                         onOpenSettings = {
                             openProfileEditor = false
+                            openCreatePageInProfile = false
                             settingsSection = SettingsSection.MENU
                             viewModel.selectTab(AppTab.SETTINGS)
                         },
-                        onOpenWallet = { viewModel.selectTab(AppTab.WALLET) },
+                        onOpenPage = { pageId -> viewModel.openPages(pageId) },
                         onToggleFollow = { t -> scope.launch { viewModel.toggleFollow(t) } },
                         onOpenChat = { t -> viewModel.openChatWith(t) },
                         onOpenSendMoney = { t ->
@@ -378,8 +477,9 @@ fun JnConnectRoot(
                         .size(width = 46.dp, height = 36.dp)
                         .background(Emerald600, RoundedCornerShape(12.dp))
                         .clickable {
-                            composeDefaultType = if (isReels) "video" else "photo"
-                            composeOpen = true
+                        composeDefaultPageId = null
+                        composeDefaultType = if (isReels) "video" else "photo"
+                        composeOpen = true
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -398,11 +498,19 @@ fun JnConnectRoot(
     }
 
     if (composeOpen) {
+        val ownedPages = remember(state.pages, profile.uid) {
+            state.pages.filter { it.ownerUid == profile.uid }
+        }
         ComposeBottomSheet(
             defaultMediaType = composeDefaultType,
             repository = viewModel.repository,
             currentUser = profile,
-            onDismiss = { composeOpen = false }
+            ownedPages = ownedPages,
+            defaultPageId = composeDefaultPageId,
+            onDismiss = {
+                composeOpen = false
+                composeDefaultPageId = null
+            }
         )
     }
 
@@ -412,6 +520,35 @@ fun JnConnectRoot(
             currentUser = profile,
             repository = viewModel.repository,
             onDismiss = { commentsPost = null }
+        )
+    }
+
+    if (createStoryOpen) {
+        CreateStoryBottomSheet(
+            currentUser = profile,
+            repository = viewModel.repository,
+            onDismiss = { createStoryOpen = false }
+        )
+    }
+
+    if (activeStoryGroupIndex != null && storyGroups.isNotEmpty()) {
+        StoryViewerDialog(
+            groups = storyGroups,
+            initialGroupIndex = activeStoryGroupIndex!!,
+            currentUser = profile,
+            profiles = state.profiles,
+            repository = viewModel.repository,
+            soundOn = state.globalSoundOn,
+            onToggleSound = { viewModel.toggleGlobalSound() },
+            onMarkViewed = { storyId, reaction ->
+                scope.launch { viewModel.markStoryViewed(storyId, reaction) }
+            },
+            onDeleteStory = { story -> viewModel.deleteStory(story) },
+            onSendStoryReply = { target, story, text ->
+                val preview = story.text.take(40).ifBlank { story.mediaType }
+                viewModel.sendDirectMessage(target, "Replied to your Story ($preview): $text")
+            },
+            onClose = { activeStoryGroupIndex = null }
         )
     }
 }

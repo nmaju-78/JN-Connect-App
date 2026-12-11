@@ -96,6 +96,7 @@ import com.jnconnect.app.ui.theme.Emerald50
 import com.jnconnect.app.ui.theme.Emerald600
 import com.jnconnect.app.ui.theme.Emerald700
 import com.jnconnect.app.ui.theme.ReelsDark
+import com.jnconnect.app.ui.theme.Rose50
 import com.jnconnect.app.ui.theme.Rose600
 import com.jnconnect.app.ui.theme.Slate100
 import com.jnconnect.app.ui.theme.Slate200
@@ -1248,7 +1249,14 @@ fun CommentsBottomSheet(
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val comments by repository.observePostComments(post.id).collectAsState(initial = emptyList())
+    var loadError by remember(post.id) { mutableStateOf<String?>(null) }
+    var sendError by remember(post.id) { mutableStateOf<String?>(null) }
+    val commentsFlow = remember(post.id) {
+        repository.observePostComments(post.id) { errMsg ->
+            loadError = errMsg.ifBlank { null }
+        }
+    }
+    val comments by commentsFlow.collectAsState(initial = emptyList())
     var commentText by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
 
@@ -1266,6 +1274,24 @@ fun CommentsBottomSheet(
                 color = Slate900
             )
             Spacer(modifier = Modifier.height(10.dp))
+
+            val activeError = sendError ?: loadError
+            if (!activeError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Rose50,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                ) {
+                    Text(
+                        text = activeError,
+                        color = Rose600,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
 
             LazyColumn(
                 modifier = Modifier
@@ -1299,7 +1325,10 @@ fun CommentsBottomSheet(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = commentText,
-                    onValueChange = { commentText = it.take(Validation.COMMENT_MAX) },
+                    onValueChange = {
+                        commentText = it.take(Validation.COMMENT_MAX)
+                        sendError = null
+                    },
                     placeholder = { Text("Add a comment...") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -1311,8 +1340,12 @@ fun CommentsBottomSheet(
                     onClick = {
                         scope.launch {
                             sending = true
+                            sendError = null
                             runCatching { repository.addComment(post, currentUser, commentText) }
                                 .onSuccess { commentText = "" }
+                                .onFailure { err ->
+                                    sendError = err.message ?: "Unable to post comment. Please try again."
+                                }
                             sending = false
                         }
                     },

@@ -102,6 +102,7 @@ type HistoryFilter =
 
 interface ProviderStatus {
   paystackConfigured: boolean;
+  paystackMode?: 'live' | 'test' | 'unconfigured';
   billsConfigured: boolean;
   transferProvider: string;
   billsProvider: string;
@@ -276,7 +277,7 @@ export function WalletView({
         if (!active || !banks.length) return;
         const seenCodes = new Set<string>();
         const merged: NigerianBankOption[] = [];
-        for (const b of [...NIGERIAN_BANK_OPTIONS, ...banks]) {
+        for (const b of [...banks, ...NIGERIAN_BANK_OPTIONS]) {
           if (!seenCodes.has(b.code)) {
             seenCodes.add(b.code);
             merged.push(b);
@@ -914,7 +915,10 @@ export function WalletView({
                     maxLength={4}
                     required
                     value={gatePin}
-                    onChange={(e) => setGatePin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    onChange={(e) => {
+                      setGateError(null);
+                      setGatePin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    }}
                     placeholder="••••"
                     className="w-full min-h-[46px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-xl tracking-[0.4em] text-center"
                   />
@@ -930,9 +934,10 @@ export function WalletView({
                     maxLength={4}
                     required
                     value={gateConfirmPin}
-                    onChange={(e) =>
-                      setGateConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))
-                    }
+                    onChange={(e) => {
+                      setGateError(null);
+                      setGateConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    }}
                     placeholder="••••"
                     className="w-full min-h-[46px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-xl tracking-[0.4em] text-center"
                   />
@@ -940,12 +945,15 @@ export function WalletView({
                 {hasPasswordProvider && (
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Login Password (to keep PIN separate)
+                      Login Password (required to confirm PIN is different)
                     </label>
                     <input
                       type="password"
                       value={gateLoginPassword}
-                      onChange={(e) => setGateLoginPassword(e.target.value)}
+                      onChange={(e) => {
+                        setGateError(null);
+                        setGateLoginPassword(e.target.value);
+                      }}
                       placeholder="Enter your Login Password"
                       className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
                     />
@@ -962,7 +970,11 @@ export function WalletView({
 
             <button
               type="submit"
-              disabled={gateSubmitting || gatePin.length !== 4}
+              disabled={
+                gateSubmitting ||
+                gatePin.length !== 4 ||
+                (!settings.pinSet && gateConfirmPin.length !== 4)
+              }
               className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
             >
               {gateSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -1064,7 +1076,10 @@ export function WalletView({
             {hideBalance ? '₦••••••' : formatCurrency(wallet.balance)}
           </p>
           <p className="text-[11px] text-emerald-200 mt-1">
-            @{currentUser.handle} · Verified Paystack deposits & confirmed Naira transfers
+            @{currentUser.handle} ·{' '}
+            {providerStatus?.paystackMode === 'test'
+              ? 'Paystack Test Mode active'
+              : 'Verified Paystack deposits & confirmed Naira transfers'}
           </p>
         </div>
 
@@ -1585,6 +1600,35 @@ export function WalletView({
                 <p>
                   Bank withdrawals require <span className="font-mono">PAYSTACK_SECRET_KEY</span> on the server. Unverified withdrawals never alter your balance.
                 </p>
+              </div>
+            )}
+
+            {activeModal === 'withdrawal' && providerStatus?.paystackMode === 'test' && (
+              <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-2">
+                <p className="font-semibold">Paystack Test Mode Active (3 Live Bank Lookups/Day Limit)</p>
+                <p className="leading-relaxed">
+                  Your server is using a Paystack Test key (<span className="font-mono">sk_test_...</span>). Test mode limits real Nigerian bank verifications to 3 per day. For real bank transfers, update <span className="font-mono">PAYSTACK_SECRET_KEY</span> in Secrets to your Live Secret Key (<span className="font-mono">sk_live_...</span>), or tap below to test with Paystack Test Bank.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const testAcct = withdrawAccount.length === 10 ? withdrawAccount : '0000000000';
+                    setBankOptions((prev) =>
+                      prev.some((b) => b.code === '001')
+                        ? prev
+                        : [{ name: 'Paystack Test Bank (001)', code: '001' }, ...prev]
+                    );
+                    setBankSearchQuery('');
+                    setWithdrawBankCode('001');
+                    setWithdrawBank('Paystack Test Bank (001)');
+                    setWithdrawAccount(testAcct);
+                    setVerifiedBankHolder(null);
+                    setActionError(null);
+                  }}
+                  className="min-h-[36px] px-3 rounded-xl bg-amber-900 hover:bg-slate-900 text-white font-semibold text-xs cursor-pointer transition-colors"
+                >
+                  Use Paystack Test Bank (001)
+                </button>
               </div>
             )}
 
@@ -2163,8 +2207,25 @@ export function WalletView({
                   )}
 
                 {actionError && (
-                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
-                    {actionError}
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 space-y-2">
+                    <p>{actionError}</p>
+                    {activeModal === 'withdrawal' &&
+                      providerStatus?.paystackMode === 'test' &&
+                      /001|test mode|daily limit/i.test(actionError) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const testBank = bankOptions.find((b) => b.code === '001');
+                            setWithdrawBankCode('001');
+                            setWithdrawBank(testBank?.name || 'Paystack Test Bank (001)');
+                            setVerifiedBankHolder(null);
+                            setActionError(null);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold text-[11px] cursor-pointer hover:bg-slate-800"
+                        >
+                          Switch to Paystack Test Bank (001)
+                        </button>
+                      )}
                   </div>
                 )}
 

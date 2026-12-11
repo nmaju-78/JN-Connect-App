@@ -400,6 +400,7 @@ data class WalletTransaction(
 
 data class ProviderStatus(
     val paystackConfigured: Boolean = false,
+    val paystackMode: String = "unconfigured",
     val billsConfigured: Boolean = false,
     val transferProvider: String = "Paystack",
     val billsProvider: String = "VTpass",

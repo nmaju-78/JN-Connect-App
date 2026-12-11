@@ -214,8 +214,9 @@ export function useAuthAndProfile() {
     setProfileLoading(true);
     let profileLoaded = false;
     let walletLoaded = false;
+    let settingsLoaded = false;
     const markDone = () => {
-      if (profileLoaded && walletLoaded) {
+      if (profileLoaded && walletLoaded && settingsLoaded) {
         setProfileLoading(false);
       }
     };
@@ -262,6 +263,8 @@ export function useAuthAndProfile() {
       doc(db, 'userSettings', user.uid),
       (snap) => {
         setSettings(snap.exists() ? (snap.data() as UserSettings) : null);
+        settingsLoaded = true;
+        markDone();
       },
       (error) => {
         handleFirestoreError(error, OperationType.GET, settingsPath);
@@ -338,6 +341,15 @@ export function useAuthAndProfile() {
           { ...dirPayload, lookupKey: `a_${acctNum}` },
           { merge: true }
         );
+
+        const settingsSnap = await getDoc(doc(db, 'userSettings', user.uid));
+        if (!settingsSnap.exists()) {
+          await setDoc(doc(db, 'userSettings', user.uid), {
+            ...buildDefaultUserSettings(user.uid),
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
       } catch {
         // Non-fatal background upgrade
       }

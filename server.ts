@@ -173,6 +173,7 @@ interface PinAttemptState {
 interface ProcessedWalletResponse {
   ok: true;
   sandboxMode: false;
+  gatewayStatus?: 'success' | 'pending';
   reference: string;
   idempotencyKey: string;
   provider: string;
@@ -589,6 +590,279 @@ function readFirestoreTimestampMs(fields: Record<string, FirestoreRestValue> | n
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+const FIRESTORE_MEDIA_CHUNK_BYTES = 512 * 1024; // 512 KB per Firestore chunk (< 600 KB rule limit)
+const MAX_PERSISTENT_MEDIA_BYTES = 50 * 1024 * 1024; // 50 MB max per persisted media file
+const mediaHydrationInFlight = new Map<string, Promise<boolean>>();
+
+function mediaFilenameToFileId(filename: string): string {
+  return filename.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+}
+
+function getFirestoreDocumentNamePrefix(): string {
+  return `projects/${firebaseProjectId}/databases/${firestoreDatabaseId}/documents`;
+}
+
+function getFirestoreCommitUrl(): string {
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:commit`;
+}
+
+async function persistMediaToFirestore(
+  localPath: string,
+  filename: string,
+  mimeType: string,
+  ownerUid: string,
+  idToken: string
+): Promise<boolean> {
+  if (!firebaseProjectId || !idToken || !ownerUid) return false;
+  const fileId = mediaFilenameToFileId(filename);
+  if (!fileId) return false;
+
+  const stat = await fs.promises.stat(localPath).catch(() => null);
+  if (!stat || stat.size <= 0 || stat.size > MAX_PERSISTENT_MEDIA_BYTES) {
+    return false;
+  }
+
+  const chunkCount = Math.ceil(stat.size / FIRESTORE_MEDIA_CHUNK_BYTES);
+  if (chunkCount < 1 || chunkCount > 120) {
+    return false;
+  }
+
+  const prefix = getFirestoreDocumentNamePrefix();
+  const commitUrl = getFirestoreCommitUrl();
+
+  const fileHandle = await fs.promises.open(localPath, 'r');
+  try {
+    const readChunk = async (index: number): Promise<Buffer> => {
+      const start = index * FIRESTORE_MEDIA_CHUNK_BYTES;
+      const len = Math.min(FIRESTORE_MEDIA_CHUNK_BYTES, stat.size - start);
+      const buf = Buffer.allocUnsafe(len);
+      const { bytesRead } = await fileHandle.read(buf, 0, len, start);
+      return bytesRead === len ? buf : buf.subarray(0, bytesRead);
+    };
+
+    const commitWrites = async (writes: Array<Record<string, unknown>>): Promise<void> => {
+      let lastErr: Error | null = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const resp = await fetch(commitUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ writes }),
+          });
+          if (resp.ok) {
+            return;
+          }
+          const errText = await resp.text().catch(() => '');
+          const err = new Error(`Firestore media commit failed (${resp.status}): ${errText.slice(0, 220)}`);
+          if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+            continue;
+          }
+          throw err;
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+            continue;
+          }
+          throw lastErr;
+        }
+      }
+      if (lastErr) throw lastErr;
+    };
+
+    const makeChunkWrite = (chunkIndex: number, dataBuf: Buffer): Record<string, unknown> => ({
+      update: {
+        name: `${prefix}/mediaFiles/${fileId}/chunks/${chunkIndex}`,
+        fields: {
+          fileId: { stringValue: fileId },
+          chunkIndex: { integerValue: String(chunkIndex) },
+          ownerUid: { stringValue: ownerUid },
+          data: { bytesValue: dataBuf.toString('base64') },
+        },
+      },
+      currentDocument: { exists: false },
+    });
+
+    // First atomic commit creates the manifest + initial chunks so master-gate rules validate atomically
+    const firstBatchWrites: Array<Record<string, unknown>> = [
+      {
+        update: {
+          name: `${prefix}/mediaFiles/${fileId}`,
+          fields: {
+            id: { stringValue: fileId },
+            ownerUid: { stringValue: ownerUid },
+            filename: { stringValue: filename.slice(0, 160) },
+            mimeType: { stringValue: (mimeType || 'video/mp4').slice(0, 64) },
+            size: { integerValue: String(stat.size) },
+            chunkCount: { integerValue: String(chunkCount) },
+            visibility: { stringValue: 'public' },
+          },
+        },
+        updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: false },
+      },
+    ];
+
+    const firstChunkLimit = Math.min(chunkCount, 3);
+    for (let i = 0; i < firstChunkLimit; i += 1) {
+      const buf = await readChunk(i);
+      if (buf.length > 0) {
+        firstBatchWrites.push(makeChunkWrite(i, buf));
+      }
+    }
+    await commitWrites(firstBatchWrites);
+
+    // Remaining chunks written in 4-chunk batches (~2.7 MB base64 JSON per request)
+    for (let startIdx = firstChunkLimit; startIdx < chunkCount; startIdx += 4) {
+      const endIdx = Math.min(chunkCount, startIdx + 4);
+      const writes: Array<Record<string, unknown>> = [];
+      for (let i = startIdx; i < endIdx; i += 1) {
+        const buf = await readChunk(i);
+        if (buf.length > 0) {
+          writes.push(makeChunkWrite(i, buf));
+        }
+      }
+      if (writes.length > 0) {
+        await commitWrites(writes);
+      }
+    }
+
+    return true;
+  } catch (err) {
+    console.warn('Persistent media backup skipped:', err instanceof Error ? err.message : err);
+    return false;
+  } finally {
+    await fileHandle.close().catch(() => undefined);
+  }
+}
+
+async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
+  if (!firebaseProjectId || !SAFE_MEDIA_FILENAME.test(filename)) return false;
+  const resolved = path.resolve(UPLOAD_DIR, filename);
+  if (!resolved.startsWith(UPLOAD_DIR + path.sep)) return false;
+
+  const existingStat = await fs.promises.stat(resolved).catch(() => null);
+  if (existingStat && existingStat.size > 0) return true;
+
+  const active = mediaHydrationInFlight.get(filename);
+  if (active) return active;
+
+  const task = (async (): Promise<boolean> => {
+    const fileId = mediaFilenameToFileId(filename);
+    const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/mediaFiles/${encodeURIComponent(fileId)}`;
+    const tmpTarget = path.join(
+      TMP_UPLOAD_DIR,
+      `hydrate_${fileId}_${crypto.randomBytes(4).toString('hex')}`
+    );
+
+    try {
+      const manifestResp = await fetch(baseDocUrl, { method: 'GET' });
+      if (!manifestResp.ok) return false;
+      const manifestJson = (await manifestResp.json().catch(() => ({}))) as {
+        fields?: Record<string, FirestoreRestValue>;
+      };
+      const chunkCount = Math.floor(readFirestoreNumber(manifestJson.fields || null, 'chunkCount') ?? 0);
+      const expectedSize = Math.floor(readFirestoreNumber(manifestJson.fields || null, 'size') ?? 0);
+      if (chunkCount < 1 || chunkCount > 120 || expectedSize <= 0) {
+        return false;
+      }
+
+      const outStream = await fs.promises.open(tmpTarget, 'w');
+      let writtenTotal = 0;
+      try {
+        for (let start = 0; start < chunkCount; start += 6) {
+          const end = Math.min(chunkCount, start + 6);
+          const batchBuffers = await Promise.all(
+            Array.from({ length: end - start }, async (_unused, offsetIdx) => {
+              const idx = start + offsetIdx;
+              const chunkResp = await fetch(`${baseDocUrl}/chunks/${idx}`, { method: 'GET' });
+              if (!chunkResp.ok) {
+                throw new Error(`Missing media chunk ${idx} (${chunkResp.status})`);
+              }
+              const chunkJson = (await chunkResp.json().catch(() => ({}))) as {
+                fields?: { data?: { bytesValue?: string } };
+              };
+              const b64 = chunkJson.fields?.data?.bytesValue;
+              if (!b64) {
+                throw new Error(`Empty media chunk ${idx}`);
+              }
+              return Buffer.from(b64, 'base64');
+            })
+          );
+
+          for (const buf of batchBuffers) {
+            await outStream.write(buf);
+            writtenTotal += buf.length;
+          }
+        }
+      } finally {
+        await outStream.close().catch(() => undefined);
+      }
+
+      if (writtenTotal <= 0) {
+        await fs.promises.unlink(tmpTarget).catch(() => undefined);
+        return false;
+      }
+
+      try {
+        await fs.promises.rename(tmpTarget, resolved);
+      } catch (renameErr) {
+        const code = (renameErr as NodeJS.ErrnoException)?.code;
+        if (code === 'EXDEV') {
+          await fs.promises.copyFile(tmpTarget, resolved);
+          await fs.promises.unlink(tmpTarget).catch(() => undefined);
+        } else {
+          throw renameErr;
+        }
+      }
+      return true;
+    } catch (err) {
+      console.warn('Media hydration from Firestore failed:', err instanceof Error ? err.message : err);
+      await fs.promises.unlink(tmpTarget).catch(() => undefined);
+      return false;
+    } finally {
+      mediaHydrationInFlight.delete(filename);
+    }
+  })();
+
+  mediaHydrationInFlight.set(filename, task);
+  return task;
+}
+
+async function deletePersistedMediaFromFirestore(filename: string, idToken: string): Promise<void> {
+  if (!firebaseProjectId || !idToken || !SAFE_MEDIA_FILENAME.test(filename)) return;
+  const fileId = mediaFilenameToFileId(filename);
+  const manifestRes = await getFirestoreDoc(`mediaFiles/${fileId}`, idToken);
+  if (manifestRes.status !== 'found' || !manifestRes.fields) return;
+
+  const chunkCount = Math.floor(readFirestoreNumber(manifestRes.fields, 'chunkCount') ?? 0);
+  const prefix = getFirestoreDocumentNamePrefix();
+  const commitUrl = getFirestoreCommitUrl();
+
+  const writes: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < Math.min(chunkCount, 120); i += 1) {
+    writes.push({ delete: `${prefix}/mediaFiles/${fileId}/chunks/${i}` });
+  }
+  writes.push({ delete: `${prefix}/mediaFiles/${fileId}` });
+
+  for (let start = 0; start < writes.length; start += 40) {
+    const slice = writes.slice(start, start + 40);
+    await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ writes: slice }),
+    }).catch(() => undefined);
+  }
+}
+
 const LIVE_MIN_FOLLOWERS = 2000;
 const LIVE_MIN_ACCOUNT_DAYS = 210;
 
@@ -617,22 +891,47 @@ interface PaystackBankEntry {
   code: string;
 }
 
-let cachedPaystackBanks: { fetchedAt: number; banks: PaystackBankEntry[] } | null = null;
+function getPaystackConfig(): { secretKey: string; isTestMode: boolean; mode: 'live' | 'test' | 'unconfigured' } {
+  const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+  if (!secretKey) {
+    return { secretKey: '', isTestMode: false, mode: 'unconfigured' };
+  }
+  const isTestMode = /^sk_test_/i.test(secretKey);
+  return {
+    secretKey,
+    isTestMode,
+    mode: isTestMode ? 'test' : 'live',
+  };
+}
+
+let cachedPaystackBanks: { mode: string; fetchedAt: number; banks: PaystackBankEntry[] } | null = null;
+const resolvedBankCache = new Map<
+  string,
+  { accountNumber: string; accountName: string; bankCode: string; cachedAt: number }
+>();
 
 async function getNigerianBankDirectory(): Promise<PaystackBankEntry[]> {
-  const fallback = NIGERIAN_BANK_OPTIONS.map((b) => ({ name: b.name, code: b.code }));
-  const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
-  if (!paystackSecret) {
+  const ps = getPaystackConfig();
+  const baseList = NIGERIAN_BANK_OPTIONS.map((b) => ({ name: b.name, code: b.code }));
+  const fallback: PaystackBankEntry[] = ps.isTestMode
+    ? [{ name: 'Paystack Test Bank (001)', code: '001' }, ...baseList]
+    : baseList;
+
+  if (!ps.secretKey) {
     return fallback;
   }
   const now = Date.now();
-  if (cachedPaystackBanks && now - cachedPaystackBanks.fetchedAt < 6 * 60 * 60 * 1000) {
+  if (
+    cachedPaystackBanks &&
+    cachedPaystackBanks.mode === ps.mode &&
+    now - cachedPaystackBanks.fetchedAt < 6 * 60 * 60 * 1000
+  ) {
     return cachedPaystackBanks.banks;
   }
   try {
     const resp = await fetch('https://api.paystack.co/bank?currency=NGN&perPage=150', {
       method: 'GET',
-      headers: { Authorization: `Bearer ${paystackSecret}` },
+      headers: { Authorization: `Bearer ${ps.secretKey}` },
     });
     const json = (await resp.json().catch(() => ({}))) as {
       status?: boolean;
@@ -656,7 +955,7 @@ async function getNigerianBankDirectory(): Promise<PaystackBankEntry[]> {
         merged.push({ name, code });
       }
     }
-    cachedPaystackBanks = { fetchedAt: now, banks: merged };
+    cachedPaystackBanks = { mode: ps.mode, fetchedAt: now, banks: merged };
     return merged;
   } catch {
     return fallback;
@@ -779,7 +1078,7 @@ async function startServer() {
 
   // Payment provider configuration status (never falls back to fake/simulated credits)
   app.get('/api/wallet/provider-status', (_req, res) => {
-    const hasPaystack = Boolean(process.env.PAYSTACK_SECRET_KEY && process.env.PAYSTACK_SECRET_KEY.trim());
+    const ps = getPaystackConfig();
     const hasVtpass = Boolean(
       process.env.VTPASS_API_KEY &&
         process.env.VTPASS_API_KEY.trim() &&
@@ -787,9 +1086,15 @@ async function startServer() {
         process.env.VTPASS_SECRET_KEY.trim()
     );
     res.json({
-      paystackConfigured: hasPaystack,
+      paystackConfigured: Boolean(ps.secretKey),
+      paystackMode: ps.mode,
       billsConfigured: hasVtpass,
-      transferProvider: hasPaystack ? 'Paystack Live' : 'Paystack Not Configured',
+      transferProvider:
+        ps.mode === 'live'
+          ? 'Paystack Live'
+          : ps.mode === 'test'
+          ? 'Paystack Test Mode'
+          : 'Paystack Not Configured',
       billsProvider: hasVtpass ? 'VTpass Live' : 'VTpass Not Configured',
       currency: 'NGN',
     });
@@ -820,8 +1125,8 @@ async function startServer() {
       return;
     }
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
-    if (!paystackSecret) {
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
       res.status(503).json({
         ok: false,
         error: 'Paystack bank verification requires PAYSTACK_SECRET_KEY configured on the server.',
@@ -847,12 +1152,25 @@ async function startServer() {
       return;
     }
 
+    const cacheKey = `${ps.mode}:${bankCode}:${accountNumber}`;
+    const cached = resolvedBankCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < 24 * 60 * 60 * 1000) {
+      res.json({
+        ok: true,
+        accountNumber: cached.accountNumber,
+        accountName: cached.accountName,
+        bankCode: cached.bankCode,
+        paystackMode: ps.mode,
+      });
+      return;
+    }
+
     try {
       const psResp = await fetch(
         `https://api.paystack.co/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`,
         {
           method: 'GET',
-          headers: { Authorization: `Bearer ${paystackSecret}` },
+          headers: { Authorization: `Bearer ${ps.secretKey}` },
         }
       );
       const psJson = (await psResp.json().catch(() => ({}))) as {
@@ -861,17 +1179,46 @@ async function startServer() {
         data?: { account_number?: string; account_name?: string };
       };
       if (!psResp.ok || !psJson.status || !psJson.data?.account_name) {
+        const rawMsg = psJson.message || '';
+        const isTestLimit =
+          ps.isTestMode && /daily limit|test mode|001|live bank resolves/i.test(rawMsg);
+        if (isTestLimit) {
+          res.status(429).json({
+            ok: false,
+            testModeLimitReached: true,
+            paystackMode: 'test',
+            error:
+              "Paystack is currently running in Test Mode (sk_test_), which allows only 3 live Nigerian bank lookups per day. Select 'Paystack Test Bank (001)' to test, or update PAYSTACK_SECRET_KEY in Secrets to your Paystack Live Secret Key (sk_live_) for real bank transfers.",
+          });
+          return;
+        }
         res.status(400).json({
           ok: false,
-          error: psJson.message || 'Could not resolve bank account name. Check the account number and bank.',
+          paystackMode: ps.mode,
+          error: rawMsg || 'Could not resolve bank account name. Check the account number and bank.',
         });
         return;
       }
+
+      const resolvedAccountNumber = psJson.data.account_number || accountNumber;
+      const resolvedAccountName = psJson.data.account_name;
+      resolvedBankCache.set(cacheKey, {
+        accountNumber: resolvedAccountNumber,
+        accountName: resolvedAccountName,
+        bankCode,
+        cachedAt: Date.now(),
+      });
+      if (resolvedBankCache.size > 2000) {
+        const oldestKey = resolvedBankCache.keys().next().value;
+        if (oldestKey) resolvedBankCache.delete(oldestKey);
+      }
+
       res.json({
         ok: true,
-        accountNumber: psJson.data.account_number || accountNumber,
-        accountName: psJson.data.account_name,
+        accountNumber: resolvedAccountNumber,
+        accountName: resolvedAccountName,
         bankCode,
+        paystackMode: ps.mode,
       });
     } catch {
       res.status(502).json({
@@ -889,8 +1236,8 @@ async function startServer() {
       return;
     }
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
-    if (!paystackSecret) {
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
       res.status(200).json({
         ok: true,
         virtualAccountAvailable: false,
@@ -899,6 +1246,7 @@ async function startServer() {
       });
       return;
     }
+    const paystackSecret = ps.secretKey;
 
     const profileDoc = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
     const displayName =
@@ -1030,11 +1378,12 @@ async function startServer() {
       return;
     }
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
-    if (!paystackSecret) {
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
       res.status(503).json({ ok: false, error: 'Paystack is not configured on the server yet.' });
       return;
     }
+    const paystackSecret = ps.secretKey;
 
     const customerEmail = authUser.email || `${authUser.uid}@jnconnect.app`;
     try {
@@ -1235,14 +1584,15 @@ async function startServer() {
       return;
     }
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
-    if (!paystackSecret) {
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
       res.status(503).json({
         ok: false,
         error: 'Paystack is not configured on the server yet. Your wallet balance remains ₦0.00 until Paystack deposits are enabled and verified.',
       });
       return;
     }
+    const paystackSecret = ps.secretKey;
 
     const body = (req.body || {}) as {
       amount?: number;
@@ -1335,8 +1685,8 @@ async function startServer() {
       return;
     }
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
-    if (!paystackSecret) {
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
       res.status(503).json({
         ok: false,
         verified: false,
@@ -1345,6 +1695,7 @@ async function startServer() {
       });
       return;
     }
+    const paystackSecret = ps.secretKey;
 
     const body = (req.body || {}) as { reference?: string };
     const reference = (body.reference || '').trim();
@@ -1710,14 +2061,15 @@ async function startServer() {
           return;
         }
 
-        const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
-        if (!paystackSecret) {
+        const ps = getPaystackConfig();
+        if (!ps.secretKey) {
           res.status(503).json({
             gatewayStatus: 'failed',
             error: 'Bank transfers require Paystack live payout credentials configured on the server. Your wallet balance was not changed.',
           });
           return;
         }
+        const paystackSecret = ps.secretKey;
 
         const recResp = await fetch('https://api.paystack.co/transferrecipient', {
           method: 'POST',
@@ -1739,9 +2091,14 @@ async function startServer() {
           data?: { recipient_code?: string; details?: { account_name?: string } };
         };
         if (!recResp.ok || !recJson.status || !recJson.data?.recipient_code) {
-          res.status(400).json({
+          const recMsg = recJson.message || '';
+          const isTestLimit =
+            ps.isTestMode && /daily limit|test mode|001|live bank resolves/i.test(recMsg);
+          res.status(isTestLimit ? 429 : 400).json({
             gatewayStatus: 'failed',
-            error: recJson.message || 'Could not verify bank transfer recipient with Paystack. Wallet balance unchanged.',
+            error: isTestLimit
+              ? "Paystack is running in Test Mode (sk_test_), which caps live bank lookups at 3/day. Select 'Paystack Test Bank (001)' to test, or update PAYSTACK_SECRET_KEY in Secrets to your Live Secret Key (sk_live_)."
+              : recMsg || 'Could not verify bank transfer recipient with Paystack. Wallet balance unchanged.',
           });
           return;
         }
@@ -1769,18 +2126,34 @@ async function startServer() {
           data?: { status?: string; reference?: string };
         };
         const transferStatus = (trfJson.data?.status || '').toLowerCase();
-        if (!trfResp.ok || !trfJson.status || transferStatus !== 'success') {
-          const gwStatus = transferStatus === 'pending' || transferStatus === 'otp' ? 'pending' : 'failed';
+        const acceptedTransferStatuses = new Set(['success', 'pending', 'received']);
+        if (!trfResp.ok || !trfJson.status || !acceptedTransferStatuses.has(transferStatus)) {
+          const gwStatus = transferStatus === 'otp' ? 'pending' : 'failed';
+          const trfMsg = trfJson.message || '';
+          const otpHint =
+            transferStatus === 'otp'
+              ? "Paystack Transfer OTP is enabled on your Paystack account. Turn off 'Confirm transfers before sending (OTP)' in Paystack Dashboard -> Settings -> Preferences to send instant bank transfers."
+              : '';
+          const testModeHint =
+            ps.isTestMode && /starter|third party|insufficient|balance|disabled/i.test(trfMsg)
+              ? ' (Paystack Test Mode active — live payouts require a registered Paystack business & Live Secret Key sk_live_).'
+              : '';
           res.status(402).json({
             gatewayStatus: gwStatus,
-            error: trfJson.message || `Paystack transfer status is ${transferStatus || 'unconfirmed'}. Wallet balance was not changed.`,
+            error:
+              otpHint ||
+              (trfMsg
+                ? `${trfMsg}${testModeHint}`
+                : `Paystack transfer status is ${transferStatus || 'unconfirmed'}. Wallet balance was not changed.`),
           });
           return;
         }
 
+        const isPendingSettlement = transferStatus === 'pending' || transferStatus === 'received';
         result = {
           ok: true,
           sandboxMode: false,
+          gatewayStatus: isPendingSettlement ? 'pending' : 'success',
           reference: trfJson.data?.reference || reference,
           idempotencyKey,
           provider: `${bankName} (Paystack NIP)`,
@@ -1788,9 +2161,13 @@ async function startServer() {
           counterpartyName: resolvedHolderName.slice(0, 80),
           counterpartyHandle: 'ngn_payout',
           targetIdentifier: `${bankName} · ••••••${acct.slice(-4)}`,
-          packageName: 'NIBSS Instant Bank Transfer',
+          packageName: isPendingSettlement ? 'NIBSS Bank Transfer (Settling)' : 'NIBSS Instant Bank Transfer',
           tokenCode: '',
-          note: cleanNote || `Transfer to ${resolvedHolderName} (${bankName} · ${acct})`,
+          note:
+            cleanNote ||
+            (isPendingSettlement
+              ? `Submitted via NIBSS NIP to ${resolvedHolderName} (${bankName} · ${acct})`
+              : `Transfer to ${resolvedHolderName} (${bankName} · ${acct})`),
           amount: Number(amount.toFixed(2)),
         };
       } else if (txType === 'airtime') {
@@ -2209,7 +2586,7 @@ async function startServer() {
           '-level',
           '4.0',
           '-vf',
-          "scale='min(1280,iw)':-2",
+          "scale='trunc(min(1280,iw)/2)*2':-2",
           ...(audioStream ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2'] : ['-an']),
           '-movflags',
           '+faststart',
@@ -2220,6 +2597,98 @@ async function startServer() {
 
       const outStat = await fs.promises.stat(outPath).catch(() => null);
       if (outStat && outStat.size > 0) {
+        if (outStat.size > MAX_PERSISTENT_MEDIA_BYTES) {
+          const compactFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.mp4`;
+          const compactPath = path.join(UPLOAD_DIR, compactFilename);
+          try {
+            const compactArgs = [
+              '-y',
+              '-i',
+              outPath,
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-threads',
+              '0',
+              '-crf',
+              '29',
+              '-pix_fmt',
+              'yuv420p',
+              '-profile:v',
+              'main',
+              '-level',
+              '4.0',
+              '-vf',
+              "scale='trunc(min(854,iw)/2)*2':-2",
+              ...(audioStream ? ['-c:a', 'aac', '-b:a', '96k', '-ac', '2'] : ['-an']),
+              '-movflags',
+              '+faststart',
+              compactPath,
+            ];
+            await execFileAsync('ffmpeg', compactArgs, { timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
+            const compactStat = await fs.promises.stat(compactPath).catch(() => null);
+            if (compactStat && compactStat.size > 0 && compactStat.size <= MAX_PERSISTENT_MEDIA_BYTES) {
+              await fs.promises.unlink(outPath).catch(() => undefined);
+              await fs.promises.unlink(inputPath).catch(() => undefined);
+              return { finalFilename: compactFilename, mimeType: 'video/mp4', size: compactStat.size };
+            }
+            if (compactStat && compactStat.size > MAX_PERSISTENT_MEDIA_BYTES) {
+              const ultraFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.mp4`;
+              const ultraPath = path.join(UPLOAD_DIR, ultraFilename);
+              try {
+                const ultraArgs = [
+                  '-y',
+                  '-i',
+                  compactPath,
+                  '-c:v',
+                  'libx264',
+                  '-preset',
+                  'veryfast',
+                  '-threads',
+                  '0',
+                  '-crf',
+                  '32',
+                  '-maxrate',
+                  '850k',
+                  '-bufsize',
+                  '1700k',
+                  '-pix_fmt',
+                  'yuv420p',
+                  '-profile:v',
+                  'main',
+                  '-level',
+                  '4.0',
+                  '-vf',
+                  "scale='trunc(min(720,iw)/2)*2':-2",
+                  ...(audioStream ? ['-c:a', 'aac', '-b:a', '64k', '-ac', '1'] : ['-an']),
+                  '-movflags',
+                  '+faststart',
+                  ultraPath,
+                ];
+                await execFileAsync('ffmpeg', ultraArgs, { timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
+                const ultraStat = await fs.promises.stat(ultraPath).catch(() => null);
+                if (ultraStat && ultraStat.size > 0 && ultraStat.size < compactStat.size) {
+                  await fs.promises.unlink(compactPath).catch(() => undefined);
+                  await fs.promises.unlink(outPath).catch(() => undefined);
+                  await fs.promises.unlink(inputPath).catch(() => undefined);
+                  return { finalFilename: ultraFilename, mimeType: 'video/mp4', size: ultraStat.size };
+                }
+              } catch {
+                // Keep compactPath if ultra pass fails
+              }
+              await fs.promises.unlink(ultraPath).catch(() => undefined);
+            }
+            if (compactStat && compactStat.size > 0 && compactStat.size < outStat.size) {
+              await fs.promises.unlink(outPath).catch(() => undefined);
+              await fs.promises.unlink(inputPath).catch(() => undefined);
+              return { finalFilename: compactFilename, mimeType: 'video/mp4', size: compactStat.size };
+            }
+          } catch {
+            // Fall through to returning outPath
+          }
+          await fs.promises.unlink(compactPath).catch(() => undefined);
+        }
         await fs.promises.unlink(inputPath).catch(() => undefined);
         return { finalFilename: outFilename, mimeType: 'video/mp4', size: outStat.size };
       }
@@ -2232,11 +2701,12 @@ async function startServer() {
 
   // Chunked upload: Step 3 — Finalize upload (fast sync or async background job to avoid proxy 504 timeouts)
   app.post('/api/upload/complete/:uploadId', async (req, res) => {
-    const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
-    if (!uid) {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
       res.status(401).json({ error: 'Authentication expired. Please sign in and retry.' });
       return;
     }
+    const uid = authUser.uid;
 
     const { uploadId } = req.params;
     if (!SAFE_UPLOAD_ID.test(uploadId)) {
@@ -2309,6 +2779,14 @@ async function startServer() {
     const jobPromise = (async (): Promise<UploadJobState> => {
       try {
         const processed = await ensureBrowserPlayableVideo(rawFinalPath, session.ext, session.mimeType);
+        const persistedPath = path.join(UPLOAD_DIR, processed.finalFilename);
+        await persistMediaToFirestore(
+          persistedPath,
+          processed.finalFilename,
+          processed.mimeType,
+          uid,
+          authUser.idToken
+        );
         const doneJob: UploadJobState = {
           uploadId,
           uid,
@@ -2412,11 +2890,12 @@ async function startServer() {
       limit: '25mb',
     }),
     async (req, res) => {
-      const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
-      if (!uid) {
+      const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+      if (!authUser) {
         res.status(401).json({ error: 'Authentication required for media upload.' });
         return;
       }
+      const uid = authUser.uid;
 
       const rawFilename = typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : undefined;
       const resolved = resolveMediaExtension(req.headers['content-type'], rawFilename);
@@ -2435,71 +2914,29 @@ async function startServer() {
       const targetPath = path.join(UPLOAD_DIR, filename);
       await fs.promises.writeFile(targetPath, body);
 
+      let finalFilename = filename;
       let finalUrl = `/api/media/${filename}`;
       let finalMime = resolved.mimeType;
       let finalSize = body.length;
       if (resolved.mimeType.startsWith('video/')) {
         try {
-          const { stdout } = await execFileAsync(
-            'ffprobe',
-            ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name,pix_fmt', '-of', 'json', targetPath],
-            { timeout: 20000 }
-          );
-          const probe = JSON.parse(stdout) as {
-            streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
-          };
-          const streams = probe.streams || [];
-          const v = streams.find((s) => s.codec_type === 'video');
-          const a = streams.find((s) => s.codec_type === 'audio');
-          const vCodec = (v?.codec_name || '').toLowerCase();
-          const aCodec = (a?.codec_name || '').toLowerCase();
-          const pixFmt = (v?.pix_fmt || '').toLowerCase();
-          const isNativeMp4 =
-            (resolved.ext === 'mp4' || resolved.ext === 'm4v') &&
-            vCodec === 'h264' &&
-            (!pixFmt || pixFmt === 'yuv420p') &&
-            (!aCodec || aCodec === 'aac' || aCodec === 'mp3');
-          if (v && !(resolved.ext === 'webm' && (vCodec === 'vp8' || vCodec === 'vp9'))) {
-            const mp4Name = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.mp4`;
-            const mp4Path = path.join(UPLOAD_DIR, mp4Name);
-            const args = isNativeMp4
-              ? ['-y', '-i', targetPath, '-c', 'copy', '-movflags', '+faststart', mp4Path]
-              : [
-                  '-y',
-                  '-i',
-                  targetPath,
-                  '-c:v',
-                  'libx264',
-                  '-preset',
-                  'veryfast',
-                  '-crf',
-                  '23',
-                  '-pix_fmt',
-                  'yuv420p',
-                  '-profile:v',
-                  'main',
-                  '-level',
-                  '4.0',
-                  '-vf',
-                  "scale='min(1280,iw)':-2",
-                  ...(a ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2'] : ['-an']),
-                  '-movflags',
-                  '+faststart',
-                  mp4Path,
-                ];
-            await execFileAsync('ffmpeg', args, { timeout: 120000 });
-            const st = await fs.promises.stat(mp4Path).catch(() => null);
-            if (st && st.size > 0) {
-              await fs.promises.unlink(targetPath).catch(() => undefined);
-              finalUrl = `/api/media/${mp4Name}`;
-              finalMime = 'video/mp4';
-              finalSize = st.size;
-            }
-          }
+          const processed = await ensureBrowserPlayableVideo(targetPath, resolved.ext, resolved.mimeType);
+          finalFilename = processed.finalFilename;
+          finalUrl = `/api/media/${processed.finalFilename}`;
+          finalMime = processed.mimeType;
+          finalSize = processed.size;
         } catch {
-          // Keep original uploaded file if ffmpeg is unavailable
+          // Keep original uploaded file if optimization fails
         }
       }
+
+      await persistMediaToFirestore(
+        path.join(UPLOAD_DIR, finalFilename),
+        finalFilename,
+        finalMime,
+        uid,
+        authUser.idToken
+      );
 
       res.status(201).json({
         url: finalUrl,
@@ -2509,7 +2946,7 @@ async function startServer() {
     }
   );
 
-  function serveMediaFile(req: Request, res: Response) {
+  async function serveMediaFile(req: Request, res: Response) {
     const { filename } = req.params;
     if (!SAFE_MEDIA_FILENAME.test(filename)) {
       res.setHeader('Cache-Control', 'no-store');
@@ -2523,9 +2960,12 @@ async function startServer() {
       return;
     }
     if (!fs.existsSync(resolved)) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(404).json({ error: 'Media not found.' });
-      return;
+      const hydrated = await hydrateMediaFromFirestore(filename);
+      if (!hydrated || !fs.existsSync(resolved)) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(404).json({ error: 'Media not found.' });
+        return;
+      }
     }
 
     const stat = fs.statSync(resolved);
@@ -2578,8 +3018,12 @@ async function startServer() {
     stream.pipe(res);
   }
 
-  app.head('/api/media/:filename', serveMediaFile);
-  app.get('/api/media/:filename', serveMediaFile);
+  app.head('/api/media/:filename', (req, res) => {
+    void serveMediaFile(req, res);
+  });
+  app.get('/api/media/:filename', (req, res) => {
+    void serveMediaFile(req, res);
+  });
 
   app.delete('/api/media/:filename', async (req, res) => {
     const auth = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
@@ -2628,6 +3072,7 @@ async function startServer() {
     }
 
     await fs.promises.unlink(resolved).catch(() => undefined);
+    await deletePersistedMediaFromFirestore(filename, auth.idToken);
     res.status(200).json({ ok: true });
   });
 

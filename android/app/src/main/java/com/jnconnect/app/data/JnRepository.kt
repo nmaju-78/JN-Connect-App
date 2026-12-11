@@ -460,13 +460,19 @@ class JnRepository(
         awaitClose { reg.remove() }
     }
 
-    fun observePostComments(postId: String): Flow<List<PostComment>> = callbackFlow {
+    fun observePostComments(
+        postId: String,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<PostComment>> = callbackFlow {
         val reg = db.collection("posts").document(postId)
             .collection("comments")
             .whereEqualTo("postId", postId)
             .limit(60)
             .addSnapshotListener { snap, err ->
-                if (err == null && snap != null) {
+                if (err != null) {
+                    onError?.invoke(err.localizedMessage ?: "Unable to load comments.")
+                } else if (snap != null) {
+                    onError?.invoke("")
                     val list = snap.documents.mapNotNull { PostComment.fromDoc(it) }
                         .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
                     trySend(list)
@@ -475,13 +481,25 @@ class JnRepository(
         awaitClose { reg.remove() }
     }
 
-    fun observeMessages(conversationId: String): Flow<List<DirectMessage>> = callbackFlow {
+    fun observeMessages(
+        conversationId: String,
+        currentUid: String,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<DirectMessage>> = callbackFlow {
+        if (currentUid.isBlank() || conversationId.isBlank()) {
+            trySend(emptyList())
+            awaitClose { }
+            return@callbackFlow
+        }
         val reg = db.collection("conversations").document(conversationId)
             .collection("messages")
-            .whereEqualTo("conversationId", conversationId)
+            .whereArrayContains("participantUids", currentUid)
             .limit(100)
             .addSnapshotListener { snap, err ->
-                if (err == null && snap != null) {
+                if (err != null) {
+                    onError?.invoke(err.localizedMessage ?: "Unable to load conversation messages.")
+                } else if (snap != null) {
+                    onError?.invoke("")
                     val list = snap.documents.mapNotNull { DirectMessage.fromDoc(it) }
                         .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
                     trySend(list)
@@ -512,6 +530,11 @@ class JnRepository(
     suspend fun addComment(post: Post, me: PublicProfile, rawText: String) {
         val text = rawText.trim().take(Validation.COMMENT_MAX)
         if (text.isBlank()) throw IllegalArgumentException("Enter a comment.")
+        val safeName = me.displayName.trim().let { if (it.length >= 2) it.take(60) else "JN Member" }
+        val safeHandle = Validation.sanitizeHandle(me.handle.ifBlank { "member" })
+            .let { if (it.length >= 3) it.take(24) else "jn_member" }
+        val safeAvatar = me.avatarUrl.take(400_000)
+
         val commentId = "c_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val postRef = db.collection("posts").document(post.id)
         val batch = db.batch()
@@ -521,9 +544,9 @@ class JnRepository(
                 "id" to commentId,
                 "postId" to post.id,
                 "authorUid" to me.uid,
-                "authorName" to me.displayName,
-                "authorHandle" to me.handle,
-                "authorAvatar" to me.avatarUrl,
+                "authorName" to safeName,
+                "authorHandle" to safeHandle,
+                "authorAvatar" to safeAvatar,
                 "text" to text,
                 "createdAt" to FieldValue.serverTimestamp()
             )
@@ -551,8 +574,10 @@ class JnRepository(
         }
 
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
-        val idToken = user.getIdToken(false).await().token
-            ?: throw IllegalStateException("Unable to authenticate upload.")
+        val tokenProvider: suspend (Boolean) -> String = { forceRefresh ->
+            user.getIdToken(forceRefresh).await().token
+                ?: throw IllegalStateException("Unable to authenticate upload. Please sign in again.")
+        }
 
         val finalMediaUrl = when {
             mediaType == "text" || mediaUri == null -> ""
@@ -565,10 +590,10 @@ class JnRepository(
                     onProgress(1f)
                     compressed
                 } else {
-                    api.uploadMediaChunked(context, idToken, mediaUri, isVideo = false, onProgress = onProgress)
+                    api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
                 }
             }
-            else -> api.uploadMediaChunked(context, idToken, mediaUri, isVideo = true, onProgress = onProgress)
+            else -> api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
         }
 
         val postId = "p_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
@@ -681,6 +706,19 @@ class JnRepository(
     ) {
         val text = textRaw.trim().take(Validation.MESSAGE_MAX)
         if (text.isBlank()) return
+        if (me.uid == target.uid) return
+
+        fun sanitizeParticipant(p: PublicProfile): PublicProfile {
+            val cleanName = p.displayName.trim().let { if (it.length >= 2) it.take(60) else "JN Member" }
+            val cleanHandle = Validation.sanitizeHandle(p.handle.ifBlank { "member" })
+                .let { if (it.length >= 3) it.take(24) else "jn_member" }
+            return p.copy(
+                displayName = cleanName,
+                handle = cleanHandle,
+                avatarUrl = p.avatarUrl.take(400_000)
+            )
+        }
+
         val participants = listOf(me.uid, target.uid).sorted()
         val convId = participants.joinToString("_")
         val convRef = db.collection("conversations").document(convId)
@@ -690,8 +728,8 @@ class JnRepository(
 
         val batch = db.batch()
         if (!existingConv.exists()) {
-            val profileA = if (participants[0] == me.uid) me else target
-            val profileB = if (participants[1] == me.uid) me else target
+            val profileA = sanitizeParticipant(if (participants[0] == me.uid) me else target)
+            val profileB = sanitizeParticipant(if (participants[1] == me.uid) me else target)
             batch.set(
                 convRef,
                 mapOf(
@@ -884,14 +922,39 @@ class JnRepository(
 
         val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
         val (pinHash, pinUpdatedAt) = api.setWalletPin(idToken, newPin, currentPin, settings.pinHash)
-        db.collection("userSettings").document(user.uid).update(
-            mapOf(
-                "pinHash" to pinHash,
-                "pinSet" to true,
-                "pinUpdatedAt" to pinUpdatedAt,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        ).await()
+        val settingsRef = db.collection("userSettings").document(user.uid)
+        val now = FieldValue.serverTimestamp()
+        if (settingsRef.get().await().exists()) {
+            settingsRef.update(
+                mapOf(
+                    "pinHash" to pinHash,
+                    "pinSet" to true,
+                    "pinUpdatedAt" to pinUpdatedAt,
+                    "updatedAt" to now
+                )
+            ).await()
+        } else {
+            settingsRef.set(
+                mapOf(
+                    "uid" to user.uid,
+                    "notifyLikes" to true,
+                    "notifyComments" to true,
+                    "notifyMessages" to true,
+                    "notifyPayments" to true,
+                    "twoFactorPrompt" to false,
+                    "loginAlerts" to true,
+                    "biometricLock" to false,
+                    "profileDiscoverable" to true,
+                    "allowDmsFrom" to "everyone",
+                    "privacyPhoneLookup" to true,
+                    "pinHash" to pinHash,
+                    "pinSet" to true,
+                    "pinUpdatedAt" to pinUpdatedAt,
+                    "createdAt" to now,
+                    "updatedAt" to now
+                )
+            ).await()
+        }
         sessionWalletPin = newPin
     }
 
@@ -1407,6 +1470,7 @@ class JnRepository(
 
         val now = FieldValue.serverTimestamp()
         val isTransfer = type == "transfer" && recipient != null
+        val txGatewayStatus = if (serverRes.gatewayStatus == "pending") "pending" else "success"
         val batch = db.batch()
         batch.set(
             txRef,
@@ -1424,7 +1488,7 @@ class JnRepository(
                 "counterpartyHandle" to serverRes.counterpartyHandle.take(30),
                 "status" to "completed",
                 "reference" to serverRes.reference.take(64),
-                "gatewayStatus" to "success",
+                "gatewayStatus" to txGatewayStatus,
                 "provider" to serverRes.provider.take(80),
                 "targetIdentifier" to serverRes.targetIdentifier.take(80),
                 "packageName" to serverRes.packageName.take(100),
@@ -1481,7 +1545,7 @@ class JnRepository(
             counterpartyHandle = serverRes.counterpartyHandle,
             status = "completed",
             reference = serverRes.reference,
-            gatewayStatus = "success",
+            gatewayStatus = txGatewayStatus,
             provider = serverRes.provider,
             targetIdentifier = serverRes.targetIdentifier,
             packageName = serverRes.packageName,
@@ -1924,8 +1988,10 @@ class JnRepository(
         }
 
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
-        val idToken = user.getIdToken(false).await().token
-            ?: throw IllegalStateException("Unable to authenticate Story upload.")
+        val tokenProvider: suspend (Boolean) -> String = { forceRefresh ->
+            user.getIdToken(forceRefresh).await().token
+                ?: throw IllegalStateException("Unable to authenticate Story upload. Please sign in again.")
+        }
 
         val finalMediaUrl = when {
             mediaType == "text" || mediaUri == null -> ""
@@ -1938,10 +2004,10 @@ class JnRepository(
                     onProgress(1f)
                     compressed
                 } else {
-                    api.uploadMediaChunked(context, idToken, mediaUri, isVideo = false, onProgress = onProgress)
+                    api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
                 }
             }
-            else -> api.uploadMediaChunked(context, idToken, mediaUri, isVideo = true, onProgress = onProgress)
+            else -> api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
         }
 
         val storyId = "st_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"

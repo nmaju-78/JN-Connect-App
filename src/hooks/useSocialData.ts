@@ -756,6 +756,14 @@ export function useSocialData(
       const text = rawText.trim().slice(0, VALIDATION.COMMENT_MAX);
       if (!text) throw new Error('Enter a comment.');
 
+      const safeName =
+        profile.displayName.trim().length >= 2
+          ? profile.displayName.trim().slice(0, 60)
+          : 'JN Member';
+      const cleanedHandle = sanitizeHandle(profile.handle || 'member');
+      const safeHandle = cleanedHandle.length >= 3 ? cleanedHandle.slice(0, 24) : 'jn_member';
+      const safeAvatar = (profile.avatarUrl || '').slice(0, 400000);
+
       const commentRef = doc(collection(db, 'posts', postId, 'comments'));
       const batch = writeBatch(db);
 
@@ -763,9 +771,9 @@ export function useSocialData(
         id: commentRef.id,
         postId,
         authorUid: uid,
-        authorName: profile.displayName,
-        authorHandle: profile.handle,
-        authorAvatar: profile.avatarUrl,
+        authorName: safeName,
+        authorHandle: safeHandle,
+        authorAvatar: safeAvatar,
         text,
         createdAt: serverTimestamp(),
       });
@@ -904,13 +912,26 @@ export function useSocialData(
       const text = rawText.trim().slice(0, VALIDATION.MESSAGE_MAX);
       if (!text) return;
 
+      const normalizeParticipant = (p: PublicProfile) => {
+        const cleanName = (p.displayName || '').trim();
+        const safeName = cleanName.length >= 2 ? cleanName.slice(0, 60) : 'JN Member';
+        const cleanHandle = sanitizeHandle(p.handle || 'member');
+        const safeHandle = cleanHandle.length >= 3 ? cleanHandle.slice(0, 24) : 'jn_member';
+        return {
+          uid: p.uid,
+          displayName: safeName,
+          handle: safeHandle,
+          avatarUrl: (p.avatarUrl || '').slice(0, 400000),
+        };
+      };
+
       const convId = getConversationId(uid, target.uid);
       const convRef = doc(db, 'conversations', convId);
       const msgRef = doc(collection(db, 'conversations', convId, 'messages'));
       const sorted = [uid, target.uid].sort();
       const firstIsMe = sorted[0] === uid;
-      const pA = firstIsMe ? profile : target;
-      const pB = firstIsMe ? target : profile;
+      const pA = normalizeParticipant(firstIsMe ? profile : target);
+      const pB = normalizeParticipant(firstIsMe ? target : profile);
       const now = serverTimestamp();
 
       let convExists = false;
@@ -1543,7 +1564,7 @@ export function useSocialData(
       const serverData = (await resp.json().catch(() => ({}))) as {
         error?: string;
         ok?: boolean;
-        gatewayStatus?: 'pending' | 'failed';
+        gatewayStatus?: 'success' | 'pending' | 'failed';
         sandboxMode?: boolean;
         reference?: string;
         provider?: string;
@@ -1600,7 +1621,7 @@ export function useSocialData(
         counterpartyHandle: (serverData.counterpartyHandle || '').slice(0, 30),
         status: 'completed',
         reference: (serverData.reference || '').slice(0, 64),
-        gatewayStatus: 'success',
+        gatewayStatus: serverData.gatewayStatus === 'pending' ? 'pending' : 'success',
         provider: (serverData.provider || '').slice(0, 80),
         targetIdentifier: (serverData.targetIdentifier || '').slice(0, 80),
         packageName: (serverData.packageName || '').slice(0, 100),
@@ -2258,61 +2279,73 @@ export function useSocialData(
 export function usePostComments(postId: string | null) {
   const [comments, setComments] = useState<PostComment[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!postId) {
       setComments([]);
+      setError(null);
       return;
     }
     setLoading(true);
+    setError(null);
     const path = `posts/${postId}/comments`;
     const unsub = onSnapshot(
       query(collection(db, 'posts', postId, 'comments'), where('postId', '==', postId), limit(60)),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as PostComment);
         setComments(sortByTimestampAsc(rows));
+        setError(null);
         setLoading(false);
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+      (err) => {
+        console.error('Failed to load post comments:', path, err);
+        setError('Unable to load comments right now.');
+        setLoading(false);
       }
     );
     return unsub;
   }, [postId]);
 
-  return { comments, loading };
+  return { comments, loading, error };
 }
 
-export function useConversationMessages(conversationId: string | null) {
+export function useConversationMessages(conversationId: string | null, currentUid: string | null) {
   const [messages, setMessages] = useState<DirectMessage[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!conversationId) {
+    if (!conversationId || !currentUid) {
       setMessages([]);
+      setError(null);
       return;
     }
     setLoading(true);
+    setError(null);
     const path = `conversations/${conversationId}/messages`;
     const unsub = onSnapshot(
       query(
         collection(db, 'conversations', conversationId, 'messages'),
-        where('conversationId', '==', conversationId),
+        where('participantUids', 'array-contains', currentUid),
         limit(100)
       ),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as DirectMessage);
         setMessages(sortByTimestampAsc(rows));
+        setError(null);
         setLoading(false);
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+      (err) => {
+        console.error('Failed to load conversation messages:', path, err);
+        setError('Unable to load messages for this chat right now.');
+        setLoading(false);
       }
     );
     return unsub;
-  }, [conversationId]);
+  }, [conversationId, currentUid]);
 
-  return { messages, loading };
+  return { messages, loading, error };
 }
 
 export function useLiveComments(streamId: string | null) {

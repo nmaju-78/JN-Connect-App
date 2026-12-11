@@ -49,6 +49,8 @@ import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.ui.theme.Emerald50
 import com.jnconnect.app.ui.theme.Emerald600
 import com.jnconnect.app.ui.theme.Emerald700
+import com.jnconnect.app.ui.theme.Rose50
+import com.jnconnect.app.ui.theme.Rose600
 import com.jnconnect.app.ui.theme.Slate100
 import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate900
@@ -152,7 +154,15 @@ fun MessagesScreen(
     val convId = remember(currentUser.uid, selectedTarget.uid) {
         listOf(currentUser.uid, selectedTarget.uid).sorted().joinToString("_")
     }
-    val messages by repository.observeMessages(convId).collectAsState(initial = emptyList())
+    var loadError by remember(convId) { mutableStateOf<String?>(null) }
+    var sendError by remember(convId) { mutableStateOf<String?>(null) }
+    var sending by remember(convId) { mutableStateOf(false) }
+    val messagesFlow = remember(convId, currentUser.uid) {
+        repository.observeMessages(convId, currentUser.uid) { errMsg ->
+            loadError = errMsg.ifBlank { null }
+        }
+    }
+    val messages by messagesFlow.collectAsState(initial = emptyList())
     var draft by remember { mutableStateOf("") }
 
     Column(
@@ -225,6 +235,21 @@ fun MessagesScreen(
             }
         }
 
+        val displayError = sendError ?: loadError
+        if (!displayError.isNullOrBlank()) {
+            Surface(
+                color = Rose50,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = displayError,
+                    color = Rose600,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        }
+
         Surface(color = Color.White) {
             Row(
                 modifier = Modifier
@@ -234,7 +259,10 @@ fun MessagesScreen(
             ) {
                 OutlinedTextField(
                     value = draft,
-                    onValueChange = { draft = it.take(Validation.MESSAGE_MAX) },
+                    onValueChange = {
+                        draft = it.take(Validation.MESSAGE_MAX)
+                        sendError = null
+                    },
                     placeholder = { Text("Message @${selectedTarget.handle}...") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -245,12 +273,20 @@ fun MessagesScreen(
                     modifier = Modifier
                         .size(46.dp)
                         .background(Emerald600, RoundedCornerShape(14.dp))
-                        .clickable {
+                        .clickable(enabled = !sending && draft.isNotBlank()) {
                             val text = draft.trim()
                             if (text.isNotBlank()) {
                                 scope.launch {
-                                    draft = ""
-                                    repository.sendDirectMessage(currentUser, selectedTarget, text)
+                                    sending = true
+                                    sendError = null
+                                    runCatching {
+                                        repository.sendDirectMessage(currentUser, selectedTarget, text)
+                                    }.onSuccess {
+                                        draft = ""
+                                    }.onFailure { err ->
+                                        sendError = err.message ?: "Unable to send message. Please try again."
+                                    }
+                                    sending = false
                                 }
                             }
                         },

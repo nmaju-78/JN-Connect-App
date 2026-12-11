@@ -114,7 +114,7 @@ export function MediaVideo({
         </p>
         <p className="text-xs text-zinc-400 leading-relaxed max-w-xs mt-1.5">
           {errorKind === 'missing'
-            ? 'This video file was removed when the server restarted or redeployed. Re-upload it to share it again.'
+            ? 'This video was uploaded before persistent storage was enabled and was lost during an earlier server restart. Tap Remove Post and re-upload it so it stays saved.'
             : 'This video could not be decoded in this browser preview. Retry or open it directly.'}
         </p>
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2">

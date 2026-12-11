@@ -569,6 +569,38 @@ service cloud.firestore {
         && data.viewedAt is timestamp;
     }
 
+    function isValidMediaFile(data, fileId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'filename', 'mimeType', 'size', 'chunkCount', 'visibility', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'filename', 'mimeType', 'size', 'chunkCount', 'visibility', 'createdAt'
+        ])
+        && data.id == fileId
+        && isValidId(data.id)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.ownerUid)
+        && data.filename is string && data.filename.size() >= 5 && data.filename.size() <= 160
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 64
+        && data.size is number && data.size >= 1 && data.size <= 52428800
+        && data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 120
+        && data.visibility == 'public'
+        && data.createdAt == request.time;
+    }
+
+    function isValidMediaChunk(data, fileId, chunkId) {
+      return data.keys().hasAll(['fileId', 'chunkIndex', 'ownerUid', 'data'])
+        && data.keys().hasOnly(['fileId', 'chunkIndex', 'ownerUid', 'data'])
+        && data.fileId == fileId
+        && isValidId(data.fileId)
+        && isValidId(chunkId)
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < 120
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.ownerUid)
+        && data.data is bytes
+        && data.data.size() >= 1 && data.data.size() <= 600000;
+    }
+
     // --- Collection Rules ---
 
     // 1. Private User Accounts (PII isolated strictly to owner)
@@ -771,7 +803,6 @@ service cloud.firestore {
         );
       allow update: if isSignedIn()
         && isValidId(postId)
-        && isValidPost(incoming(), postId)
         && incoming().id == existing().id
         && incoming().authorUid == existing().authorUid
         && incoming().createdAt == existing().createdAt
@@ -780,11 +811,14 @@ service cloud.firestore {
           // Action A: Author edits caption
           (
             isOwner(existing().authorUid)
+            && isValidPost(incoming(), postId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'updatedAt'])
           ) ||
           // Action B: Signed-in user likes or unlikes atomically
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            && incoming().likesCount is number
+            && incoming().likesCount >= 0
             && (
               (
                 incoming().likesCount == existing().likesCount + 1
@@ -793,6 +827,7 @@ service cloud.firestore {
               ) ||
               (
                 incoming().likesCount == existing().likesCount - 1
+                && existing().likesCount >= 1
                 && exists(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
                 && !existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
               )
@@ -801,6 +836,8 @@ service cloud.firestore {
           // Action C: Signed-in user adds comment (+1 commentsCount)
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt'])
+            && existing().commentsCount is number
+            && incoming().commentsCount is number
             && incoming().commentsCount == existing().commentsCount + 1
           )
         );
@@ -857,7 +894,7 @@ service cloud.firestore {
     match /conversations/{conversationId} {
       allow get: if isSignedIn()
         && isValidCompoundId(conversationId)
-        && request.auth.uid in existing().participantUids;
+        && (resource == null || request.auth.uid in existing().participantUids);
       allow list: if isSignedIn()
         && request.auth.uid in existing().participantUids;
       allow create: if isSignedIn()
@@ -872,12 +909,13 @@ service cloud.firestore {
       allow update: if isSignedIn()
         && isValidCompoundId(conversationId)
         && request.auth.uid in existing().participantUids
-        && isValidConversation(incoming(), conversationId)
         && incoming().id == existing().id
         && incoming().participantUids == existing().participantUids
         && incoming().participantA == existing().participantA
         && incoming().participantB == existing().participantB
         && incoming().createdAt == existing().createdAt
+        && incoming().lastMessage is string
+        && incoming().lastMessage.size() <= 500
         && incoming().lastSenderUid == request.auth.uid
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'lastSenderUid', 'updatedAt']);
@@ -889,13 +927,12 @@ service cloud.firestore {
           && isValidId(messageId)
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids;
         allow list: if isSignedIn()
-          && existing().conversationId == conversationId
           && request.auth.uid in existing().participantUids;
         allow create: if isSignedIn()
           && isValidCompoundId(conversationId)
           && isValidId(messageId)
           && isValidDirectMessage(incoming(), conversationId, messageId)
-          && incoming().participantUids == get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids;
+          && incoming().participantUids == getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids;
         allow update, delete: if false;
       }
     }
@@ -1296,6 +1333,39 @@ service cloud.firestore {
             isOwner(viewerId) ||
             get(/databases/$(database)/documents/stories/$(storyId)).data.authorUid == request.auth.uid
           );
+      }
+    }
+
+    // 12. Persistent Media Storage (Survives server restarts & redeploys)
+    match /mediaFiles/{fileId} {
+      allow get: if isValidId(fileId) && existing().visibility == 'public';
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(fileId)
+        && isValidMediaFile(incoming(), fileId)
+        && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid));
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidId(fileId)
+        && existing().ownerUid == request.auth.uid;
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(fileId)
+          && isValidId(chunkId)
+          && exists(/databases/$(database)/documents/mediaFiles/$(fileId))
+          && get(/databases/$(database)/documents/mediaFiles/$(fileId)).data.visibility == 'public';
+        allow list: if false;
+        allow create: if isSignedIn()
+          && isValidId(fileId)
+          && isValidId(chunkId)
+          && isValidMediaChunk(incoming(), fileId, chunkId)
+          && existsAfter(/databases/$(database)/documents/mediaFiles/$(fileId))
+          && getAfter(/databases/$(database)/documents/mediaFiles/$(fileId)).data.ownerUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isSignedIn()
+          && isValidId(fileId)
+          && isValidId(chunkId)
+          && existing().ownerUid == request.auth.uid;
       }
     }
   }

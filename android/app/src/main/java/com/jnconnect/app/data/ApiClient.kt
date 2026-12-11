@@ -70,8 +70,10 @@ class ApiClient(
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            val configured = json.optBoolean("paystackConfigured", false)
             ProviderStatus(
-                paystackConfigured = json.optBoolean("paystackConfigured", false),
+                paystackConfigured = configured,
+                paystackMode = json.optString("paystackMode", if (configured) "live" else "unconfigured"),
                 billsConfigured = json.optBoolean("billsConfigured", false),
                 transferProvider = json.optString("transferProvider", "Paystack"),
                 billsProvider = json.optString("billsProvider", "VTpass"),
@@ -342,7 +344,7 @@ class ApiClient(
             }
             ServerProcessResult(
                 ok = true,
-                gatewayStatus = "success",
+                gatewayStatus = json.optString("gatewayStatus", "success").ifBlank { "success" },
                 reference = json.optString("reference", ""),
                 provider = json.optString("provider", ""),
                 title = json.optString("title", ""),
@@ -364,7 +366,7 @@ class ApiClient(
      */
     suspend fun uploadMediaChunked(
         context: Context,
-        idToken: String,
+        getIdToken: suspend (Boolean) -> String,
         uri: Uri,
         isVideo: Boolean = true,
         onProgress: (Float) -> Unit
@@ -400,18 +402,31 @@ class ApiClient(
             throw IllegalStateException("File exceeds the 100 MB upload limit.")
         }
 
-        val initBody = JSONObject().apply {
+        var activeToken = getIdToken(false)
+
+        suspend fun executeWithAuthRefresh(buildRequest: (String) -> Request): okhttp3.Response {
+            val firstResp = client.newCall(buildRequest(activeToken)).execute()
+            if (firstResp.code == 401) {
+                firstResp.close()
+                activeToken = getIdToken(true)
+                return client.newCall(buildRequest(activeToken)).execute()
+            }
+            return firstResp
+        }
+
+        val initBodyJson = JSONObject().apply {
             put("filename", fileName)
             put("mimeType", mimeType)
             put("totalSize", fileSize)
-        }
-        val initReq = Request.Builder()
-            .url("$baseUrl/api/upload/init")
-            .header("X-Firebase-Auth", idToken)
-            .post(initBody.toString().toRequestBody(jsonMedia))
-            .build()
+        }.toString()
 
-        val (uploadId, chunkLimit) = client.newCall(initReq).execute().use { resp ->
+        val (uploadId, chunkLimit) = executeWithAuthRefresh { token ->
+            Request.Builder()
+                .url("$baseUrl/api/upload/init")
+                .header("X-Firebase-Auth", token)
+                .post(initBodyJson.toRequestBody(jsonMedia))
+                .build()
+        }.use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
             if (!resp.isSuccessful) {
@@ -425,74 +440,116 @@ class ApiClient(
         var sentBytes = 0L
         var finalizeStarted = false
 
-        try {
-            cr.openInputStream(uri)?.use { input ->
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    var offset = 0
-                    while (offset < buffer.size) {
-                        val read = input.read(buffer, offset, buffer.size - offset)
-                        if (read == -1) break
-                        offset += read
-                    }
-                    if (offset == 0) break
-
-                    val chunkBody = buffer.toRequestBody(octetMedia, 0, offset)
-                    var lastErr: Exception? = null
-                    var chunkSucceeded = false
-                    val chunkOffsetHeader = sentBytes.toString()
-
-                    for (attempt in 0..2) {
-                        currentCoroutineContext().ensureActive()
-                        val chunkReq = Request.Builder()
-                            .url("$baseUrl/api/upload/chunk/$uploadId")
-                            .header("X-Firebase-Auth", idToken)
-                            .header("X-Chunk-Offset", chunkOffsetHeader)
-                            .post(chunkBody)
-                            .build()
-                        try {
-                            client.newCall(chunkReq).execute().use { resp ->
-                                val raw = resp.body?.string().orEmpty()
-                                if (!resp.isSuccessful) {
-                                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                                    val retryable = resp.code == 408 || resp.code == 429 || resp.code >= 500
-                                    if (retryable && attempt < 2) {
-                                        throw IOException(msg?.takeIf { it.isNotBlank() } ?: "Upload chunk failed (${resp.code}).")
-                                    }
-                                    throw IllegalStateException(msg?.takeIf { it.isNotBlank() } ?: "Upload chunk failed (${resp.code}).")
-                                }
-                            }
-                            chunkSucceeded = true
-                            break
-                        } catch (e: IOException) {
-                            lastErr = e
-                            if (attempt < 2) delay(700L * (attempt + 1))
-                        }
-                    }
-
-                    if (!chunkSucceeded) {
-                        throw lastErr ?: IllegalStateException("Network error while uploading video.")
-                    }
-
-                    sentBytes += offset
-                    onProgress((sentBytes.toFloat() / fileSize.toFloat()).coerceIn(0f, 0.96f))
+        fun openInputAtOffset(targetOffset: Long): java.io.InputStream {
+            val stream = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open selected file.")
+            var remaining = targetOffset
+            while (remaining > 0L) {
+                val skipped = stream.skip(remaining)
+                if (skipped > 0L) {
+                    remaining -= skipped
+                } else {
+                    val b = stream.read()
+                    if (b == -1) break
+                    remaining -= 1L
                 }
-            } ?: throw IllegalStateException("Cannot open selected file.")
+            }
+            return stream
+        }
+
+        var inputStream: java.io.InputStream? = null
+        try {
+            inputStream = openInputAtOffset(0L)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val stream = inputStream ?: throw IllegalStateException("Cannot open selected file.")
+                var offset = 0
+                while (offset < buffer.size) {
+                    val read = stream.read(buffer, offset, buffer.size - offset)
+                    if (read == -1) break
+                    offset += read
+                }
+                if (offset == 0) break
+
+                val chunkBody = buffer.toRequestBody(octetMedia, 0, offset)
+                var lastErr: Exception? = null
+                var chunkSucceeded = false
+                var rewindOffset: Long? = null
+                val chunkOffsetHeader = sentBytes.toString()
+
+                for (attempt in 0..2) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        executeWithAuthRefresh { token ->
+                            Request.Builder()
+                                .url("$baseUrl/api/upload/chunk/$uploadId")
+                                .header("X-Firebase-Auth", token)
+                                .header("X-Chunk-Offset", chunkOffsetHeader)
+                                .post(chunkBody)
+                                .build()
+                        }.use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                            if (resp.code == 409) {
+                                val serverBytes = json.optLong("receivedBytes", -1L)
+                                if (serverBytes >= sentBytes + offset) {
+                                    sentBytes = serverBytes
+                                    chunkSucceeded = true
+                                } else if (serverBytes in 0 until sentBytes) {
+                                    rewindOffset = serverBytes
+                                } else {
+                                    throw IllegalStateException(
+                                        json.optString("error").takeIf { it.isNotBlank() }
+                                            ?: "Upload sequence mismatch (${resp.code})."
+                                    )
+                                }
+                            } else if (!resp.isSuccessful) {
+                                val msg = json.optString("error")
+                                val retryable = resp.code == 408 || resp.code == 429 || resp.code >= 500
+                                if (retryable && attempt < 2) {
+                                    throw IOException(msg.takeIf { it.isNotBlank() } ?: "Upload chunk failed (${resp.code}).")
+                                }
+                                throw IllegalStateException(msg.takeIf { it.isNotBlank() } ?: "Upload chunk failed (${resp.code}).")
+                            } else {
+                                sentBytes += offset
+                                chunkSucceeded = true
+                            }
+                        }
+                        if (chunkSucceeded || rewindOffset != null) break
+                    } catch (e: IOException) {
+                        lastErr = e
+                        if (attempt < 2) delay(700L * (attempt + 1))
+                    }
+                }
+
+                if (rewindOffset != null) {
+                    runCatching { inputStream?.close() }
+                    inputStream = openInputAtOffset(rewindOffset!!)
+                    sentBytes = rewindOffset!!
+                    onProgress((sentBytes.toFloat() / fileSize.toFloat()).coerceIn(0f, 0.96f))
+                    continue
+                }
+
+                if (!chunkSucceeded) {
+                    throw lastErr ?: IllegalStateException("Network error while uploading video.")
+                }
+
+                onProgress((sentBytes.toFloat() / fileSize.toFloat()).coerceIn(0f, 0.96f))
+            }
 
             currentCoroutineContext().ensureActive()
             finalizeStarted = true
             onProgress(0.97f)
 
-            val completeReq = Request.Builder()
-                .url("$baseUrl/api/upload/complete/$uploadId")
-                .header("X-Firebase-Auth", idToken)
-                .post(ByteArray(0).toRequestBody(octetMedia))
-                .build()
-
             var mediaUrl: String? = null
             var needsPolling = false
 
-            client.newCall(completeReq).execute().use { resp ->
+            executeWithAuthRefresh { token ->
+                Request.Builder()
+                    .url("$baseUrl/api/upload/complete/$uploadId")
+                    .header("X-Firebase-Auth", token)
+                    .post(ByteArray(0).toRequestBody(octetMedia))
+                    .build()
+            }.use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
                 if (!resp.isSuccessful && resp.code != 202) {
@@ -511,14 +568,14 @@ class ApiClient(
                     delay(1500L)
                     onProgress(if (poll % 2 == 0) 0.98f else 0.99f)
 
-                    val statusReq = Request.Builder()
-                        .url("$baseUrl/api/upload/status/$uploadId")
-                        .header("X-Firebase-Auth", idToken)
-                        .get()
-                        .build()
-
                     var doneUrl: String? = null
-                    client.newCall(statusReq).execute().use { resp ->
+                    executeWithAuthRefresh { token ->
+                        Request.Builder()
+                            .url("$baseUrl/api/upload/status/$uploadId")
+                            .header("X-Firebase-Auth", token)
+                            .get()
+                            .build()
+                    }.use { resp ->
                         val raw = resp.body?.string().orEmpty()
                         val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
                         when (resp.code) {
@@ -547,17 +604,19 @@ class ApiClient(
         } catch (ce: CancellationException) {
             if (!finalizeStarted) {
                 withContext(NonCancellable) {
-                    abortUploadSession(idToken, uploadId)
+                    abortUploadSession(activeToken, uploadId)
                 }
             }
             throw ce
         } catch (t: Throwable) {
             if (!finalizeStarted) {
                 withContext(NonCancellable) {
-                    abortUploadSession(idToken, uploadId)
+                    abortUploadSession(activeToken, uploadId)
                 }
             }
             throw t
+        } finally {
+            runCatching { inputStream?.close() }
         }
     }
 

@@ -17,9 +17,10 @@ export function CommentsSheet({
   onClose,
   onAddComment,
 }: CommentsSheetProps) {
-  const { comments, loading } = usePostComments(postId);
+  const { comments, loading, error: loadError } = usePostComments(postId);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
 
   if (!postId) return null;
 
@@ -27,9 +28,21 @@ export function CommentsSheet({
     e.preventDefault();
     if (!text.trim() || sending) return;
     setSending(true);
+    setSendError(null);
     try {
       await onAddComment(postId, text);
       setText('');
+    } catch (err) {
+      let msg = err instanceof Error ? err.message : 'Unable to post comment.';
+      if (msg.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(msg) as { error?: string };
+          if (parsed.error) msg = 'Could not post comment right now. Please try again.';
+        } catch {
+          // keep fallback
+        }
+      }
+      setSendError(msg);
     } finally {
       setSending(false);
     }
@@ -62,6 +75,10 @@ export function CommentsSheet({
             <div className="py-10 flex items-center justify-center text-slate-400">
               <Loader2 className="w-5 h-5 animate-spin" />
             </div>
+          ) : loadError ? (
+            <div className="py-8 text-center">
+              <p className="text-xs text-rose-700 font-medium">{loadError}</p>
+            </div>
           ) : comments.length === 0 ? (
             <div className="py-10 text-center">
               <p className="text-sm font-medium text-slate-700">No comments yet</p>
@@ -85,6 +102,12 @@ export function CommentsSheet({
           )}
         </div>
 
+        {sendError && (
+          <div className="mx-4 mb-2 px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+            {sendError}
+          </div>
+        )}
+
         <form
           onSubmit={handleSubmit}
           className="p-4 border-t border-slate-100 flex items-center gap-2 pb-safe"
@@ -92,7 +115,10 @@ export function CommentsSheet({
           <input
             type="text"
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setSendError(null);
+              setText(e.target.value);
+            }}
             maxLength={500}
             placeholder="Write a comment..."
             className="flex-1 min-h-[44px] px-4 rounded-2xl bg-slate-100 focus:bg-white border border-transparent focus:border-emerald-600 focus:outline-none text-sm text-slate-900"

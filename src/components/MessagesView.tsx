@@ -27,6 +27,7 @@ export function MessagesView({
   const [search, setSearch] = useState('');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
 
   const profileMap = useMemo(() => {
     const map = new Map<string, PublicProfile>();
@@ -38,7 +39,10 @@ export function MessagesView({
     ? getConversationId(currentUser.uid, selectedTarget.uid)
     : null;
 
-  const { messages, loading } = useConversationMessages(activeConversationId);
+  const { messages, loading, error: loadError } = useConversationMessages(
+    activeConversationId,
+    currentUser.uid
+  );
 
   const otherUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -77,9 +81,21 @@ export function MessagesView({
     e.preventDefault();
     if (!selectedTarget || !draft.trim() || sending) return;
     setSending(true);
+    setSendError(null);
     try {
       await onSendMessage(selectedTarget, draft);
       setDraft('');
+    } catch (err) {
+      let msg = err instanceof Error ? err.message : 'Unable to send message.';
+      if (msg.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(msg) as { error?: string };
+          if (parsed.error) msg = 'Could not send message right now. Please try again.';
+        } catch {
+          // keep fallback
+        }
+      }
+      setSendError(msg);
     } finally {
       setSending(false);
     }
@@ -205,6 +221,12 @@ export function MessagesView({
           )}
         </div>
 
+        {(loadError || sendError) && (
+          <div className="mx-3 mt-2 px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+            {sendError || loadError}
+          </div>
+        )}
+
         <form
           onSubmit={handleSubmit}
           className="p-3 bg-white border-t border-slate-100 flex items-center gap-2 pb-safe"
@@ -212,7 +234,10 @@ export function MessagesView({
           <input
             type="text"
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setSendError(null);
+              setDraft(e.target.value);
+            }}
             maxLength={1000}
             placeholder={`Message @${selectedTarget.handle}...`}
             className="flex-1 min-h-[44px] px-4 rounded-2xl bg-slate-100 focus:bg-white border border-transparent focus:border-emerald-600 focus:outline-none text-sm text-slate-900"

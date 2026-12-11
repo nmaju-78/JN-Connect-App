@@ -557,6 +557,34 @@
         "viewedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "storyId", "viewerName", "viewerHandle", "viewerAvatar", "reaction", "viewedAt"]
+    },
+    "MediaFile": {
+      "title": "MediaFile",
+      "description": "Persistent metadata manifest for uploaded videos and media files stored across server restarts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "filename": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "mimeType": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "size": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "filename", "mimeType", "size", "chunkCount", "visibility", "createdAt"]
+    },
+    "MediaChunk": {
+      "title": "MediaChunk",
+      "description": "Binary 512 KB media chunk stored under a MediaFile manifest.",
+      "type": "object",
+      "properties": {
+        "fileId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "number" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "data": { "type": "string", "format": "byte" }
+      },
+      "required": ["fileId", "chunkIndex", "ownerUid", "data"]
     }
   },
   "firestore": {
@@ -651,6 +679,14 @@
     "/stories/{storyId}/views/{viewerId}": {
       "schema": { "$ref": "#/entities/StoryView" },
       "description": "Viewer read markers and emoji reactions for a 24-hour story."
+    },
+    "/mediaFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/MediaFile" },
+      "description": "Persistent media manifest records enabling videos and reels to survive server restarts and redeploys."
+    },
+    "/mediaFiles/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Binary media chunks belonging to a persistent MediaFile."
     }
   }
 }

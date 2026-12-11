@@ -536,8 +536,12 @@ fun WalletScreen(
                         Text("JN Naira Wallet", color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = if (providerStatus.paystackConfigured) "Paystack Ready" else "Paystack Setup Pending",
-                                color = Color(0xFF6EE7B7),
+                                text = when {
+                                    providerStatus.paystackMode == "test" -> "Paystack Test Mode"
+                                    providerStatus.paystackConfigured -> "Paystack Live"
+                                    else -> "Paystack Setup Pending"
+                                },
+                                color = if (providerStatus.paystackMode == "test") Color(0xFFFCD34D) else Color(0xFF6EE7B7),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1339,6 +1343,36 @@ fun WalletScreen(
 
                         WalletMode.WITHDRAWAL -> {
                             Text("Transfer to Any Nigerian Bank", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Slate900)
+                            if (providerStatus.paystackMode == "test") {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xFFFFFBEB),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "Paystack Test Mode (sk_test_) allows max 3 real NUBAN lookups/day. Switch PAYSTACK_SECRET_KEY to sk_live_ for live bank transfers, or test with Paystack Test Bank (001).",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF92400E)
+                                        )
+                                        OutlinedButton(
+                                            onClick = {
+                                                bankSearchQuery = ""
+                                                selectedBankOption = BankOption("Paystack Test Bank (001)", "001")
+                                                if (bankAccountNum.length != 10) {
+                                                    bankAccountNum = "0000000000"
+                                                }
+                                                resolvedBankAccount = null
+                                                errorMsg = null
+                                            },
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("Use Test Bank (001)", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                            }
                             Spacer(modifier = Modifier.height(8.dp))
                             OutlinedTextField(
                                 value = bankSearchQuery,

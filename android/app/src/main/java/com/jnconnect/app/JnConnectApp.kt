@@ -163,6 +163,7 @@ fun JnConnectRoot(
     val storyGroups = remember(state.stories, blockedUids, state.viewedStoryIds, profile.uid) {
         buildStoryGroups(state.stories, blockedUids, state.viewedStoryIds, profile.uid)
     }
+    var activeStoryAuthorOrder by remember { mutableStateOf<List<String>>(emptyList()) }
     val activeLiveCount = remember(state.liveStreams, blockedUids) {
         state.liveStreams.count { it.status == "live" && it.hostUid !in blockedUids }
     }
@@ -259,7 +260,10 @@ fun JnConnectRoot(
                     activeLiveCount = activeLiveCount,
                     storyGroups = storyGroups,
                     onOpenCreateStory = { createStoryOpen = true },
-                    onOpenStoryGroup = { idx -> activeStoryGroupIndex = idx },
+                    onOpenStoryGroup = { idx ->
+                        activeStoryAuthorOrder = storyGroups.map { it.authorUid }
+                        activeStoryGroupIndex = idx
+                    },
                     onToggleSound = { viewModel.toggleGlobalSound() },
                     onOpenCompose = { type ->
                         composeDefaultPageId = null
@@ -532,8 +536,17 @@ fun JnConnectRoot(
     }
 
     if (activeStoryGroupIndex != null && storyGroups.isNotEmpty()) {
+        val viewerGroups = remember(storyGroups, activeStoryAuthorOrder) {
+            if (activeStoryAuthorOrder.isEmpty()) {
+                storyGroups
+            } else {
+                val byUid = storyGroups.associateBy { it.authorUid }
+                val ordered = activeStoryAuthorOrder.mapNotNull { byUid[it] }
+                ordered.ifEmpty { storyGroups }
+            }
+        }
         StoryViewerDialog(
-            groups = storyGroups,
+            groups = viewerGroups,
             initialGroupIndex = activeStoryGroupIndex!!,
             currentUser = profile,
             profiles = state.profiles,
@@ -548,7 +561,10 @@ fun JnConnectRoot(
                 val preview = story.text.take(40).ifBlank { story.mediaType }
                 viewModel.sendDirectMessage(target, "Replied to your Story ($preview): $text")
             },
-            onClose = { activeStoryGroupIndex = null }
+            onClose = {
+                activeStoryGroupIndex = null
+                activeStoryAuthorOrder = emptyList()
+            }
         )
     }
 }

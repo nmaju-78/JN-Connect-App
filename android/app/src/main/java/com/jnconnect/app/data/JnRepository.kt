@@ -3,8 +3,10 @@ package com.jnconnect.app.data
 import android.app.Activity
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.FirebaseTooManyRequestsException
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
@@ -16,12 +18,9 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthOptions
 import com.google.firebase.auth.PhoneAuthProvider
-import com.google.firebase.Timestamp
 import com.google.firebase.auth.UserProfileChangeRequest
+import com.google.firebase.firestore.Blob
 import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.ListenerRegistration
-import java.util.Date
-import java.util.concurrent.TimeUnit
 import com.jnconnect.app.model.BankOption
 import com.jnconnect.app.model.BankReceiveAccountResult
 import com.jnconnect.app.model.BankResolveResult
@@ -45,13 +44,24 @@ import com.jnconnect.app.model.UserAccount
 import com.jnconnect.app.model.UserSettings
 import com.jnconnect.app.model.Wallet
 import com.jnconnect.app.model.WalletTransaction
+import com.jnconnect.app.util.ScryptPin
 import com.jnconnect.app.util.Validation
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
 
 class JnRepository(
     val api: ApiClient = ApiClient()
@@ -66,7 +76,21 @@ class JnRepository(
     @Volatile
     private var sessionWalletPin: String = ""
 
+    @Volatile
+    private var localPinFailCount: Int = 0
+
+    @Volatile
+    private var localPinLockUntilMs: Long = 0L
+
     fun currentUser(): FirebaseUser? = auth.currentUser
+
+    private fun sanitizeProfileFields(p: PublicProfile): Triple<String, String, String> {
+        val safeName = p.displayName.trim().let { if (it.length >= 2) it.take(60) else "JN Member" }
+        val safeHandle = Validation.sanitizeHandle(p.handle.ifBlank { "member" })
+            .let { if (it.length >= 3) it.take(24) else "jn_member" }
+        val safeAvatar = p.avatarUrl.take(400_000)
+        return Triple(safeName, safeHandle, safeAvatar)
+    }
 
     fun observeAuthUser(): Flow<FirebaseUser?> = callbackFlow {
         val listener = com.google.firebase.auth.FirebaseAuth.AuthStateListener { fa ->
@@ -590,21 +614,22 @@ class JnRepository(
                     onProgress(1f)
                     compressed
                 } else {
-                    api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
+                    uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
                 }
             }
-            else -> api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
+            else -> uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
         }
 
         val postId = "p_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val now = FieldValue.serverTimestamp()
+        val (safeName, safeHandle, safeAvatar) = sanitizeProfileFields(me)
         val batch = db.batch()
         val postData = mutableMapOf<String, Any>(
             "id" to postId,
             "authorUid" to me.uid,
-            "authorName" to me.displayName,
-            "authorHandle" to me.handle,
-            "authorAvatar" to me.avatarUrl,
+            "authorName" to safeName,
+            "authorHandle" to safeHandle,
+            "authorAvatar" to safeAvatar,
             "visibility" to "public",
             "mediaType" to mediaType,
             "mediaUrl" to finalMediaUrl,
@@ -616,10 +641,13 @@ class JnRepository(
             "updatedAt" to now
         )
         if (targetPage != null) {
+            val safePageName = targetPage.name.trim().let { if (it.length >= 2) it.take(60) else "JN Page" }
+            val safePageHandle = Validation.sanitizeHandle(targetPage.handle.ifBlank { "page" })
+                .let { if (it.length >= 3) it.take(24) else "jn_page" }
             postData["pageId"] = targetPage.id
-            postData["pageName"] = targetPage.name
-            postData["pageHandle"] = targetPage.handle
-            postData["pageAvatar"] = targetPage.avatarUrl
+            postData["pageName"] = safePageName
+            postData["pageHandle"] = safePageHandle
+            postData["pageAvatar"] = targetPage.avatarUrl.take(400_000)
         }
         batch.set(db.collection("posts").document(postId), postData)
         batch.update(
@@ -635,6 +663,180 @@ class JnRepository(
         batch.commit().await()
     }
 
+    private suspend fun uploadMediaWithFirestoreFallback(
+        context: Context,
+        user: FirebaseUser,
+        tokenProvider: suspend (Boolean) -> String,
+        uri: Uri,
+        isVideo: Boolean,
+        onProgress: (Float) -> Unit
+    ): String {
+        return try {
+            api.uploadMediaChunked(context, tokenProvider, uri, isVideo = isVideo, onProgress = onProgress)
+        } catch (_: BackendUnavailableException) {
+            uploadMediaDirectToFirestore(context, user.uid, uri, isVideo, onProgress)
+        }
+    }
+
+    /**
+     * Direct Firestore chunked upload (up to 50 MB / 120 chunks) used when the HTTP
+     * server upload route is not yet deployed, matching server.ts mediaFiles schema.
+     */
+    private suspend fun uploadMediaDirectToFirestore(
+        context: Context,
+        ownerUid: String,
+        uri: Uri,
+        isVideo: Boolean,
+        onProgress: (Float) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val cr = context.contentResolver
+        val defaultExt = if (isVideo) "mp4" else "jpg"
+        val defaultMime = if (isVideo) "video/mp4" else "image/jpeg"
+        val rawMime = cr.getType(uri)?.trim().orEmpty()
+        val mimeType = (if (rawMime.length in 3..64) rawMime else defaultMime).take(64)
+
+        var displayName = ""
+        var fileSize = -1L
+        cr.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0) displayName = cursor.getString(nameIdx)?.trim().orEmpty()
+                if (sizeIdx >= 0) fileSize = cursor.getLong(sizeIdx)
+            }
+        }
+        if (fileSize <= 0L) {
+            cr.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                fileSize = afd.length
+            }
+        }
+        if (fileSize <= 0L) {
+            throw IllegalStateException("Selected media file appears empty or unreadable.")
+        }
+
+        val maxDirectBytes = 50L * 1024L * 1024L
+        if (fileSize > maxDirectBytes) {
+            val sizeMb = ((fileSize * 10.0) / (1024.0 * 1024.0)).toInt() / 10.0
+            throw IllegalStateException(
+                "This file is $sizeMb MB. Choose a clip under 50 MB, or tap Share / Deploy App in Google AI Studio for 100 MB server transcoding."
+            )
+        }
+
+        val rawExt = displayName.substringAfterLast('.', "").lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]"), "")
+        val safeExt = when {
+            rawExt in setOf("mp4", "mov", "webm", "m4v", "3gp", "mkv", "jpg", "jpeg", "png", "webp") ->
+                if (rawExt == "jpeg") "jpg" else rawExt
+            else -> defaultExt
+        }
+
+        val uniqueSuffix = UUID.randomUUID().toString().replace("-", "").take(10)
+        val filename = "media_${System.currentTimeMillis().toString(36)}_$uniqueSuffix.$safeExt"
+        val fileId = MediaCacheHydrator.filenameToFileId(filename)
+        val chunkSize = 512 * 1024 // 512 KB <= 600 KB Firestore rule cap
+        val chunkCount = ceil(fileSize.toDouble() / chunkSize.toDouble()).toInt().coerceAtLeast(1)
+        if (chunkCount > 120) {
+            throw IllegalStateException("File requires too many chunks for direct storage. Pick a smaller video under 50 MB.")
+        }
+
+        val mediaDocRef = db.collection("mediaFiles").document(fileId)
+        val buffer = ByteArray(chunkSize)
+        var chunkIndex = 0
+        var uploadedBytes = 0L
+        var manifestCreated = false
+
+        val stream = cr.openInputStream(uri)
+            ?: throw IllegalStateException("Cannot open selected file for upload.")
+
+        try {
+            stream.use { input ->
+                var batch = db.batch()
+                var batchChunkCount = 0
+
+                // Queue manifest in the first atomic batch
+                batch.set(
+                    mediaDocRef,
+                    mapOf(
+                        "id" to fileId,
+                        "ownerUid" to ownerUid,
+                        "filename" to filename,
+                        "mimeType" to mimeType,
+                        "size" to fileSize,
+                        "chunkCount" to chunkCount,
+                        "visibility" to "public",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    var offset = 0
+                    while (offset < buffer.size) {
+                        val read = input.read(buffer, offset, buffer.size - offset)
+                        if (read == -1) break
+                        offset += read
+                    }
+                    if (offset <= 0) break
+
+                    if (chunkIndex >= 120) {
+                        throw IllegalStateException("File requires too many chunks for direct storage. Pick a smaller video under 50 MB.")
+                    }
+
+                    val slice = if (offset == buffer.size) buffer else buffer.copyOf(offset)
+                    batch.set(
+                        mediaDocRef.collection("chunks").document(chunkIndex.toString()),
+                        mapOf(
+                            "fileId" to fileId,
+                            "chunkIndex" to chunkIndex,
+                            "ownerUid" to ownerUid,
+                            "data" to Blob.fromBytes(slice)
+                        )
+                    )
+                    chunkIndex++
+                    uploadedBytes += offset
+                    batchChunkCount++
+
+                    // Commit 3 chunks per batch (~1.5 MB) to stay well within Firestore's 10 MB batch limit
+                    if (batchChunkCount >= 3) {
+                        batch.commit().await()
+                        manifestCreated = true
+                        batch = db.batch()
+                        batchChunkCount = 0
+                        onProgress((uploadedBytes.toFloat() / fileSize.toFloat()).coerceIn(0.05f, 0.98f))
+                    }
+                }
+
+                if (!manifestCreated || batchChunkCount > 0) {
+                    batch.commit().await()
+                    manifestCreated = true
+                }
+            }
+        } catch (t: Throwable) {
+            if (manifestCreated) {
+                runCatching { mediaDocRef.delete().await() }
+            }
+            throw t
+        }
+
+        onProgress(1f)
+        "/api/media/$filename"
+    }
+
+    private suspend fun deleteFirestoreMediaIfOwned(mediaUrl: String, uid: String) {
+        val filename = MediaCacheHydrator.extractFilename(mediaUrl) ?: return
+        val fileId = MediaCacheHydrator.filenameToFileId(filename)
+        runCatching {
+            val docRef = db.collection("mediaFiles").document(fileId)
+            val snap = docRef.get().await()
+            if (!snap.exists() || snap.getString("ownerUid") != uid) return
+            val chunkCount = (snap.getLong("chunkCount") ?: 0L).toInt().coerceIn(0, 120)
+            for (idx in 0 until chunkCount) {
+                runCatching { docRef.collection("chunks").document(idx.toString()).delete().await() }
+            }
+            docRef.delete().await()
+        }
+    }
+
     suspend fun deletePost(post: Post, uid: String) {
         if (post.authorUid != uid) return
         if (post.mediaUrl.startsWith("/api/media/")) {
@@ -642,6 +844,7 @@ class JnRepository(
             if (!idToken.isNullOrBlank()) {
                 api.deleteUploadedMedia(idToken, post.mediaUrl, post.id)
             }
+            deleteFirestoreMediaIfOwned(post.mediaUrl, uid)
         }
         val profileSnap = runCatching {
             db.collection("publicProfiles").document(uid).get().await()
@@ -921,7 +1124,23 @@ class JnRepository(
         }
 
         val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
-        val (pinHash, pinUpdatedAt) = api.setWalletPin(idToken, newPin, currentPin, settings.pinHash)
+        val (pinHash, pinUpdatedAt) = try {
+            api.setWalletPin(idToken, newPin, currentPin, settings.pinHash)
+        } catch (_: BackendUnavailableException) {
+            val snap = runCatching { db.collection("userSettings").document(user.uid).get().await() }.getOrNull()
+            val storedHash = snap?.getString("pinHash").orEmpty().ifBlank { settings.pinHash }
+            if (ScryptPin.isValidStoredHash(storedHash)) {
+                verifyLocalPinWithLockout(currentPin.orEmpty(), storedHash)
+                if (currentPin == newPin) {
+                    throw IllegalArgumentException("New PIN must be different from your current Wallet PIN.")
+                }
+            }
+            val generatedHash = withContext(Dispatchers.Default) { ScryptPin.hash(newPin) }
+            val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.format(Date())
+            generatedHash to isoNow
+        }
         val settingsRef = db.collection("userSettings").document(user.uid)
         val now = FieldValue.serverTimestamp()
         if (settingsRef.get().await().exists()) {
@@ -958,6 +1177,35 @@ class JnRepository(
         sessionWalletPin = newPin
     }
 
+    private suspend fun verifyLocalPinWithLockout(pin: String, pinHash: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (localPinLockUntilMs > now) {
+            val minsLeft = ceil((localPinLockUntilMs - now) / 60000.0).toInt().coerceAtLeast(1)
+            throw IllegalStateException("Too many incorrect Wallet PIN attempts. Try again in $minsLeft minute(s).")
+        }
+        if (!ScryptPin.isValidStoredHash(pinHash)) {
+            throw IllegalStateException("Wallet PIN is not configured yet. Set up your 4-digit PIN in Wallet PIN Settings first.")
+        }
+        if (!Validation.PIN_REGEX.matches(pin)) {
+            throw IllegalArgumentException("Enter your 4-digit Wallet PIN.")
+        }
+        val valid = withContext(Dispatchers.Default) { ScryptPin.verify(pin, pinHash) }
+        if (!valid) {
+            val nextFails = (if (localPinLockUntilMs <= now) localPinFailCount else 0) + 1
+            if (nextFails >= 5) {
+                localPinFailCount = 0
+                localPinLockUntilMs = now + 5 * 60 * 1000L
+                throw IllegalStateException("Incorrect Wallet PIN 5 times. PIN entry locked for 5 minutes.")
+            } else {
+                localPinFailCount = nextFails
+                throw IllegalStateException("Incorrect Wallet PIN (${5 - nextFails} attempt(s) remaining).")
+            }
+        }
+        localPinFailCount = 0
+        localPinLockUntilMs = 0L
+        return true
+    }
+
     suspend fun verifyWalletPin(pin: String, pinHash: String): Boolean {
         val cleanPin = pin.filter(Char::isDigit).take(4)
         if (!Validation.PIN_REGEX.matches(cleanPin)) {
@@ -965,7 +1213,17 @@ class JnRepository(
         }
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
         val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
-        val valid = api.verifyWalletPin(idToken, cleanPin, pinHash)
+        val valid = try {
+            api.verifyWalletPin(idToken, cleanPin, pinHash)
+        } catch (_: BackendUnavailableException) {
+            val resolvedHash = if (ScryptPin.isValidStoredHash(pinHash)) {
+                pinHash
+            } else {
+                db.collection("userSettings").document(user.uid).get().await()
+                    .getString("pinHash").orEmpty()
+            }
+            verifyLocalPinWithLockout(cleanPin, resolvedHash)
+        }
         if (!valid) {
             throw IllegalStateException("Incorrect 4-digit Wallet PIN.")
         }
@@ -995,7 +1253,17 @@ class JnRepository(
                 throw IllegalArgumentException("Enter your 4-digit Wallet PIN to verify Password ≠ PIN.")
             }
             val idToken = user.getIdToken(false).await().token ?: throw IllegalStateException("Session expired.")
-            val valid = api.verifyWalletPin(idToken, currentPinCheck, existingPinHash)
+            val valid = try {
+                api.verifyWalletPin(idToken, currentPinCheck, existingPinHash)
+            } catch (_: BackendUnavailableException) {
+                val resolvedHash = if (ScryptPin.isValidStoredHash(existingPinHash)) {
+                    existingPinHash
+                } else {
+                    db.collection("userSettings").document(user.uid).get().await()
+                        .getString("pinHash").orEmpty()
+                }
+                verifyLocalPinWithLockout(currentPinCheck, resolvedHash)
+            }
             if (!valid) {
                 throw IllegalStateException("Your 4-digit Wallet PIN did not match.")
             }
@@ -1019,14 +1287,15 @@ class JnRepository(
     suspend fun blockUser(meUid: String, target: PublicProfile) {
         if (meUid == target.uid) return
         val blockId = "${meUid}_${target.uid}"
+        val (safeName, safeHandle, safeAvatar) = sanitizeProfileFields(target)
         db.collection("blocks").document(blockId).set(
             mapOf(
                 "id" to blockId,
                 "blockerUid" to meUid,
                 "blockedUid" to target.uid,
-                "blockedName" to target.displayName,
-                "blockedHandle" to target.handle,
-                "blockedAvatar" to target.avatarUrl,
+                "blockedName" to safeName,
+                "blockedHandle" to safeHandle,
+                "blockedAvatar" to safeAvatar,
                 "createdAt" to FieldValue.serverTimestamp()
             )
         ).await()
@@ -1441,7 +1710,51 @@ class JnRepository(
             if (packageId.isNotBlank()) put("packageId", packageId)
         }
 
-        val serverRes = api.processWalletTransaction(idToken, payload)
+        val serverRes = try {
+            api.processWalletTransaction(idToken, payload)
+        } catch (unavailable: BackendUnavailableException) {
+            if (type == "transfer" && recipient != null) {
+                val resolvedHash = if (ScryptPin.isValidStoredHash(settings.pinHash)) {
+                    settings.pinHash
+                } else {
+                    db.collection("userSettings").document(me.uid).get().await()
+                        .getString("pinHash").orEmpty()
+                }
+                verifyLocalPinWithLockout(pin, resolvedHash)
+                val cleanNote = note.trim().take(Validation.TX_NOTE_MAX)
+                val safeAmt = kotlin.math.round(amount * 100.0) / 100.0
+                com.jnconnect.app.data.ServerProcessResult(
+                    ok = true,
+                    gatewayStatus = "success",
+                    reference = "JN_${idempotencyKey.take(18)}",
+                    provider = "JN Wallet Ledger",
+                    title = "Transfer to ${recipient.displayName}",
+                    counterpartyName = recipient.displayName,
+                    counterpartyHandle = "@${recipient.handle}",
+                    targetIdentifier = recipient.accountNumber.ifBlank { Validation.deriveAccountNumber(recipient.uid) },
+                    packageName = "Instant P2P Transfer",
+                    tokenCode = "",
+                    note = cleanNote,
+                    amount = safeAmt,
+                    httpStatus = 200
+                )
+            } else {
+                logNonCompletedTx(
+                    uid = me.uid,
+                    docId = "fail_$idempotencyKey",
+                    type = type,
+                    amount = amount,
+                    status = "failed",
+                    title = "$type · unavailable",
+                    note = unavailable.message ?: "Live server unavailable.",
+                    counterpartyName = bankName.ifBlank { network.ifBlank { disco.ifBlank { cableProvider.ifBlank { "JN Wallet" } } } },
+                    counterpartyHandle = type,
+                    gatewayStatus = "failed",
+                    targetIdentifier = phoneNumber.ifBlank { meterNumber.ifBlank { smartcardNumber.ifBlank { accountNumber } } }
+                )
+                throw unavailable
+            }
+        }
         if (!serverRes.ok) {
             if (serverRes.httpStatus != 409) {
                 val logStatus = if (serverRes.gatewayStatus == "pending") "pending" else "failed"
@@ -1600,13 +1913,14 @@ class JnRepository(
         val cleanTopic = if (topic in Validation.LIVE_TOPICS) topic else "General"
         val streamId = "live_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val now = FieldValue.serverTimestamp()
+        val (safeName, safeHandle, safeAvatar) = sanitizeProfileFields(me)
         db.collection("liveStreams").document(streamId).set(
             mapOf(
                 "id" to streamId,
                 "hostUid" to me.uid,
-                "hostName" to me.displayName,
-                "hostHandle" to me.handle,
-                "hostAvatar" to me.avatarUrl,
+                "hostName" to safeName,
+                "hostHandle" to safeHandle,
+                "hostAvatar" to safeAvatar,
                 "hostFollowersCount" to me.followersCount,
                 "title" to cleanTitle,
                 "topic" to cleanTopic,
@@ -1637,15 +1951,16 @@ class JnRepository(
         runCatching {
             if (viewerRef.get().await().exists()) return
             val now = FieldValue.serverTimestamp()
+            val (safeName, safeHandle, safeAvatar) = sanitizeProfileFields(me)
             val batch = db.batch()
             batch.set(
                 viewerRef,
                 mapOf(
                     "uid" to me.uid,
                     "streamId" to streamId,
-                    "displayName" to me.displayName,
-                    "handle" to me.handle,
-                    "avatarUrl" to me.avatarUrl,
+                    "displayName" to safeName,
+                    "handle" to safeHandle,
+                    "avatarUrl" to safeAvatar,
                     "joinedAt" to now
                 )
             )
@@ -1703,6 +2018,7 @@ class JnRepository(
         val text = rawText.trim().take(Validation.LIVE_COMMENT_MAX)
         if (text.isBlank()) return
         val commentId = "lc_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val (safeName, safeHandle, safeAvatar) = sanitizeProfileFields(me)
         db.collection("liveStreams").document(streamId)
             .collection("comments").document(commentId)
             .set(
@@ -1710,9 +2026,9 @@ class JnRepository(
                     "id" to commentId,
                     "streamId" to streamId,
                     "authorUid" to me.uid,
-                    "authorName" to me.displayName,
-                    "authorHandle" to me.handle,
-                    "authorAvatar" to me.avatarUrl,
+                    "authorName" to safeName,
+                    "authorHandle" to safeHandle,
+                    "authorAvatar" to safeAvatar,
                     "text" to text,
                     "kind" to (if (kind == "tip") "tip" else "chat"),
                     "tipAmount" to tipAmount.coerceAtLeast(0.0),
@@ -2004,11 +2320,16 @@ class JnRepository(
                     onProgress(1f)
                     compressed
                 } else {
-                    api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
+                    uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
                 }
             }
-            else -> api.uploadMediaChunked(context, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
+            else -> uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
         }
+
+        val safeName = me.displayName.trim().let { if (it.length >= 2) it.take(60) else "JN Member" }
+        val safeHandle = Validation.sanitizeHandle(me.handle.ifBlank { "member" })
+            .let { if (it.length >= 3) it.take(24) else "jn_member" }
+        val safeAvatar = me.avatarUrl.take(400_000)
 
         val storyId = "st_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val now = FieldValue.serverTimestamp()
@@ -2018,9 +2339,9 @@ class JnRepository(
             mapOf(
                 "id" to storyId,
                 "authorUid" to me.uid,
-                "authorName" to me.displayName,
-                "authorHandle" to me.handle,
-                "authorAvatar" to me.avatarUrl,
+                "authorName" to safeName,
+                "authorHandle" to safeHandle,
+                "authorAvatar" to safeAvatar,
                 "visibility" to "public",
                 "mediaType" to mediaType,
                 "mediaUrl" to finalMediaUrl,
@@ -2040,12 +2361,17 @@ class JnRepository(
             if (!idToken.isNullOrBlank()) {
                 api.deleteUploadedMedia(idToken, story.mediaUrl, story.id, ownerParam = "storyId")
             }
+            deleteFirestoreMediaIfOwned(story.mediaUrl, uid)
         }
         db.collection("stories").document(story.id).delete().await()
     }
 
     suspend fun markStoryViewed(storyId: String, me: PublicProfile, reaction: String? = null) {
         val safeReaction = if (reaction != null && reaction in Validation.STORY_REACTIONS) reaction else ""
+        val safeName = me.displayName.trim().let { if (it.length >= 2) it.take(60) else "JN Member" }
+        val safeHandle = Validation.sanitizeHandle(me.handle.ifBlank { "member" })
+            .let { if (it.length >= 3) it.take(24) else "jn_member" }
+        val safeAvatar = me.avatarUrl.take(400_000)
         val storyRef = db.collection("stories").document(storyId)
         val viewRef = storyRef.collection("views").document(me.uid)
         val existingSnap = runCatching { viewRef.get().await() }.getOrNull()
@@ -2057,9 +2383,9 @@ class JnRepository(
                 mapOf(
                     "uid" to me.uid,
                     "storyId" to storyId,
-                    "viewerName" to me.displayName,
-                    "viewerHandle" to me.handle,
-                    "viewerAvatar" to me.avatarUrl,
+                    "viewerName" to safeName,
+                    "viewerHandle" to safeHandle,
+                    "viewerAvatar" to safeAvatar,
                     "reaction" to safeReaction,
                     "viewedAt" to FieldValue.serverTimestamp()
                 )

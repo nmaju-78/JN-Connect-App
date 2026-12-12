@@ -1,9 +1,12 @@
 package com.jnconnect.app
 
+import com.jnconnect.app.util.ScryptPin
 import com.jnconnect.app.util.Validation
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ValidationTest {
@@ -46,5 +49,16 @@ class ValidationTest {
         assertNull(Validation.validatePassword("Connect2026"))
         assertNotNull(Validation.validatePassword("short1"))
         assertNotNull(Validation.validatePassword("onlyletters"))
+    }
+
+    @Test
+    fun scryptPin_matchesNodeScryptVectorAndRoundTrips() {
+        val nodeHash = "scrypt\$abcdef0123456789abcdef0123456789\$35d5eec2fe550b9f712969686d680af2c3a1c7171b451b037f62b48e181c582f4c64ed4f2ccc65812c72bae6152efc3b2082ced12f67bf7d0fdaa5e5c32f16fd"
+        assertTrue(ScryptPin.verify("1234", nodeHash))
+        assertFalse(ScryptPin.verify("4321", nodeHash))
+        val generated = ScryptPin.hash("2580")
+        assertTrue(ScryptPin.isValidStoredHash(generated))
+        assertTrue(ScryptPin.verify("2580", generated))
+        assertFalse(ScryptPin.verify("0000", generated))
     }
 }

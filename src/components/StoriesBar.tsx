@@ -91,6 +91,7 @@ export function StoriesBar({
 }: StoriesBarProps) {
   const [composerOpen, setComposerOpen] = useState(false);
   const [viewerState, setViewerState] = useState<{
+    authorOrder: string[];
     groupIndex: number;
     itemIndex: number;
   } | null>(null);
@@ -114,8 +115,8 @@ export function StoriesBar({
     byAuthor.forEach((items, authorUid) => {
       // Chronological inside a group so viewers watch oldest -> newest
       const sorted = [...items].sort((a, b) => {
-        const aMs = a.createdAt?.toMillis?.() ?? 0;
-        const bMs = b.createdAt?.toMillis?.() ?? 0;
+        const aMs = a.createdAt?.toMillis?.() ?? Date.now();
+        const bMs = b.createdAt?.toMillis?.() ?? Date.now();
         return aMs - bMs;
       });
       const latest = sorted[sorted.length - 1];
@@ -138,17 +139,29 @@ export function StoriesBar({
     return groups.sort((a, b) => {
       if (a.isMine !== b.isMine) return a.isMine ? -1 : 1;
       if (a.hasUnviewed !== b.hasUnviewed) return a.hasUnviewed ? -1 : 1;
-      const aLatest = a.items[a.items.length - 1]?.createdAt?.toMillis?.() ?? 0;
-      const bLatest = b.items[b.items.length - 1]?.createdAt?.toMillis?.() ?? 0;
+      const aLatest = a.items[a.items.length - 1]?.createdAt?.toMillis?.() ?? Date.now();
+      const bLatest = b.items[b.items.length - 1]?.createdAt?.toMillis?.() ?? Date.now();
       return bLatest - aLatest;
     });
   }, [stories, profileMap, currentUser.uid, viewedStoryIds]);
+
+  const viewerGroups = useMemo<StoryGroup[]>(() => {
+    if (!viewerState) return [];
+    const byUid = new Map(storyGroups.map((g) => [g.authorUid, g]));
+    const ordered: StoryGroup[] = [];
+    for (const uid of viewerState.authorOrder) {
+      const g = byUid.get(uid);
+      if (g && g.items.length > 0) ordered.push(g);
+    }
+    return ordered;
+  }, [viewerState, storyGroups]);
 
   const openGroup = (groupIndex: number) => {
     const group = storyGroups[groupIndex];
     if (!group || group.items.length === 0) return;
     const firstUnviewedIdx = group.items.findIndex((s) => !viewedStoryIds.has(s.id));
     setViewerState({
+      authorOrder: storyGroups.map((g) => g.authorUid),
       groupIndex,
       itemIndex: firstUnviewedIdx >= 0 ? firstUnviewedIdx : 0,
     });
@@ -284,13 +297,24 @@ export function StoriesBar({
       )}
 
       {/* Full-Screen Interactive Story Viewer */}
-      {viewerState && storyGroups[viewerState.groupIndex] && (
+      {viewerState && viewerGroups[viewerState.groupIndex] && (
         <StoryViewerModal
           currentUser={currentUser}
           profileMap={profileMap}
-          groups={storyGroups}
-          viewerState={viewerState}
-          onChangeState={setViewerState}
+          groups={viewerGroups}
+          viewerState={{
+            groupIndex: viewerState.groupIndex,
+            itemIndex: viewerState.itemIndex,
+          }}
+          onChangeState={(next) => {
+            if (!next) {
+              setViewerState(null);
+            } else {
+              setViewerState((prev) =>
+                prev ? { ...prev, groupIndex: next.groupIndex, itemIndex: next.itemIndex } : null
+              );
+            }
+          }}
           onClose={() => setViewerState(null)}
           onDeleteStory={onDeleteStory}
           onMarkStoryViewed={onMarkStoryViewed}
@@ -992,6 +1016,7 @@ function StoryViewerModal({
           className="relative flex-1 flex items-center justify-center overflow-hidden"
           onPointerDown={() => setPaused(true)}
           onPointerUp={() => setPaused(false)}
+          onPointerCancel={() => setPaused(false)}
         >
           {story.mediaType === 'text' ? (
             <div
@@ -1010,6 +1035,11 @@ function StoryViewerModal({
               referrerPolicy="no-referrer"
               className="w-full h-full object-contain"
             />
+          ) : videoError ? (
+            <div className="flex flex-col items-center justify-center text-center px-6 text-white/80 gap-2">
+              <Film className="w-8 h-8 text-white/60" />
+              <p className="text-xs font-medium">This video story could not be played.</p>
+            </div>
           ) : (
             <video
               key={story.id}

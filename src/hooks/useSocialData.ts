@@ -171,6 +171,15 @@ function sanitizeTxId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110);
 }
 
+function normalizeProfileFields(p: { displayName?: string; handle?: string; avatarUrl?: string }) {
+  const trimmedName = (p.displayName || '').trim();
+  const safeName = trimmedName.length >= 2 ? trimmedName.slice(0, 60) : 'JN Member';
+  const cleanedHandle = sanitizeHandle(p.handle || 'member');
+  const safeHandle = cleanedHandle.length >= 3 ? cleanedHandle.slice(0, 24) : 'jn_member';
+  const safeAvatar = (p.avatarUrl || '').slice(0, 400000);
+  return { safeName, safeHandle, safeAvatar };
+}
+
 /**
  * Returns true ONLY if the user has at least one completed, non-sandbox incoming
  * Paystack deposit or confirmed incoming P2P transfer in their ledger.
@@ -605,13 +614,14 @@ export function useSocialData(
       const postRef = doc(collection(db, 'posts'));
       const now = serverTimestamp();
       const batch = writeBatch(db);
+      const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
 
       const postPayload: Record<string, unknown> = {
         id: postRef.id,
         authorUid: uid,
-        authorName: profile.displayName,
-        authorHandle: profile.handle,
-        authorAvatar: profile.avatarUrl,
+        authorName: safeName,
+        authorHandle: safeHandle,
+        authorAvatar: safeAvatar,
         visibility: 'public',
         mediaType: input.mediaType,
         mediaUrl: input.mediaUrl.slice(0, VALIDATION.MEDIA_URL_MAX),
@@ -624,10 +634,15 @@ export function useSocialData(
       };
 
       if (input.page) {
+        const pageMeta = normalizeProfileFields({
+          displayName: input.page.name,
+          handle: input.page.handle,
+          avatarUrl: input.page.avatarUrl,
+        });
         postPayload.pageId = input.page.id;
-        postPayload.pageName = input.page.name;
-        postPayload.pageHandle = input.page.handle;
-        postPayload.pageAvatar = input.page.avatarUrl;
+        postPayload.pageName = pageMeta.safeName;
+        postPayload.pageHandle = pageMeta.safeHandle;
+        postPayload.pageAvatar = pageMeta.safeAvatar;
 
         batch.update(doc(db, 'pages', input.page.id), {
           postsCount: increment(1),
@@ -834,13 +849,14 @@ export function useSocialData(
       const now = serverTimestamp();
       const batch = writeBatch(db);
 
+      const blockedMeta = normalizeProfileFields(target);
       batch.set(doc(db, 'blocks', blockId), {
         id: blockId,
         blockerUid: uid,
         blockedUid: target.uid,
-        blockedName: target.displayName.slice(0, VALIDATION.DISPLAY_NAME_MAX),
-        blockedHandle: target.handle,
-        blockedAvatar: target.avatarUrl,
+        blockedName: blockedMeta.safeName,
+        blockedHandle: blockedMeta.safeHandle,
+        blockedAvatar: blockedMeta.safeAvatar,
         createdAt: now,
       });
 
@@ -1698,13 +1714,14 @@ export function useSocialData(
 
       const streamRef = doc(collection(db, 'liveStreams'));
       const now = serverTimestamp();
+      const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
       const batch = writeBatch(db);
       batch.set(streamRef, {
         id: streamRef.id,
         hostUid: uid,
-        hostName: profile.displayName,
-        hostHandle: profile.handle,
-        hostAvatar: profile.avatarUrl,
+        hostName: safeName,
+        hostHandle: safeHandle,
+        hostAvatar: safeAvatar,
         hostFollowersCount: profile.followersCount,
         title: cleanTitle,
         topic: input.topic,
@@ -1750,13 +1767,14 @@ export function useSocialData(
         const existingViewer = await getDoc(viewerRef);
         if (existingViewer.exists()) return;
         const now = serverTimestamp();
+        const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
         const batch = writeBatch(db);
         batch.set(viewerRef, {
           uid,
           streamId,
-          displayName: profile.displayName,
-          handle: profile.handle,
-          avatarUrl: profile.avatarUrl,
+          displayName: safeName,
+          handle: safeHandle,
+          avatarUrl: safeAvatar,
           joinedAt: now,
         });
         batch.update(streamRef, {
@@ -1820,14 +1838,15 @@ export function useSocialData(
       const text = rawText.trim().slice(0, VALIDATION.LIVE_COMMENT_MAX);
       if (!text) return;
       const commentRef = doc(collection(db, 'liveStreams', streamId, 'comments'));
+      const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
       const batch = writeBatch(db);
       batch.set(commentRef, {
         id: commentRef.id,
         streamId,
         authorUid: uid,
-        authorName: profile.displayName,
-        authorHandle: profile.handle,
-        authorAvatar: profile.avatarUrl,
+        authorName: safeName,
+        authorHandle: safeHandle,
+        authorAvatar: safeAvatar,
         text,
         kind,
         tipAmount,
@@ -2070,14 +2089,15 @@ export function useSocialData(
       const storyRef = doc(collection(db, 'stories'));
       const now = serverTimestamp();
       const expiresAt = Timestamp.fromMillis(Date.now() + VALIDATION.STORY_DURATION_MS);
+      const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
 
       const batch = writeBatch(db);
       batch.set(storyRef, {
         id: storyRef.id,
         authorUid: uid,
-        authorName: profile.displayName,
-        authorHandle: profile.handle,
-        authorAvatar: profile.avatarUrl,
+        authorName: safeName,
+        authorHandle: safeHandle,
+        authorAvatar: safeAvatar,
         visibility: 'public',
         mediaType: input.mediaType,
         mediaUrl: input.mediaType === 'text' ? '' : cleanMediaUrl,
@@ -2142,13 +2162,14 @@ export function useSocialData(
       try {
         const existingSnap = await getDoc(viewRef);
         if (!existingSnap.exists()) {
+          const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
           const batch = writeBatch(db);
           batch.set(viewRef, {
             uid,
             storyId,
-            viewerName: profile.displayName,
-            viewerHandle: profile.handle,
-            viewerAvatar: profile.avatarUrl,
+            viewerName: safeName,
+            viewerHandle: safeHandle,
+            viewerAvatar: safeAvatar,
             reaction: reaction ?? '',
             viewedAt: serverTimestamp(),
           });

@@ -53,6 +53,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.jnconnect.app.BuildConfig
+import com.jnconnect.app.data.MediaCacheHydrator
 import com.jnconnect.app.util.Validation
 
 /**
@@ -60,7 +61,8 @@ import com.jnconnect.app.util.Validation
  * - Allocates and prepares ExoPlayer ONLY while isActive && lifecycleResumed so at most
  *   one hardware MediaCodec decoder is held at a time across Feed, Reels, and Profile.
  * - Immediately stops, mutes, and releases decoder when scrolled off-screen or backgrounded.
- * - Handles buffering states, codec/network errors, and one-tap Retry gracefully.
+ * - Automatically falls back to Firestore mediaFiles chunk hydration into local cache
+ *   if the HTTP /api/media endpoint returns 404 or is unavailable.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -74,15 +76,25 @@ fun VisibilityVideoPlayer(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val resolvedUrl = remember(mediaUrl) {
+    val baseResolvedUrl = remember(mediaUrl) {
         Validation.resolveMediaUrl(mediaUrl, BuildConfig.API_BASE_URL)
     }
+    val canHydrateFromFirestore = remember(mediaUrl) {
+        MediaCacheHydrator.isMediaApiUrl(mediaUrl)
+    }
 
+    var activePlayUrl by remember(mediaUrl) {
+        mutableStateOf(
+            MediaCacheHydrator.getExistingCachedUri(context, mediaUrl) ?: baseResolvedUrl
+        )
+    }
     var userPaused by remember(mediaUrl) { mutableStateOf(false) }
     var lifecycleResumed by remember { mutableStateOf(true) }
-    var isBuffering by remember(resolvedUrl) { mutableStateOf(false) }
-    var playerError by remember(resolvedUrl) { mutableStateOf<String?>(null) }
-    var retryNonce by remember(resolvedUrl) { mutableIntStateOf(0) }
+    var isBuffering by remember(mediaUrl) { mutableStateOf(false) }
+    var isHydrating by remember(mediaUrl) { mutableStateOf(false) }
+    var triedFirestoreHydration by remember(mediaUrl) { mutableStateOf(false) }
+    var playerError by remember(mediaUrl) { mutableStateOf<String?>(null) }
+    var retryNonce by remember(mediaUrl) { mutableIntStateOf(0) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -105,15 +117,29 @@ fun VisibilityVideoPlayer(
         }
     }
 
-    val shouldHoldPlayer = isActive && lifecycleResumed && playerError == null
+    LaunchedEffect(isHydrating, mediaUrl) {
+        if (!isHydrating) return@LaunchedEffect
+        val hydratedUri = MediaCacheHydrator.hydrateToLocalCache(context, mediaUrl)
+        if (!hydratedUri.isNullOrBlank()) {
+            activePlayUrl = hydratedUri
+            playerError = null
+            isHydrating = false
+            retryNonce++
+        } else {
+            isHydrating = false
+            playerError = "This video is no longer available on the server. Tap to retry."
+        }
+    }
 
-    val exoPlayer = remember(resolvedUrl, shouldHoldPlayer, retryNonce) {
+    val shouldHoldPlayer = isActive && lifecycleResumed && playerError == null && !isHydrating
+
+    val exoPlayer = remember(activePlayUrl, shouldHoldPlayer, retryNonce) {
         if (!shouldHoldPlayer) {
             null
         } else {
             ExoPlayer.Builder(context).build().apply {
                 repeatMode = Player.REPEAT_MODE_ONE
-                setMediaItem(MediaItem.fromUri(Uri.parse(resolvedUrl)))
+                setMediaItem(MediaItem.fromUri(Uri.parse(activePlayUrl)))
                 prepare()
             }
         }
@@ -130,7 +156,20 @@ fun VisibilityVideoPlayer(
 
                 override fun onPlayerError(error: PlaybackException) {
                     isBuffering = false
-                    playerError = if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+                    if (activePlayUrl.startsWith("file://")) {
+                        MediaCacheHydrator.deleteCachedFile(context, mediaUrl)
+                    }
+                    if (canHydrateFromFirestore && !triedFirestoreHydration) {
+                        triedFirestoreHydration = true
+                        isHydrating = true
+                        playerError = null
+                        return
+                    }
+                    playerError = if (
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                    ) {
                         "This video is no longer available on the server. Tap to retry."
                     } else {
                         "Video format could not be played on this device. Tap to retry."
@@ -161,14 +200,20 @@ fun VisibilityVideoPlayer(
         }
     }
 
+    val retryPlayback: () -> Unit = {
+        triedFirestoreHydration = false
+        activePlayUrl = MediaCacheHydrator.getExistingCachedUri(context, mediaUrl) ?: baseResolvedUrl
+        playerError = null
+        retryNonce++
+    }
+
     Box(
         modifier = modifier
             .background(Color.Black)
             .clickable {
                 if (playerError != null) {
-                    playerError = null
-                    retryNonce++
-                } else if (isActive) {
+                    retryPlayback()
+                } else if (isActive && !isHydrating) {
                     userPaused = !userPaused
                 }
             }
@@ -218,8 +263,7 @@ fun VisibilityVideoPlayer(
                     shape = RoundedCornerShape(12.dp),
                     color = Color.White.copy(alpha = 0.18f),
                     modifier = Modifier.clickable {
-                        playerError = null
-                        retryNonce++
+                        retryPlayback()
                     }
                 ) {
                     Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
@@ -227,7 +271,7 @@ fun VisibilityVideoPlayer(
                     }
                 }
             }
-        } else if (isActive && isBuffering && !userPaused) {
+        } else if (isHydrating || (isActive && isBuffering && !userPaused)) {
             CircularProgressIndicator(
                 color = Color.White,
                 strokeWidth = 2.5.dp,

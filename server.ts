@@ -1874,6 +1874,52 @@ async function startServer() {
     }
   });
 
+  // Paystack Live/Test Webhook receiver (verified via HMAC-SHA512 x-paystack-signature)
+  app.post('/api/wallet/paystack/webhook', express.raw({ type: 'application/json', limit: '128kb' }), (req, res) => {
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
+      res.status(503).json({ ok: false, error: 'Paystack is not configured on the server.' });
+      return;
+    }
+
+    if (!Buffer.isBuffer(req.body)) {
+      res.status(400).json({ ok: false, error: 'Invalid webhook payload format.' });
+      return;
+    }
+
+    const signatureHeader = (req.get('x-paystack-signature') || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{128}$/.test(signatureHeader)) {
+      res.status(401).json({ ok: false, error: 'Invalid Paystack webhook signature.' });
+      return;
+    }
+
+    const expectedSignature = crypto
+      .createHmac('sha512', ps.secretKey)
+      .update(req.body)
+      .digest('hex')
+      .toLowerCase();
+
+    const providedBuf = Buffer.from(signatureHeader, 'utf8');
+    const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      res.status(401).json({ ok: false, error: 'Invalid Paystack webhook signature.' });
+      return;
+    }
+
+    let eventName = 'unknown';
+    try {
+      const parsed = JSON.parse(req.body.toString('utf8')) as { event?: unknown };
+      if (typeof parsed?.event === 'string' && parsed.event.trim()) {
+        eventName = parsed.event.trim().slice(0, 64);
+      }
+    } catch {
+      res.status(400).json({ ok: false, error: 'Malformed JSON webhook payload.' });
+      return;
+    }
+
+    res.status(200).json({ received: true, event: eventName });
+  });
+
   // Secure Nigerian Naira (NGN) Outgoing Transaction Processor (Zero simulated deductions)
   app.post('/api/wallet/process', express.json({ limit: '32kb' }), async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
@@ -3330,6 +3376,11 @@ async function startServer() {
 
   app.get('/api/export/project-zip', (req: Request, res: Response) => {
     void handleExportProjectZip(req, res);
+  });
+
+  // Return JSON 404 for unmatched /api routes instead of SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   // Always return JSON errors for /api routes

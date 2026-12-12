@@ -50,10 +50,17 @@ data class ServerProcessResult(
     val httpStatus: Int = 500
 )
 
+class BackendUnavailableException(
+    val httpStatus: Int,
+    message: String
+) : IOException(message)
+
 class ApiClient(
     private val baseUrl: String = BuildConfig.API_BASE_URL.trimEnd('/')
 ) {
     private val client = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
@@ -62,14 +69,45 @@ class ApiClient(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val octetMedia = "application/octet-stream".toMediaType()
 
+    private fun isHtmlOrUnpublishedBackend(code: Int, raw: String, json: JSONObject): Boolean {
+        if (code in 300..399) return true
+        val trimmed = raw.trimStart()
+        if (trimmed.startsWith("<")) return true
+        if (code in 200..299 && !trimmed.startsWith("{") && !trimmed.startsWith("[")) return true
+        val hasApiError = json.optString("error").isNotBlank() || json.optString("message").isNotBlank()
+        if (code !in 200..299) {
+            if (!trimmed.startsWith("{")) return true
+            if (code in listOf(404, 405, 502, 503, 504) && !hasApiError) return true
+        }
+        return false
+    }
+
+    private fun unpublishedBackendMessage(code: Int): String =
+        if (code == 404) {
+            "Live server is not deployed at $baseUrl (HTTP 404). Open Google AI Studio and tap Share / Deploy App."
+        } else {
+            "Unable to reach live server at $baseUrl (HTTP $code)."
+        }
+
+    private fun executeCall(request: Request): okhttp3.Response {
+        return try {
+            client.newCall(request).execute()
+        } catch (io: IOException) {
+            throw BackendUnavailableException(0, "Unable to reach server ($baseUrl): ${io.message ?: "network error"}")
+        }
+    }
+
     suspend fun getProviderStatus(): ProviderStatus = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/provider-status")
             .get()
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             val configured = json.optBoolean("paystackConfigured", false)
             ProviderStatus(
                 paystackConfigured = configured,
@@ -98,11 +136,14 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful) {
-                throw IllegalStateException(json.optString("error", "Unable to save Wallet PIN."))
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to save Wallet PIN." })
             }
             json.getString("pinHash") to json.optString("pinUpdatedAt", "")
         }
@@ -122,11 +163,14 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful) {
-                throw IllegalStateException(json.optString("error", "Wallet PIN verification failed."))
+                throw IllegalStateException(json.optString("error").ifBlank { "Wallet PIN verification failed." })
             }
             json.optBoolean("valid", false)
         }
@@ -137,7 +181,7 @@ class ApiClient(
             .url("$baseUrl/api/wallet/banks")
             .get()
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
             val arr = json.optJSONArray("banks")
@@ -177,12 +221,15 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                 throw IllegalStateException(
-                    json.optString("error", "Could not verify Nigerian bank account name.")
+                    json.optString("error").ifBlank { "Could not verify Nigerian bank account name." }
                 )
             }
             BankResolveResult(
@@ -200,12 +247,15 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .post("{}".toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                 throw IllegalStateException(
-                    json.optString("error", "Unable to load bank receiving details.")
+                    json.optString("error").ifBlank { "Unable to load bank receiving details." }
                 )
             }
             BankReceiveAccountResult(
@@ -226,12 +276,15 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .get()
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                 throw IllegalStateException(
-                    json.optString("error", "Unable to check incoming bank transfers.")
+                    json.optString("error").ifBlank { "Unable to check incoming bank transfers." }
                 )
             }
             val arr = json.optJSONArray("references") ?: return@withContext emptyList()
@@ -274,12 +327,15 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                 throw IllegalStateException(
-                    json.optString("error", "Unable to start Paystack checkout. Wallet balance unchanged.")
+                    json.optString("error").ifBlank { "Unable to start Paystack checkout. Wallet balance unchanged." }
                 )
             }
             PaystackInitResult(
@@ -302,9 +358,12 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             val verified = resp.isSuccessful &&
                 json.optBoolean("verified", false) &&
                 json.optString("gatewayStatus") == "success"
@@ -313,11 +372,10 @@ class ApiClient(
                 gatewayStatus = json.optString("gatewayStatus", if (verified) "success" else "failed"),
                 reference = json.optString("reference", reference),
                 amount = json.optDouble("amount", 0.0),
-                message = json.optString(
-                    "error",
+                message = json.optString("error").ifBlank {
                     if (verified) "Verified via Paystack (${json.optString("channel", "Paystack")})"
                     else "Payment not verified. Wallet balance unchanged."
-                )
+                }
             )
         }
     }
@@ -331,14 +389,17 @@ class ApiClient(
             .header("X-Firebase-Auth", idToken)
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCall(req).use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                 return@withContext ServerProcessResult(
                     ok = false,
                     gatewayStatus = json.optString("gatewayStatus", "failed"),
-                    error = json.optString("error", "Transaction declined. Wallet balance unchanged."),
+                    error = json.optString("error").ifBlank { "Transaction declined. Wallet balance unchanged." },
                     httpStatus = resp.code
                 )
             }
@@ -402,16 +463,17 @@ class ApiClient(
             throw IllegalStateException("File exceeds the 100 MB upload limit.")
         }
 
-        var activeToken = getIdToken(false)
+        val tokenHolder = arrayOf(getIdToken(false))
 
-        suspend fun executeWithAuthRefresh(buildRequest: (String) -> Request): okhttp3.Response {
-            val firstResp = client.newCall(buildRequest(activeToken)).execute()
+        val executeWithAuthRefresh: suspend ((String) -> Request) -> okhttp3.Response = { buildRequest ->
+            val firstResp = executeCall(buildRequest(tokenHolder[0]))
             if (firstResp.code == 401) {
                 firstResp.close()
-                activeToken = getIdToken(true)
-                return client.newCall(buildRequest(activeToken)).execute()
+                tokenHolder[0] = getIdToken(true)
+                executeCall(buildRequest(tokenHolder[0]))
+            } else {
+                firstResp
             }
-            return firstResp
         }
 
         val initBodyJson = JSONObject().apply {
@@ -429,8 +491,11 @@ class ApiClient(
         }.use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
             if (!resp.isSuccessful) {
-                throw IllegalStateException(json.optString("error", "Unable to start upload."))
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to start upload." })
             }
             json.getString("uploadId") to json.optInt("maxChunkBytes", 512 * 1024)
         }
@@ -502,6 +567,8 @@ class ApiClient(
                                             ?: "Upload sequence mismatch (${resp.code})."
                                     )
                                 }
+                            } else if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
                             } else if (!resp.isSuccessful) {
                                 val msg = json.optString("error")
                                 val retryable = resp.code == 408 || resp.code == 429 || resp.code >= 500
@@ -552,8 +619,11 @@ class ApiClient(
             }.use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                    throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+                }
                 if (!resp.isSuccessful && resp.code != 202) {
-                    throw IllegalStateException(json.optString("error", "Failed to finalize upload."))
+                    throw IllegalStateException(json.optString("error").ifBlank { "Failed to finalize upload." })
                 }
                 if (resp.code == 202 || json.optBoolean("processing", false)) {
                     needsPolling = true
@@ -578,6 +648,9 @@ class ApiClient(
                     }.use { resp ->
                         val raw = resp.body?.string().orEmpty()
                         val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                        if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                            throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+                        }
                         when (resp.code) {
                             200 -> {
                                 doneUrl = json.optString("url").takeIf { it.isNotBlank() }
@@ -587,7 +660,7 @@ class ApiClient(
                                 // Still optimizing on server
                             }
                             else -> {
-                                throw IllegalStateException(json.optString("error", "Failed to optimize uploaded video."))
+                                throw IllegalStateException(json.optString("error").ifBlank { "Failed to optimize uploaded video." })
                             }
                         }
                     }
@@ -604,14 +677,14 @@ class ApiClient(
         } catch (ce: CancellationException) {
             if (!finalizeStarted) {
                 withContext(NonCancellable) {
-                    abortUploadSession(activeToken, uploadId)
+                    abortUploadSession(tokenHolder[0], uploadId)
                 }
             }
             throw ce
         } catch (t: Throwable) {
             if (!finalizeStarted) {
                 withContext(NonCancellable) {
-                    abortUploadSession(activeToken, uploadId)
+                    abortUploadSession(tokenHolder[0], uploadId)
                 }
             }
             throw t

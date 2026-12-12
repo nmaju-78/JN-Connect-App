@@ -19,7 +19,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +39,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.jnconnect.app.BuildConfig
+import com.jnconnect.app.data.MediaCacheHydrator
 import com.jnconnect.app.ui.theme.CardWhite
 import com.jnconnect.app.ui.theme.Emerald50
 import com.jnconnect.app.ui.theme.Emerald600
@@ -99,14 +104,33 @@ fun JnOfficialLogo(
 
 @Composable
 fun rememberImageModel(rawUrl: String?): Any? {
+    val context = LocalContext.current
     val clean = rawUrl?.trim().orEmpty()
-    return remember(clean) {
+    val isMediaApi = remember(clean) { MediaCacheHydrator.isMediaApiUrl(clean) }
+
+    var hydratedUri by remember(clean) {
+        mutableStateOf(
+            if (isMediaApi) MediaCacheHydrator.getExistingCachedUri(context, clean) else null
+        )
+    }
+
+    LaunchedEffect(clean, isMediaApi) {
+        if (isMediaApi && hydratedUri == null) {
+            val cached = MediaCacheHydrator.hydrateToLocalCache(context, clean)
+            if (!cached.isNullOrBlank()) {
+                hydratedUri = cached
+            }
+        }
+    }
+
+    return remember(clean, hydratedUri) {
         when {
             clean.isBlank() -> null
             clean.startsWith("data:image/") && clean.contains(";base64,") -> {
                 val b64 = clean.substringAfter(";base64,")
                 runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
             }
+            !hydratedUri.isNullOrBlank() -> hydratedUri
             else -> Validation.resolveMediaUrl(clean, BuildConfig.API_BASE_URL)
         }
     }

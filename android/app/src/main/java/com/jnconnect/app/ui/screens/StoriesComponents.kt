@@ -133,7 +133,7 @@ fun buildStoryGroups(
     val grouped = linkedMapOf<String, MutableList<Story>>()
     stories
         .filter { it.authorUid !in blockedUids && (it.expiresAt?.toDate()?.time ?: 0L) > nowMs }
-        .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
+        .sortedBy { it.createdAt?.toDate()?.time ?: nowMs }
         .forEach { st ->
             grouped.getOrPut(st.authorUid) { mutableListOf() }.add(st)
         }
@@ -270,8 +270,8 @@ fun StoriesStrip(
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(
-                            width = if (group.hasUnviewed) 2.dp else 1.dp,
-                            color = if (group.hasUnviewed) Emerald600 else Slate200
+                            width = if (group.hasUnviewed || isMine) 2.dp else 1.dp,
+                            color = if (group.hasUnviewed || isMine) Emerald600 else Slate200
                         ),
                         modifier = Modifier
                             .width(106.dp)
@@ -354,7 +354,7 @@ fun StoriesStrip(
                                     .size(34.dp)
                                     .border(
                                         width = 2.dp,
-                                        color = if (group.hasUnviewed) Emerald600 else Color.White.copy(alpha = 0.8f),
+                                        color = if (group.hasUnviewed || isMine) Emerald600 else Color.White.copy(alpha = 0.8f),
                                         shape = CircleShape
                                     )
                                     .padding(2.dp)
@@ -692,7 +692,7 @@ fun StoryViewerDialog(
             groupIndex = groups.size - 1
             storyIndex = 0
         } else if (storyIndex >= groups[groupIndex].stories.size) {
-            storyIndex = 0
+            storyIndex = (groups[groupIndex].stories.size - 1).coerceAtLeast(0)
         }
     }
 
@@ -735,19 +735,25 @@ fun StoryViewerDialog(
         }
     }
 
-    // Record view & auto-advance timer
+    // Record view (for other members' stories) & reset transient controls when story changes
     LaunchedEffect(activeStory.id) {
         elapsedProgress = 0f
-        onMarkViewed(activeStory.id, null)
+        confirmDeleteId = null
+        replyText = ""
+        sentToast = null
+        if (activeStory.authorUid != currentUser.uid) {
+            onMarkViewed(activeStory.id, null)
+        }
     }
 
-    LaunchedEffect(activeStory.id, paused, viewersSheetOpen) {
-        if (paused || viewersSheetOpen) return@LaunchedEffect
+    val holdTimer = paused || viewersSheetOpen || confirmDeleteId != null || replyText.isNotEmpty()
+    LaunchedEffect(activeStory.id, holdTimer) {
+        if (holdTimer) return@LaunchedEffect
         val durationMs = if (activeStory.mediaType == "video") 15_000L else 6_000L
         val stepMs = 100L
         while (elapsedProgress < 1f) {
             delay(stepMs)
-            if (!paused && !viewersSheetOpen) {
+            if (!holdTimer) {
                 elapsedProgress = (elapsedProgress + stepMs.toFloat() / durationMs.toFloat()).coerceAtMost(1f)
             }
         }
@@ -777,7 +783,7 @@ fun StoryViewerDialog(
                 activeStory.mediaType == "video" && activeStory.mediaUrl.isNotBlank() -> {
                     VisibilityVideoPlayer(
                         mediaUrl = activeStory.mediaUrl,
-                        isActive = !paused && !viewersSheetOpen,
+                        isActive = !holdTimer,
                         soundOn = soundOn,
                         onToggleSound = onToggleSound,
                         cropFill = false,

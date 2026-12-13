@@ -9,7 +9,6 @@ import {
   Edit3,
   Flag,
   GraduationCap,
-  Heart,
   HeartHandshake,
   ImagePlus,
   Loader2,
@@ -33,16 +32,28 @@ import {
   sanitizeHandle,
   validateHandle,
 } from '../lib/validation';
-import type { MediaType, Page, Post, PrivacyLevel, PublicProfile, RelationshipStatus } from '../types';
+import type {
+  MediaType,
+  Page,
+  Post,
+  PostReaction,
+  PrivacyLevel,
+  PublicProfile,
+  RelationshipStatus,
+} from '../types';
 import { Avatar } from './Avatar';
 import { MediaVideo } from './MediaVideo';
+import { MusicAudioBar } from './MusicAudioBar';
 import { PageEditorModal, type PageFormValues } from './PageEditorModal';
+import { ReactionControl, ReactionSummary } from './ReactionControl';
 
 interface ProfileViewProps {
   currentUser: PublicProfile;
   targetProfile: PublicProfile;
   posts: Post[];
   pages?: Page[];
+  postReactions?: Map<string, PostReaction>;
+  likedPostIds?: Set<string>;
   isFollowing: boolean;
   openEditorOnMount?: boolean;
   onConsumeOpenEditor?: () => void;
@@ -60,6 +71,8 @@ interface ProfileViewProps {
   onBlockUser: (target: PublicProfile) => Promise<void>;
   onOpenChat: (target: PublicProfile) => void;
   onOpenSendMoney: (target: PublicProfile) => void;
+  onToggleLike?: (postId: string) => Promise<void>;
+  onToggleReaction?: (postId: string, emoji: PostReaction) => Promise<void>;
   onOpenComments: (postId: string, authorName: string) => void;
   onDeletePost?: (postId: string) => Promise<void>;
   onSignOut: () => Promise<void>;
@@ -90,6 +103,8 @@ export function ProfileView({
   targetProfile,
   posts,
   pages = [],
+  postReactions,
+  likedPostIds,
   isFollowing,
   openEditorOnMount = false,
   onConsumeOpenEditor,
@@ -107,6 +122,8 @@ export function ProfileView({
   onBlockUser,
   onOpenChat,
   onOpenSendMoney,
+  onToggleLike,
+  onToggleReaction,
   onOpenComments,
   onDeletePost,
   onSignOut,
@@ -834,7 +851,9 @@ export function ProfileView({
             </p>
           ) : (
             <div className="space-y-4">
-              {visibleFeedList.map((post) => (
+              {visibleFeedList.map((post) => {
+                const userReaction = postReactions?.get(post.id) ?? (likedPostIds?.has(post.id) ? '❤️' : undefined);
+                return (
                 <div
                   key={post.id}
                   className="rounded-2xl border border-slate-200/75 overflow-hidden bg-slate-50/40"
@@ -867,6 +886,15 @@ export function ProfileView({
                       </button>
                     )
                   )}
+                  {post.mediaType === 'photo' && post.musicUrl && (
+                    <div className="pt-2.5">
+                      <MusicAudioBar
+                        musicTitle={post.musicTitle}
+                        musicArtist={post.musicArtist}
+                        musicUrl={post.musicUrl}
+                      />
+                    </div>
+                  )}
                   {post.mediaType === 'video' && post.mediaUrl && (
                     <div ref={registerContainer(post.id)} className="w-full overflow-hidden">
                       <MediaVideo
@@ -893,9 +921,11 @@ export function ProfileView({
                     )}
                     <div className="flex items-center justify-between text-xs text-slate-500">
                       <div className="flex items-center gap-4">
-                        <span className="flex items-center gap-1 font-mono-num">
-                          <Heart className="w-3.5 h-3.5" /> {post.likesCount}
-                        </span>
+                        <ReactionSummary
+                          likesCount={post.likesCount}
+                          reactionCounts={post.reactionCounts}
+                          userReaction={userReaction}
+                        />
                         <button
                           type="button"
                           onClick={() => onOpenComments(post.id, post.authorName)}
@@ -906,9 +936,31 @@ export function ProfileView({
                       </div>
                       <span>{formatRelativeTime(post.createdAt)}</span>
                     </div>
+                    {(onToggleReaction || onToggleLike) && (
+                      <div className="mt-2.5 pt-2 grid grid-cols-2 border-t border-slate-200/70">
+                        <ReactionControl
+                          userReaction={userReaction}
+                          likesCount={post.likesCount}
+                          onReact={(emoji) =>
+                            onToggleReaction
+                              ? onToggleReaction(post.id, emoji)
+                              : onToggleLike?.(post.id)
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() => onOpenComments(post.id, post.authorName)}
+                          className="min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                        >
+                          <MessageCircle className="w-4 h-4" />
+                          <span>Comment</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

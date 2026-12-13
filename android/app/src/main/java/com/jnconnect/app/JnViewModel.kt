@@ -14,6 +14,7 @@ import com.jnconnect.app.model.AppTab
 import com.jnconnect.app.model.BlockedUser
 import com.jnconnect.app.model.Conversation
 import com.jnconnect.app.model.LiveStream
+import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
@@ -21,11 +22,13 @@ import com.jnconnect.app.model.Post
 import com.jnconnect.app.model.PrivacyLevel
 import com.jnconnect.app.model.ProviderStatus
 import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.model.RememberedAccount
 import com.jnconnect.app.model.Story
 import com.jnconnect.app.model.UserAccount
 import com.jnconnect.app.model.UserSettings
 import com.jnconnect.app.model.Wallet
 import com.jnconnect.app.model.WalletTransaction
+import com.jnconnect.app.util.Validation
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,7 +48,7 @@ data class JnUiState(
     val posts: List<Post> = emptyList(),
     val profiles: List<PublicProfile> = emptyList(),
     val followingIds: Set<String> = emptySet(),
-    val likedPostIds: Set<String> = emptySet(),
+    val postReactions: Map<String, String> = emptyMap(),
     val transactions: List<WalletTransaction> = emptyList(),
     val conversations: List<Conversation> = emptyList(),
     val liveStreams: List<LiveStream> = emptyList(),
@@ -55,6 +58,8 @@ data class JnUiState(
     val viewedStoryIds: Set<String> = emptySet(),
     val blockedUsers: List<BlockedUser> = emptyList(),
     val providerStatus: ProviderStatus = ProviderStatus(),
+    val musicCatalog: List<MusicCatalogTrack> = emptyList(),
+    val rememberedAccounts: List<RememberedAccount> = emptyList(),
     val activeTab: AppTab = AppTab.FEED,
     val viewedProfile: PublicProfile? = null,
     val selectedPageId: String? = null,
@@ -67,7 +72,9 @@ data class JnUiState(
     val phoneE164Pending: String = "",
     val phoneVerificationId: String? = null,
     val phoneCooldownSeconds: Int = 0
-)
+) {
+    val likedPostIds: Set<String> get() = postReactions.keys
+}
 
 class JnViewModel(
     val repository: JnRepository = JnRepository()
@@ -83,7 +90,8 @@ class JnViewModel(
     init {
         viewModelScope.launch {
             val ps = repository.getProviderStatus()
-            _state.update { it.copy(providerStatus = ps) }
+            val catalog = repository.fetchMusicCatalog()
+            _state.update { it.copy(providerStatus = ps, musicCatalog = catalog) }
         }
         viewModelScope.launch {
             repository.observeAuthUser().collect { user ->
@@ -103,7 +111,7 @@ class JnViewModel(
                             posts = emptyList(),
                             profiles = emptyList(),
                             followingIds = emptySet(),
-                            likedPostIds = emptySet(),
+                            postReactions = emptyMap(),
                             transactions = emptyList(),
                             conversations = emptyList(),
                             liveStreams = emptyList(),
@@ -251,14 +259,41 @@ class JnViewModel(
 
     private fun refreshLikes(uid: String, posts: List<Post>) {
         viewModelScope.launch {
-            val liked = mutableSetOf<String>()
+            val map = mutableMapOf<String, String>()
             for (post in posts.take(30)) {
-                if (runCatching { repository.hasLikedPost(post.id, uid) }.getOrDefault(false)) {
-                    liked.add(post.id)
+                val reaction = runCatching { repository.getPostReaction(post.id, uid) }.getOrNull()
+                if (reaction != null) {
+                    map[post.id] = reaction
                 }
             }
-            _state.update { it.copy(likedPostIds = liked) }
+            _state.update { it.copy(postReactions = map) }
         }
+    }
+
+    fun refreshMusicCatalog() {
+        viewModelScope.launch {
+            val tracks = repository.fetchMusicCatalog()
+            if (tracks.isNotEmpty()) {
+                _state.update { it.copy(musicCatalog = tracks) }
+            }
+        }
+    }
+
+    fun refreshRememberedAccounts(context: Context) {
+        val accounts = repository.loadRememberedAccounts(context)
+        _state.update { it.copy(rememberedAccounts = accounts) }
+    }
+
+    fun recordRememberedAccount(context: Context) {
+        val prof = _state.value.profile ?: return
+        val user = _state.value.firebaseUser ?: return
+        val updated = repository.saveRememberedAccount(context, prof, user)
+        _state.update { it.copy(rememberedAccounts = updated) }
+    }
+
+    fun forgetRememberedAccount(context: Context, uid: String) {
+        val updated = repository.forgetRememberedAccount(context, uid)
+        _state.update { it.copy(rememberedAccounts = updated) }
     }
 
     fun selectTab(tab: AppTab) {
@@ -486,17 +521,26 @@ class JnViewModel(
         repository.signOut()
     }
 
-    suspend fun toggleLike(post: Post) {
+    suspend fun toggleReaction(post: Post, emoji: String = "❤️") {
         val uid = _state.value.profile?.uid ?: return
-        val currentlyLiked = post.id in _state.value.likedPostIds
-        _state.update {
-            it.copy(likedPostIds = if (currentlyLiked) it.likedPostIds - post.id else it.likedPostIds + post.id)
+        val safeEmoji = if (emoji in Validation.POST_REACTIONS) emoji else "❤️"
+        val prevMap = _state.value.postReactions
+        val prevEmoji = prevMap[post.id]
+        val nextMap = prevMap.toMutableMap()
+        if (prevEmoji == safeEmoji) {
+            nextMap.remove(post.id)
+        } else {
+            nextMap[post.id] = safeEmoji
         }
-        runCatching { repository.toggleLike(post, uid, currentlyLiked) }.onFailure {
-            _state.update {
-                it.copy(likedPostIds = if (currentlyLiked) it.likedPostIds + post.id else it.likedPostIds - post.id)
-            }
+        _state.update { it.copy(postReactions = nextMap) }
+        runCatching { repository.toggleReaction(post, uid, safeEmoji) }.onFailure {
+            _state.update { it.copy(postReactions = prevMap) }
         }
+    }
+
+    suspend fun toggleLike(post: Post) {
+        val current = _state.value.postReactions[post.id]
+        toggleReaction(post, current ?: "❤️")
     }
 
     suspend fun publishPost(
@@ -506,10 +550,29 @@ class JnViewModel(
         mediaUri: Uri?,
         category: String,
         onProgress: (Float) -> Unit,
-        targetPage: Page? = null
+        targetPage: Page? = null,
+        musicUri: Uri? = null,
+        musicTitle: String = "",
+        musicArtist: String = "",
+        musicUrl: String = "",
+        musicSource: String = ""
     ) {
         val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
-        repository.publishPost(context, me, caption, mediaType, mediaUri, category, onProgress, targetPage)
+        repository.publishPost(
+            context = context,
+            me = me,
+            captionRaw = caption,
+            mediaType = mediaType,
+            mediaUri = mediaUri,
+            category = category,
+            onProgress = onProgress,
+            targetPage = targetPage,
+            musicUri = musicUri,
+            musicTitle = musicTitle,
+            musicArtist = musicArtist,
+            musicUrl = musicUrl,
+            musicSource = musicSource
+        )
     }
 
     suspend fun deletePost(post: Post) {
@@ -608,10 +671,28 @@ class JnViewModel(
         mediaUri: Uri?,
         text: String,
         bgGradient: String,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        musicUri: Uri? = null,
+        musicTitle: String = "",
+        musicArtist: String = "",
+        musicUrl: String = "",
+        musicSource: String = ""
     ) {
         val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
-        repository.createStory(context, me, mediaType, mediaUri, text, bgGradient, onProgress)
+        repository.createStory(
+            context = context,
+            me = me,
+            mediaType = mediaType,
+            mediaUri = mediaUri,
+            textRaw = text,
+            bgGradientRaw = bgGradient,
+            onProgress = onProgress,
+            musicUri = musicUri,
+            musicTitle = musicTitle,
+            musicArtist = musicArtist,
+            musicUrl = musicUrl,
+            musicSource = musicSource
+        )
     }
 
     suspend fun deleteStory(story: Story) {

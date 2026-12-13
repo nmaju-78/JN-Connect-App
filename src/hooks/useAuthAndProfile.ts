@@ -32,6 +32,7 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  isFirestoreQuotaError,
   OperationType,
 } from '../firebase';
 import {
@@ -50,10 +51,52 @@ import type {
   PrivacyLevel,
   PublicProfile,
   RelationshipStatus,
+  RememberedAccount,
   UserAccount,
   UserSettings,
   Wallet,
 } from '../types';
+
+export const REMEMBERED_ACCOUNTS_STORAGE_KEY = 'jn_remembered_accounts_v1';
+
+export function loadRememberedAccounts(): RememberedAccount[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(REMEMBERED_ACCOUNTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is RememberedAccount =>
+          Boolean(item && typeof item === 'object' && typeof (item as RememberedAccount).uid === 'string')
+      )
+      .slice(0, 5);
+  } catch {
+    return [];
+  }
+}
+
+export function forgetRememberedAccount(uid: string): RememberedAccount[] {
+  const next = loadRememberedAccounts().filter((a) => a.uid !== uid);
+  try {
+    window.localStorage.setItem(REMEMBERED_ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+function saveRememberedAccountHint(hint: RememberedAccount): void {
+  if (typeof window === 'undefined' || !hint.uid) return;
+  try {
+    const existing = loadRememberedAccounts().filter((a) => a.uid !== hint.uid);
+    const next = [hint, ...existing].slice(0, 5);
+    window.localStorage.setItem(REMEMBERED_ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export interface RegistrationPayload {
   handle: string;
@@ -128,11 +171,14 @@ export function useAuthAndProfile() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authInfo, setAuthInfo] = useState<string | null>(null);
+  const [firestoreError, setFirestoreError] = useState<string | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
   const [phoneE164Pending, setPhoneE164Pending] = useState('');
   const [phoneOtpSent, setPhoneOtpSent] = useState(false);
   const [phoneCooldownSeconds, setPhoneCooldownSeconds] = useState(0);
 
   const syncedLegacyRef = useRef<string | null>(null);
+  const settingsResolvedRef = useRef<boolean>(false);
   const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
   const recaptchaContainerIdRef = useRef<string | null>(null);
   const confirmationRef = useRef<ConfirmationResult | null>(null);
@@ -196,7 +242,10 @@ export function useAuthAndProfile() {
         setAccount(null);
         setWallet(null);
         setSettings(null);
+        setFirestoreError(null);
+        setQuotaExceeded(false);
         syncedLegacyRef.current = null;
+        settingsResolvedRef.current = false;
         sessionLoginPasswordRef.current = '';
         sessionWalletPinRef.current = '';
         setProfileLoading(false);
@@ -212,12 +261,29 @@ export function useAuthAndProfile() {
     if (!authReady || !user) return;
 
     setProfileLoading(true);
+    setFirestoreError(null);
+    setQuotaExceeded(false);
+    settingsResolvedRef.current = false;
     let profileLoaded = false;
     let walletLoaded = false;
     let settingsLoaded = false;
     const markDone = () => {
       if (profileLoaded && walletLoaded && settingsLoaded) {
         setProfileLoading(false);
+      }
+    };
+
+    const reportListenerError = (error: unknown, path: string) => {
+      setProfileLoading(false);
+      if (isFirestoreQuotaError(error)) {
+        setQuotaExceeded(true);
+      }
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (formatted) {
+        setFirestoreError((prev) =>
+          prev || (formatted instanceof Error ? formatted.message : String(formatted))
+        );
       }
     };
 
@@ -230,7 +296,7 @@ export function useAuthAndProfile() {
         markDone();
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, profilePath);
+        reportListenerError(error, profilePath);
       }
     );
 
@@ -241,7 +307,7 @@ export function useAuthAndProfile() {
         setAccount(snap.exists() ? (snap.data() as UserAccount) : null);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, accountPath);
+        reportListenerError(error, accountPath);
       }
     );
 
@@ -254,7 +320,7 @@ export function useAuthAndProfile() {
         markDone();
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, walletPath);
+        reportListenerError(error, walletPath);
       }
     );
 
@@ -263,11 +329,12 @@ export function useAuthAndProfile() {
       doc(db, 'userSettings', user.uid),
       (snap) => {
         setSettings(snap.exists() ? (snap.data() as UserSettings) : null);
+        settingsResolvedRef.current = true;
         settingsLoaded = true;
         markDone();
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, settingsPath);
+        reportListenerError(error, settingsPath);
       }
     );
 
@@ -305,45 +372,46 @@ export function useAuthAndProfile() {
     void resetLegacyWallet();
   }, [user, wallet]);
 
-  // Populate paymentDirectory/accountNumber for existing profiles
+  // Populate paymentDirectory/accountNumber only for legacy profiles missing them
   useEffect(() => {
-    if (!user || !profile || !wallet) return;
+    if (!user || !profile || !wallet || !settingsResolvedRef.current) return;
+    if (profile.accountNumber && settings) {
+      syncedLegacyRef.current = user.uid;
+      return;
+    }
     if (syncedLegacyRef.current === user.uid) return;
     syncedLegacyRef.current = user.uid;
 
     const syncLegacyAccount = async () => {
       try {
         const acctNum = profile.accountNumber || deriveAccountNumber(user.uid);
+        const now = serverTimestamp();
         if (!profile.accountNumber) {
           await updateDoc(doc(db, 'publicProfiles', user.uid), {
             accountNumber: acctNum,
-            updatedAt: serverTimestamp(),
+            updatedAt: now,
           });
+          const dirPayload = {
+            uid: user.uid,
+            handle: profile.handle,
+            displayName: profile.displayName,
+            avatarUrl: profile.avatarUrl,
+            accountNumber: acctNum,
+            updatedAt: now,
+          };
+          await setDoc(
+            doc(db, 'paymentDirectory', `h_${profile.handle}`),
+            { ...dirPayload, lookupKey: `h_${profile.handle}` },
+            { merge: true }
+          );
+          await setDoc(
+            doc(db, 'paymentDirectory', `a_${acctNum}`),
+            { ...dirPayload, lookupKey: `a_${acctNum}` },
+            { merge: true }
+          );
         }
 
-        const now = serverTimestamp();
-        const dirPayload = {
-          uid: user.uid,
-          handle: profile.handle,
-          displayName: profile.displayName,
-          avatarUrl: profile.avatarUrl,
-          accountNumber: acctNum,
-          updatedAt: now,
-        };
-
-        await setDoc(
-          doc(db, 'paymentDirectory', `h_${profile.handle}`),
-          { ...dirPayload, lookupKey: `h_${profile.handle}` },
-          { merge: true }
-        );
-        await setDoc(
-          doc(db, 'paymentDirectory', `a_${acctNum}`),
-          { ...dirPayload, lookupKey: `a_${acctNum}` },
-          { merge: true }
-        );
-
-        const settingsSnap = await getDoc(doc(db, 'userSettings', user.uid));
-        if (!settingsSnap.exists()) {
+        if (!settings) {
           await setDoc(doc(db, 'userSettings', user.uid), {
             ...buildDefaultUserSettings(user.uid),
             createdAt: now,
@@ -356,7 +424,28 @@ export function useAuthAndProfile() {
     };
 
     void syncLegacyAccount();
-  }, [user, profile, wallet]);
+  }, [user, profile, wallet, settings]);
+
+  // Persist non-sensitive account hint ONLY (uid, displayName, handle, avatarUrl, email/phone, providerId)
+  useEffect(() => {
+    if (!user || !profile) return;
+    const providerIds = user.providerData.map((p) => p.providerId);
+    const providerId: RememberedAccount['providerId'] = providerIds.includes('google.com')
+      ? 'google.com'
+      : providerIds.includes('phone') || Boolean(user.phoneNumber && !user.email)
+      ? 'phone'
+      : 'password';
+    saveRememberedAccountHint({
+      uid: user.uid,
+      displayName: profile.displayName || user.displayName || 'JN Member',
+      handle: profile.handle || '',
+      avatarUrl: profile.avatarUrl && profile.avatarUrl.length < 200000 ? profile.avatarUrl : '',
+      email: user.email || '',
+      phone: user.phoneNumber || account?.phone || '',
+      providerId,
+      lastSignedInAt: Date.now(),
+    });
+  }, [user, profile, account?.phone]);
 
   const startOtpCountdown = useCallback(
     (seconds = 60) => {
@@ -1000,6 +1089,110 @@ export function useAuthAndProfile() {
     [user, settings]
   );
 
+  const recoverWalletPin = useCallback(
+    async (newPin: string, reauthPassword?: string) => {
+      if (!user) throw new Error('Sign in required.');
+
+      const cleanPin = newPin.trim();
+      const passwordToCheck = (reauthPassword || sessionLoginPasswordRef.current).trim();
+      const pinDistinctErr = validatePinDistinctFromPassword(cleanPin, passwordToCheck);
+      if (pinDistinctErr) {
+        throw new Error(pinDistinctErr);
+      }
+
+      const providerIds = user.providerData.map((p) => p.providerId);
+      const hasPasswordProvider = providerIds.includes('password');
+      const hasGoogleProvider = providerIds.includes('google.com');
+
+      const tokenResult = await user.getIdTokenResult();
+      const authTimeMs = Date.parse(tokenResult.authTime || '');
+      const isAuthFresh = Number.isFinite(authTimeMs) && Date.now() - authTimeMs <= 240_000;
+
+      if (hasPasswordProvider && user.email) {
+        if (reauthPassword && reauthPassword.trim()) {
+          try {
+            const cred = EmailAuthProvider.credential(user.email, reauthPassword);
+            await reauthenticateWithCredential(user, cred);
+            sessionLoginPasswordRef.current = reauthPassword;
+          } catch (err) {
+            const mapped = mapFirebaseAuthError(err, 'Login Password is incorrect.');
+            throw new Error(mapped || 'Login Password is incorrect.');
+          }
+        } else if (!isAuthFresh) {
+          throw new Error('Enter your Login Password to verify your identity before resetting your Wallet PIN.');
+        }
+      } else if (hasGoogleProvider && !isAuthFresh) {
+        try {
+          await reauthenticateWithPopup(user, googleProvider);
+        } catch (err) {
+          const mapped = mapFirebaseAuthError(err, 'Please confirm your Google account to reset your Wallet PIN.');
+          throw new Error(mapped || 'Google verification was cancelled.');
+        }
+      } else if (!isAuthFresh) {
+        throw new Error(
+          'Your sign-in session is older than 5 minutes. Sign out and sign back in with SMS OTP, then reset your Wallet PIN.'
+        );
+      }
+
+      let idToken = await user.getIdToken(true);
+      const sendRecoverRequest = async (token: string) =>
+        fetch('/api/wallet/pin/recover', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Firebase-Auth': token,
+          },
+          body: JSON.stringify({ newPin: cleanPin }),
+        });
+
+      let resp = await sendRecoverRequest(idToken);
+      let data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        requiresReauth?: boolean;
+        pinHash?: string;
+        pinUpdatedAt?: string;
+        error?: string;
+      };
+
+      if (resp.status === 403 && data.requiresReauth && hasGoogleProvider && !hasPasswordProvider) {
+        await reauthenticateWithPopup(user, googleProvider);
+        idToken = await user.getIdToken(true);
+        resp = await sendRecoverRequest(idToken);
+        data = (await resp.json().catch(() => ({}))) as typeof data;
+      }
+
+      if (!resp.ok || !data.pinHash) {
+        throw new Error(data.error || 'Unable to reset Wallet PIN.');
+      }
+
+      const settingsRef = doc(db, 'userSettings', user.uid);
+      const now = serverTimestamp();
+      try {
+        if (settings) {
+          await updateDoc(settingsRef, {
+            pinHash: data.pinHash,
+            pinSet: true,
+            pinUpdatedAt: data.pinUpdatedAt || new Date().toISOString(),
+            updatedAt: now,
+          });
+        } else {
+          await setDoc(settingsRef, {
+            ...buildDefaultUserSettings(user.uid),
+            pinHash: data.pinHash,
+            pinSet: true,
+            pinUpdatedAt: data.pinUpdatedAt || new Date().toISOString(),
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        sessionWalletPinRef.current = cleanPin;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, `userSettings/${user.uid}`);
+      }
+    },
+    [user, settings]
+  );
+
   const changeAccountPassword = useCallback(
     async (
       currentPassword: string,
@@ -1107,6 +1300,8 @@ export function useAuthAndProfile() {
     authBusy,
     authError,
     authInfo,
+    firestoreError,
+    quotaExceeded,
     phoneE164Pending,
     phoneOtpSent,
     phoneCooldownSeconds,
@@ -1126,6 +1321,7 @@ export function useAuthAndProfile() {
     saveSettings,
     updateAccountPhone,
     setOrChangeWalletPin,
+    recoverWalletPin,
     changeAccountPassword,
   };
 }

@@ -85,11 +85,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.Post
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnPrimaryButton
+import com.jnconnect.app.ui.components.MusicAudioPlayerBanner
+import com.jnconnect.app.ui.components.MusicPickerPanel
+import com.jnconnect.app.ui.components.MusicSelectionState
+import com.jnconnect.app.ui.components.ReactionBadgesRow
+import com.jnconnect.app.ui.components.ReactionPickerBar
 import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.ui.components.rememberImageModel
 import com.jnconnect.app.ui.theme.Emerald50
@@ -118,6 +124,7 @@ fun FeedScreen(
     profiles: List<PublicProfile>,
     followingIds: Set<String>,
     likedPostIds: Set<String>,
+    postReactions: Map<String, String> = emptyMap(),
     blockedUids: Set<String>,
     soundOn: Boolean,
     activeLiveCount: Int = 0,
@@ -129,6 +136,7 @@ fun FeedScreen(
     onOpenLive: () -> Unit = {},
     onOpenPages: (pageId: String?) -> Unit = {},
     onToggleLike: (Post) -> Unit,
+    onToggleReaction: (Post, String) -> Unit = { _, _ -> },
     onOpenComments: (Post) -> Unit,
     onDeletePost: (Post) -> Unit,
     onToggleFollow: (PublicProfile) -> Unit,
@@ -315,7 +323,8 @@ fun FeedScreen(
                 }
                 val isOwner = post.authorUid == currentUser.uid
                 val isFollowing = post.authorUid in followingIds
-                val isLiked = post.id in likedPostIds
+                val myReaction = postReactions[post.id]
+                var showReactions by remember(post.id) { mutableStateOf(false) }
 
                 JnCard {
                     Row(
@@ -415,6 +424,17 @@ fun FeedScreen(
                                 .background(Slate100)
                                 .clickable { lightboxPost = post }
                         )
+                        if (post.musicUrl.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            MusicAudioPlayerBanner(
+                                musicTitle = post.musicTitle,
+                                musicArtist = post.musicArtist,
+                                musicUrl = post.musicUrl,
+                                autoPlayWhenActive = false,
+                                soundOn = soundOn,
+                                onToggleSound = onToggleSound
+                            )
+                        }
                     } else if (post.mediaType == "video" && post.mediaUrl.isNotBlank()) {
                         Spacer(modifier = Modifier.height(10.dp))
                         VisibilityVideoPlayer(
@@ -429,9 +449,27 @@ fun FeedScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
-                    HorizontalDivider(color = Slate200)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ReactionBadgesRow(
+                        reactionCounts = post.reactionCounts,
+                        totalLikes = post.likesCount,
+                        onClick = { showReactions = !showReactions }
+                    )
+
+                    if (showReactions) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        ReactionPickerBar(
+                            currentReaction = myReaction,
+                            onSelectEmoji = { emoji ->
+                                onToggleReaction(post, emoji)
+                                showReactions = false
+                            }
+                        )
+                    }
+
                     Spacer(modifier = Modifier.height(6.dp))
+                    HorizontalDivider(color = Slate200)
+                    Spacer(modifier = Modifier.height(4.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -439,15 +477,24 @@ fun FeedScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { onToggleLike(post) }) {
-                                Icon(
-                                    imageVector = if (isLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = "Like",
-                                    tint = if (isLiked) Rose600 else Slate700,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                            TextButton(onClick = { showReactions = !showReactions }) {
+                                if (!myReaction.isNullOrBlank()) {
+                                    Text(myReaction, fontSize = 16.sp)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.FavoriteBorder,
+                                        contentDescription = "React",
+                                        tint = Slate700,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("${post.likesCount}", color = Slate700, fontSize = 12.sp)
+                                Text(
+                                    text = if (myReaction != null) "Reacted" else "React",
+                                    color = if (myReaction != null) Emerald700 else Slate700,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (myReaction != null) FontWeight.SemiBold else FontWeight.Normal
+                                )
                             }
                             TextButton(onClick = { onOpenComments(post) }) {
                                 Icon(
@@ -560,11 +607,13 @@ fun ReelsScreen(
     profiles: List<PublicProfile>,
     followingIds: Set<String>,
     likedPostIds: Set<String>,
+    postReactions: Map<String, String> = emptyMap(),
     blockedUids: Set<String>,
     soundOn: Boolean,
     onToggleSound: () -> Unit,
     onOpenComposeVideo: () -> Unit,
     onToggleLike: (Post) -> Unit,
+    onToggleReaction: (Post, String) -> Unit = { _, _ -> },
     onOpenComments: (Post) -> Unit,
     onToggleFollow: (PublicProfile) -> Unit,
     onOpenSendMoney: (PublicProfile) -> Unit
@@ -610,7 +659,8 @@ fun ReelsScreen(
                 displayName = reel.authorName,
                 avatarUrl = reel.authorAvatar
             )
-            val isLiked = reel.id in likedPostIds
+            val myReaction = postReactions[reel.id]
+            var showReactions by remember(reel.id) { mutableStateOf(false) }
             val isFollowing = reel.authorUid in followingIds
             val isOwner = reel.authorUid == currentUser.uid
 
@@ -636,6 +686,24 @@ fun ReelsScreen(
                         .padding(start = 16.dp, end = 74.dp, top = 48.dp, bottom = 22.dp)
                 ) {
                     Column {
+                        if (showReactions) {
+                            ReactionPickerBar(
+                                currentReaction = myReaction,
+                                darkTheme = true,
+                                onSelectEmoji = { emoji ->
+                                    onToggleReaction(reel, emoji)
+                                    showReactions = false
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                        }
+                        ReactionBadgesRow(
+                            reactionCounts = reel.reactionCounts,
+                            totalLikes = reel.likesCount,
+                            darkTheme = true,
+                            onClick = { showReactions = !showReactions }
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             UserAvatar(avatarUrl = reel.authorAvatar, name = reel.authorName, size = 34.dp)
                             Spacer(modifier = Modifier.width(8.dp))
@@ -684,16 +752,20 @@ fun ReelsScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         IconButton(
-                            onClick = { onToggleLike(reel) },
+                            onClick = { showReactions = !showReactions },
                             modifier = Modifier
                                 .size(44.dp)
                                 .background(Color.Black.copy(alpha = 0.45f), CircleShape)
                         ) {
-                            Icon(
-                                imageVector = if (isLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                contentDescription = "Like reel",
-                                tint = if (isLiked) Rose600 else Color.White
-                            )
+                            if (!myReaction.isNullOrBlank()) {
+                                Text(myReaction, fontSize = 20.sp)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.FavoriteBorder,
+                                    contentDescription = "React to reel",
+                                    tint = Color.White
+                                )
+                            }
                         }
                         Text("${reel.likesCount}", color = Color.White, fontSize = 11.sp)
                     }
@@ -743,6 +815,7 @@ fun ComposeBottomSheet(
     currentUser: PublicProfile,
     ownedPages: List<Page> = emptyList(),
     defaultPageId: String? = null,
+    musicCatalog: List<MusicCatalogTrack> = emptyList(),
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -762,6 +835,7 @@ fun ComposeBottomSheet(
     var caption by remember { mutableStateOf("") }
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
     var selectedFileName by remember { mutableStateOf("") }
+    var musicSelection by remember { mutableStateOf(MusicSelectionState()) }
     var progress by remember { mutableFloatStateOf(0f) }
     var publishing by remember { mutableStateOf(false) }
     var uploadJob by remember { mutableStateOf<Job?>(null) }
@@ -802,6 +876,7 @@ fun ComposeBottomSheet(
             if (isVideoPick) {
                 mediaType = "video"
                 category = "Reel"
+                musicSelection = MusicSelectionState()
             } else if (isImagePick) {
                 mediaType = "photo"
                 category = "Moment"
@@ -1112,6 +1187,16 @@ fun ComposeBottomSheet(
                     Spacer(modifier = Modifier.height(10.dp))
                 }
 
+                if (effectiveType == "photo") {
+                    MusicPickerPanel(
+                        selection = musicSelection,
+                        musicCatalog = musicCatalog,
+                        enabled = !publishing,
+                        onSelectionChange = { musicSelection = it }
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
                 // Facebook "Add to your post" Dock
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -1144,6 +1229,7 @@ fun ComposeBottomSheet(
                                 onClick = {
                                     mediaType = "video"
                                     category = "Reel"
+                                    musicSelection = MusicSelectionState()
                                     showMediaTray = true
                                     mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
                                 }
@@ -1156,6 +1242,7 @@ fun ComposeBottomSheet(
                                     onClick = {
                                         selectedUri = null
                                         selectedFileName = ""
+                                        musicSelection = MusicSelectionState()
                                         showMediaTray = false
                                         mediaType = "text"
                                         if (category == "Reel") category = "Update"
@@ -1168,7 +1255,7 @@ fun ComposeBottomSheet(
                     }
                 }
 
-                if (publishing && effectiveType != "text") {
+                if (publishing && (effectiveType != "text" || musicSelection.fileUri != null)) {
                     Spacer(modifier = Modifier.height(10.dp))
                     LinearProgressIndicator(
                         progress = { progress },
@@ -1213,14 +1300,34 @@ fun ComposeBottomSheet(
                             text = if (publishing) "Posting..." else if (effectiveType == "video") "Post Video Reel" else "Post",
                             enabled = canPost,
                             onClick = {
+                                if (effectiveType == "photo" && musicSelection.source == "online" && musicSelection.url.isNotBlank()) {
+                                    val urlErr = Validation.validateAudioUrl(musicSelection.url)
+                                    if (urlErr != null) {
+                                        errorMsg = urlErr
+                                        return@JnPrimaryButton
+                                    }
+                                }
                                 uploadJob = scope.launch {
                                     publishing = true
                                     progress = 0f
                                     errorMsg = null
                                     try {
-                                        repository.publishPost(context, currentUser, caption, effectiveType, selectedUri, category, { p ->
-                                            progress = p
-                                        }, targetPage)
+                                        val attachMusic = effectiveType == "photo"
+                                        repository.publishPost(
+                                            context = context,
+                                            me = currentUser,
+                                            captionRaw = caption,
+                                            mediaType = effectiveType,
+                                            mediaUri = selectedUri,
+                                            category = category,
+                                            onProgress = { p -> progress = p },
+                                            targetPage = targetPage,
+                                            musicUri = if (attachMusic) musicSelection.fileUri else null,
+                                            musicTitle = if (attachMusic) musicSelection.title else "",
+                                            musicArtist = if (attachMusic) musicSelection.artist else "",
+                                            musicUrl = if (attachMusic) musicSelection.url else "",
+                                            musicSource = if (attachMusic) musicSelection.source else ""
+                                        )
                                         onDismiss()
                                     } catch (ce: CancellationException) {
                                         errorMsg = "Upload cancelled."

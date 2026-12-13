@@ -83,10 +83,14 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.model.Story
 import com.jnconnect.app.model.StoryView
 import com.jnconnect.app.ui.components.JnPrimaryButton
+import com.jnconnect.app.ui.components.MusicAudioPlayerBanner
+import com.jnconnect.app.ui.components.MusicPickerPanel
+import com.jnconnect.app.ui.components.MusicSelectionState
 import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.ui.components.rememberImageModel
 import com.jnconnect.app.ui.theme.Emerald50
@@ -408,6 +412,7 @@ fun StoriesStrip(
 fun CreateStoryBottomSheet(
     currentUser: PublicProfile,
     repository: JnRepository,
+    musicCatalog: List<MusicCatalogTrack> = emptyList(),
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -417,6 +422,7 @@ fun CreateStoryBottomSheet(
     var bgGradient by remember { mutableStateOf("emerald") }
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
     var selectedFileName by remember { mutableStateOf("") }
+    var musicSelection by remember { mutableStateOf(MusicSelectionState()) }
     var publishing by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var uploadJob by remember { mutableStateOf<Job?>(null) }
@@ -590,6 +596,14 @@ fun CreateStoryBottomSheet(
                 shape = RoundedCornerShape(14.dp)
             )
 
+            Spacer(modifier = Modifier.height(10.dp))
+            MusicPickerPanel(
+                selection = musicSelection,
+                musicCatalog = musicCatalog,
+                enabled = !publishing,
+                onSelectionChange = { musicSelection = it }
+            )
+
             if (!errorMsg.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Surface(shape = RoundedCornerShape(12.dp), color = Rose50, modifier = Modifier.fillMaxWidth()) {
@@ -621,6 +635,13 @@ fun CreateStoryBottomSheet(
                 text = if (publishing) "Sharing Story..." else "Share to Story",
                 enabled = !publishing && ((storyType == "text" && textInput.isNotBlank()) || (storyType != "text" && selectedUri != null)),
                 onClick = {
+                    if (musicSelection.source == "online" && musicSelection.url.isNotBlank()) {
+                        val urlErr = Validation.validateAudioUrl(musicSelection.url)
+                        if (urlErr != null) {
+                            errorMsg = urlErr
+                            return@JnPrimaryButton
+                        }
+                    }
                     val job = scope.launch {
                         publishing = true
                         errorMsg = null
@@ -633,7 +654,12 @@ fun CreateStoryBottomSheet(
                                 mediaUri = selectedUri,
                                 textRaw = textInput,
                                 bgGradientRaw = bgGradient,
-                                onProgress = { progress = it }
+                                onProgress = { progress = it },
+                                musicUri = musicSelection.fileUri,
+                                musicTitle = musicSelection.title,
+                                musicArtist = musicSelection.artist,
+                                musicUrl = musicSelection.url,
+                                musicSource = musicSelection.source
                             )
                             onDismiss()
                         } catch (_: CancellationException) {
@@ -933,6 +959,20 @@ fun StoryViewerDialog(
                             Icon(Icons.Default.Close, contentDescription = "Close Story", tint = Color.White)
                         }
                     }
+                }
+
+                if (activeStory.musicUrl.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    MusicAudioPlayerBanner(
+                        musicTitle = activeStory.musicTitle,
+                        musicArtist = activeStory.musicArtist,
+                        musicUrl = activeStory.musicUrl,
+                        darkTheme = true,
+                        autoPlayWhenActive = true,
+                        isActive = !holdTimer,
+                        soundOn = soundOn,
+                        onToggleSound = onToggleSound
+                    )
                 }
             }
 

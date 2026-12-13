@@ -18,8 +18,9 @@ import {
   preparePhotoForPost,
   uploadVideoFile,
 } from '../lib/media';
-import type { MediaType, Page, PostCategory, PublicProfile } from '../types';
+import type { MediaType, MusicSource, Page, PostCategory, PublicProfile } from '../types';
 import { Avatar } from './Avatar';
+import { MusicPicker, type MusicSelection } from './MusicPicker';
 
 interface ComposeModalProps {
   open: boolean;
@@ -34,6 +35,10 @@ interface ComposeModalProps {
     mediaUrl: string;
     category: PostCategory;
     page?: Page | null;
+    musicTitle?: string;
+    musicArtist?: string;
+    musicUrl?: string;
+    musicSource?: MusicSource;
   }) => Promise<void>;
 }
 
@@ -62,6 +67,7 @@ export function ComposeModal({
   const [error, setError] = useState<string | null>(null);
   const [previewWarning, setPreviewWarning] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [musicSelection, setMusicSelection] = useState<MusicSelection | null>(null);
 
   const anyMediaInputRef = useRef<HTMLInputElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -76,6 +82,7 @@ export function ComposeModal({
         defaultMediaType === 'video' ? 'Reel' : defaultMediaType === 'text' ? 'Update' : 'Moment'
       );
       setSelectedPageId(defaultPageId || '');
+      setMusicSelection(null);
       setError(null);
     }
   }, [open, defaultMediaType, defaultPageId]);
@@ -115,6 +122,7 @@ export function ComposeModal({
       setShowMediaTray(false);
       setMediaType('text');
       setCategory('Update');
+      setMusicSelection(null);
     }
     if (anyMediaInputRef.current) anyMediaInputRef.current.value = '';
     if (photoInputRef.current) photoInputRef.current.value = '';
@@ -155,6 +163,9 @@ export function ComposeModal({
     const localObjectUrl = URL.createObjectURL(file);
     setMediaType(resolvedType);
     setCategory(resolvedType === 'video' ? 'Reel' : 'Moment');
+    if (resolvedType === 'video') {
+      setMusicSelection(null);
+    }
     setShowMediaTray(true);
     setSelectedFile(file);
     setPreviewUrl(localObjectUrl);
@@ -191,12 +202,14 @@ export function ComposeModal({
     setError(null);
     setMediaType('video');
     setCategory('Reel');
+    setMusicSelection(null);
     setShowMediaTray(true);
     videoInputRef.current?.click();
   };
 
   const handleDockTextClick = () => {
     if (publishing) return;
+    setMusicSelection(null);
     clearSelectedMedia(false);
   };
 
@@ -288,9 +301,18 @@ export function ComposeModal({
         mediaUrl: effectiveMediaType === 'text' ? '' : finalMediaUrl,
         category: effectiveMediaType === 'text' ? (category === 'Reel' ? 'Update' : category) : category,
         page: targetPage,
+        ...(effectiveMediaType === 'photo' && musicSelection?.musicUrl
+          ? {
+              musicTitle: musicSelection.musicTitle,
+              musicArtist: musicSelection.musicArtist,
+              musicUrl: musicSelection.musicUrl,
+              musicSource: musicSelection.musicSource,
+            }
+          : {}),
       });
 
       setCaption('');
+      setMusicSelection(null);
       clearSelectedMedia(false);
       onClose();
     } catch (err) {
@@ -555,6 +577,14 @@ export function ComposeModal({
                 </div>
               )}
             </div>
+          )}
+
+          {showMediaTray && mediaType === 'photo' && (
+            <MusicPicker
+              value={musicSelection}
+              disabled={publishing}
+              onChange={setMusicSelection}
+            />
           )}
 
           {/* Facebook "Add to your post" Action Dock */}

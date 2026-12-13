@@ -117,6 +117,7 @@ interface WalletViewProps {
   transactions: WalletTransaction[];
   initialMode?: WalletActionMode;
   initialRecipient?: PublicProfile | null;
+  userEmail?: string;
   returnPaystackRef?: string | null;
   onConsumeReturnPaystackRef?: () => void;
   onClearInitialIntent?: () => void;
@@ -127,6 +128,8 @@ interface WalletViewProps {
     currentPin?: string,
     loginPassword?: string
   ) => Promise<void>;
+  onRecoverPin: (newPin: string, reauthPassword?: string) => Promise<void>;
+  onSendPasswordReset?: (email: string) => Promise<void>;
   onLookupRecipient: (identifier: string) => Promise<PublicProfile | null>;
   onInitializePaystackDeposit: (
     amount: number,
@@ -169,12 +172,15 @@ export function WalletView({
   transactions,
   initialMode = null,
   initialRecipient = null,
+  userEmail,
   returnPaystackRef = null,
   onConsumeReturnPaystackRef,
   onClearInitialIntent,
   onOpenPinSettings,
   onVerifyPin,
   onSetOrChangePin,
+  onRecoverPin,
+  onSendPasswordReset,
   onLookupRecipient,
   onInitializePaystackDeposit,
   onVerifyPaystackDeposit,
@@ -189,6 +195,9 @@ export function WalletView({
   const [gatePin, setGatePin] = useState('');
   const [gateConfirmPin, setGateConfirmPin] = useState('');
   const [gateLoginPassword, setGateLoginPassword] = useState('');
+  const [gateForgotMode, setGateForgotMode] = useState(false);
+  const [gateRecoverStatus, setGateRecoverStatus] = useState<string | null>(null);
+  const [sendingReset, setSendingReset] = useState(false);
   const [gateSubmitting, setGateSubmitting] = useState(false);
   const [gateError, setGateError] = useState<string | null>(null);
 
@@ -754,6 +763,40 @@ export function WalletView({
   const handleGateUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setGateError(null);
+    setGateRecoverStatus(null);
+
+    if (settings.pinSet && gateForgotMode) {
+      if (!/^\d{4}$/.test(gatePin)) {
+        setGateError('New Wallet PIN must be exactly 4 numeric digits.');
+        return;
+      }
+      if (gatePin !== gateConfirmPin) {
+        setGateError('New PIN and confirmation PIN do not match.');
+        return;
+      }
+      if (hasPasswordProvider && !gateLoginPassword.trim()) {
+        setGateError('Enter your account Login Password to verify your identity.');
+        return;
+      }
+      setGateSubmitting(true);
+      try {
+        await onRecoverPin(gatePin, hasPasswordProvider ? gateLoginPassword : undefined);
+        setGatePin('');
+        setGateConfirmPin('');
+        setGateLoginPassword('');
+        setGateForgotMode(false);
+        setWalletUnlocked(true);
+        setBannerStatus({
+          tone: 'success',
+          text: 'Wallet PIN recovered and updated. Your Naira Wallet is now unlocked.',
+        });
+      } catch (err) {
+        setGateError(err instanceof Error ? err.message : 'Unable to recover Wallet PIN.');
+      } finally {
+        setGateSubmitting(false);
+      }
+      return;
+    }
 
     if (settings.pinSet) {
       if (!/^\d{4}$/.test(gatePin)) {
@@ -806,17 +849,25 @@ export function WalletView({
               <Lock className="w-6 h-6" />
             </div>
             <h2 className="font-display text-lg font-bold text-slate-900">
-              {settings.pinSet ? 'Enter Wallet PIN' : 'Create Wallet PIN to Continue'}
+              {settings.pinSet
+                ? gateForgotMode
+                  ? 'Recover & Reset Wallet PIN'
+                  : 'Enter Wallet PIN'
+                : 'Create Wallet PIN to Continue'}
             </h2>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed max-w-xs">
               {settings.pinSet
-                ? `Enter your 4-digit Wallet PIN to open @${currentUser.handle}'s Naira Wallet, transfers, and bills.`
+                ? gateForgotMode
+                  ? hasPasswordProvider
+                    ? 'Verify your Account Login Password to set a new 4-digit Wallet PIN (must remain different from your password).'
+                    : 'Re-verify your Google or Phone session to set a new 4-digit Wallet PIN.'
+                  : `Enter your 4-digit Wallet PIN to open @${currentUser.handle}'s Naira Wallet, transfers, and bills.`
                 : 'For your security, set a 4-digit Wallet PIN (different from your Login Password) before accessing your Wallet.'}
             </p>
           </div>
 
           <form onSubmit={handleGateUnlockSubmit} className="mt-5 space-y-4">
-            {settings.pinSet ? (
+            {settings.pinSet && !gateForgotMode ? (
               <>
                 <div className="flex justify-center gap-3">
                   {[0, 1, 2, 3].map((idx) => (
@@ -943,12 +994,15 @@ export function WalletView({
                   />
                 </div>
                 {hasPasswordProvider && (
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Login Password (required to confirm PIN is different)
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      {gateForgotMode
+                        ? 'Account Login Password (required to verify identity)'
+                        : 'Login Password (required to confirm PIN is different)'}
                     </label>
                     <input
                       type="password"
+                      required={gateForgotMode}
                       value={gateLoginPassword}
                       onChange={(e) => {
                         setGateError(null);
@@ -957,8 +1011,45 @@ export function WalletView({
                       placeholder="Enter your Login Password"
                       className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
                     />
+                    {gateForgotMode && userEmail && onSendPasswordReset && (
+                      <button
+                        type="button"
+                        disabled={sendingReset || gateSubmitting}
+                        onClick={async () => {
+                          setGateError(null);
+                          setGateRecoverStatus(null);
+                          setSendingReset(true);
+                          try {
+                            await onSendPasswordReset(userEmail);
+                            setGateRecoverStatus(`Login password reset link sent to ${userEmail}.`);
+                          } catch (err) {
+                            setGateError(
+                              err instanceof Error ? err.message : 'Unable to send reset email.'
+                            );
+                          } finally {
+                            setSendingReset(false);
+                          }
+                        }}
+                        className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer disabled:opacity-60"
+                      >
+                        {sendingReset
+                          ? 'Sending password reset email...'
+                          : 'Forgot Login Password? Send Reset Email'}
+                      </button>
+                    )}
                   </div>
                 )}
+                {gateForgotMode && !hasPasswordProvider && (
+                  <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-center leading-relaxed">
+                    When you tap Save New PIN, you will be asked to confirm your Google or Phone sign-in before resetting your PIN.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {gateRecoverStatus && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 text-center">
+                {gateRecoverStatus}
               </div>
             )}
 
@@ -973,16 +1064,20 @@ export function WalletView({
               disabled={
                 gateSubmitting ||
                 gatePin.length !== 4 ||
-                (!settings.pinSet && gateConfirmPin.length !== 4)
+                ((!settings.pinSet || gateForgotMode) && gateConfirmPin.length !== 4)
               }
               className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
             >
               {gateSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>
                 {gateSubmitting
-                  ? settings.pinSet
+                  ? gateForgotMode
+                    ? 'Resetting PIN...'
+                    : settings.pinSet
                     ? 'Verifying PIN...'
                     : 'Saving PIN...'
+                  : gateForgotMode
+                  ? 'Save New PIN & Unlock'
                   : settings.pinSet
                   ? 'Unlock Wallet'
                   : 'Save PIN & Open Wallet'}
@@ -990,13 +1085,48 @@ export function WalletView({
             </button>
 
             {settings.pinSet && (
-              <button
-                type="button"
-                onClick={onOpenPinSettings}
-                className="w-full py-2 text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
-              >
-                Manage or change Wallet PIN in Settings
-              </button>
+              <div className="flex flex-col items-center gap-1 pt-1">
+                {!gateForgotMode ? (
+                  <button
+                    type="button"
+                    disabled={gateSubmitting}
+                    onClick={() => {
+                      setGateForgotMode(true);
+                      setGatePin('');
+                      setGateConfirmPin('');
+                      setGateLoginPassword('');
+                      setGateError(null);
+                      setGateRecoverStatus(null);
+                    }}
+                    className="w-full py-2 text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
+                  >
+                    Forgot Wallet PIN? Reset It Now
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={gateSubmitting}
+                    onClick={() => {
+                      setGateForgotMode(false);
+                      setGatePin('');
+                      setGateConfirmPin('');
+                      setGateLoginPassword('');
+                      setGateError(null);
+                      setGateRecoverStatus(null);
+                    }}
+                    className="w-full py-2 text-xs font-semibold text-slate-600 hover:underline cursor-pointer"
+                  >
+                    Back to Unlock with PIN
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onOpenPinSettings}
+                  className="w-full py-1.5 text-xs font-medium text-slate-500 hover:text-emerald-700 hover:underline cursor-pointer"
+                >
+                  Manage or change Wallet PIN in Settings
+                </button>
+              </div>
             )}
           </form>
         </div>
@@ -1051,8 +1181,12 @@ export function WalletView({
               type="button"
               onClick={() => {
                 setWalletUnlocked(false);
+                setGateForgotMode(false);
                 setGatePin('');
+                setGateConfirmPin('');
+                setGateLoginPassword('');
                 setGateError(null);
+                setGateRecoverStatus(null);
               }}
               aria-label="Lock Wallet"
               title="Lock Wallet"

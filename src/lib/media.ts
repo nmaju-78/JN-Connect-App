@@ -1,11 +1,15 @@
-import { auth } from '../firebase';
+import { auth, db } from '../firebase';
+import { Bytes, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { VALIDATION } from './validation';
 
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i;
 const VIDEO_EXT_REGEX = /\.(mp4|mov|webm|m4v|3gp|3g2|mkv|ogv|mpeg|mpg|avi|wmv|flv|ts|mts|m2ts)$/i;
+const AUDIO_EXT_REGEX = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|weba)$/i;
 
 export const MAX_VIDEO_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB
+export const MAX_AUDIO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_GIF_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
+const FIRESTORE_MEDIA_CHUNK_BYTES = 512 * 1024;
 
 export function isImageFile(file: File): boolean {
   const mime = file.type.split(';')[0].trim().toLowerCase();
@@ -21,6 +25,15 @@ export function isVideoFile(file: File): boolean {
   if (mime.startsWith('video/')) return true;
   if (!mime || mime === 'application/octet-stream' || mime === 'application/mp4') {
     return VIDEO_EXT_REGEX.test(file.name);
+  }
+  return false;
+}
+
+export function isAudioFile(file: File): boolean {
+  const mime = file.type.split(';')[0].trim().toLowerCase();
+  if (mime.startsWith('audio/')) return true;
+  if (!mime || mime === 'application/octet-stream') {
+    return AUDIO_EXT_REGEX.test(file.name);
   }
   return false;
 }
@@ -301,9 +314,94 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function ensureMediaPersistedFromClient(
+  mediaUrl: string,
+  fallbackFile?: File,
+  fallbackMimeType?: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !mediaUrl.startsWith('/api/media/')) return;
+  const filename = mediaUrl.slice('/api/media/'.length).split('?')[0];
+  if (!filename || filename.includes('/')) return;
+  const fileId = filename.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!fileId) return;
+
+  try {
+    const existing = await getDoc(doc(db, 'mediaFiles', fileId));
+    if (existing.exists()) return;
+  } catch {
+    // Proceed to write backup
+  }
+
+  let bytesBuffer: ArrayBuffer | null = null;
+  let mimeType = fallbackMimeType || 'application/octet-stream';
+  try {
+    const resp = await fetch(mediaUrl, { method: 'GET' });
+    if (resp.ok) {
+      bytesBuffer = await resp.arrayBuffer();
+      mimeType = resp.headers.get('content-type') || mimeType;
+    }
+  } catch {
+    // Fallback to raw local file if server disk read fails
+  }
+
+  if ((!bytesBuffer || bytesBuffer.byteLength === 0) && fallbackFile) {
+    bytesBuffer = await fallbackFile.arrayBuffer();
+    mimeType = fallbackFile.type || mimeType;
+  }
+
+  if (!bytesBuffer || bytesBuffer.byteLength === 0 || bytesBuffer.byteLength > MAX_VIDEO_SIZE_BYTES) {
+    return;
+  }
+
+  const allBytes = new Uint8Array(bytesBuffer);
+  const chunkCount = Math.ceil(allBytes.length / FIRESTORE_MEDIA_CHUNK_BYTES);
+  if (chunkCount < 1 || chunkCount > 210) return;
+
+  const firstBatch = writeBatch(db);
+  firstBatch.set(doc(db, 'mediaFiles', fileId), {
+    id: fileId,
+    ownerUid: user.uid,
+    filename: filename.slice(0, 160),
+    mimeType: mimeType.slice(0, 64),
+    size: allBytes.length,
+    chunkCount,
+    visibility: 'public',
+    createdAt: serverTimestamp(),
+  });
+  const firstLimit = Math.min(chunkCount, 3);
+  for (let i = 0; i < firstLimit; i += 1) {
+    const start = i * FIRESTORE_MEDIA_CHUNK_BYTES;
+    const slice = allBytes.subarray(start, Math.min(start + FIRESTORE_MEDIA_CHUNK_BYTES, allBytes.length));
+    firstBatch.set(doc(db, 'mediaFiles', fileId, 'chunks', String(i)), {
+      fileId,
+      chunkIndex: i,
+      ownerUid: user.uid,
+      data: Bytes.fromUint8Array(slice),
+    });
+  }
+  await firstBatch.commit();
+
+  for (let startIdx = firstLimit; startIdx < chunkCount; startIdx += 4) {
+    const endIdx = Math.min(chunkCount, startIdx + 4);
+    const batch = writeBatch(db);
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const start = i * FIRESTORE_MEDIA_CHUNK_BYTES;
+      const slice = allBytes.subarray(start, Math.min(start + FIRESTORE_MEDIA_CHUNK_BYTES, allBytes.length));
+      batch.set(doc(db, 'mediaFiles', fileId, 'chunks', String(i)), {
+        fileId,
+        chunkIndex: i,
+        ownerUid: user.uid,
+        data: Bytes.fromUint8Array(slice),
+      });
+    }
+    await batch.commit();
+  }
+}
+
 async function uploadChunkedMediaFile(
   file: File,
-  kind: 'video' | 'image',
+  kind: 'video' | 'image' | 'audio',
   onProgress?: (percent: number) => void,
   signal?: AbortSignal
 ): Promise<string> {
@@ -315,9 +413,11 @@ async function uploadChunkedMediaFile(
   let idToken = await user.getIdToken();
   onProgress?.(2);
 
-  const fallbackMime = kind === 'video' ? 'video/mp4' : 'image/jpeg';
+  const fallbackMime =
+    kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mpeg' : 'image/jpeg';
   const safeMime = file.type && file.type.includes('/') ? file.type : fallbackMime;
-  const safeName = file.name || `${kind}_${Date.now()}.${kind === 'video' ? 'mp4' : 'jpg'}`;
+  const fallbackExt = kind === 'video' ? 'mp4' : kind === 'audio' ? 'mp3' : 'jpg';
+  const safeName = file.name || `${kind}_${Date.now()}.${fallbackExt}`;
 
   let initResp = await fetch('/api/upload/init', {
     method: 'POST',
@@ -482,6 +582,8 @@ async function uploadChunkedMediaFile(
 
     let result = (await completeResp.json().catch(() => ({}))) as {
       url?: string;
+      mimeType?: string;
+      persisted?: boolean;
       processing?: boolean;
       status?: string;
       error?: string;
@@ -514,6 +616,8 @@ async function uploadChunkedMediaFile(
           processing?: boolean;
           status?: string;
           url?: string;
+          mimeType?: string;
+          persisted?: boolean;
           error?: string;
         };
 
@@ -529,6 +633,10 @@ async function uploadChunkedMediaFile(
 
     if (!result.url) {
       throw new Error(`Video processing took too long. Please try a shorter clip.`);
+    }
+
+    if (result.persisted !== true) {
+      await ensureMediaPersistedFromClient(result.url, file, result.mimeType || safeMime).catch(() => undefined);
     }
 
     onProgress?.(100);
@@ -566,6 +674,23 @@ export async function uploadVideoFile(
   return uploadChunkedMediaFile(file, 'video', onProgress, signal);
 }
 
+export async function uploadAudioFile(
+  file: File,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  if (!isAudioFile(file)) {
+    throw new Error('Supported audio formats: MP3, M4A, AAC, WAV, OGG, FLAC, or Opus.');
+  }
+  if (file.size === 0) {
+    throw new Error('The selected audio file is empty.');
+  }
+  if (file.size > MAX_AUDIO_SIZE_BYTES) {
+    throw new Error('Audio track must be 25 MB or smaller.');
+  }
+  return uploadChunkedMediaFile(file, 'audio', onProgress, signal);
+}
+
 /**
  * Compresses standard photos to fast inline data URLs and falls back to chunked server upload
  * for HEIC/high-res photos that cannot be compressed cleanly in-browser.
@@ -591,6 +716,50 @@ export async function preparePhotoForPost(
       return uploadChunkedMediaFile(file, 'image', onProgress, signal);
     }
     throw err;
+  }
+}
+
+export async function hydrateMediaFromFirestoreToBlobUrl(mediaUrl: string): Promise<string | null> {
+  if (!mediaUrl.startsWith('/api/media/')) return null;
+  const filename = mediaUrl.slice('/api/media/'.length).split('?')[0];
+  if (!filename || filename.includes('/')) return null;
+  const fileId = filename.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!fileId) return null;
+
+  try {
+    const manifestSnap = await getDoc(doc(db, 'mediaFiles', fileId));
+    if (!manifestSnap.exists()) return null;
+    const manifest = manifestSnap.data() as { chunkCount?: number; mimeType?: string };
+    const chunkCount = Math.floor(manifest.chunkCount || 0);
+    if (chunkCount < 1 || chunkCount > 210) return null;
+
+    const parts: Uint8Array[] = [];
+    for (let start = 0; start < chunkCount; start += 6) {
+      const end = Math.min(chunkCount, start + 6);
+      const batchParts = await Promise.all(
+        Array.from({ length: end - start }, async (_unused, offsetIdx) => {
+          const idx = start + offsetIdx;
+          const chunkSnap = await getDoc(doc(db, 'mediaFiles', fileId, 'chunks', String(idx)));
+          if (!chunkSnap.exists()) {
+            throw new Error(`Missing chunk ${idx}`);
+          }
+          const chunkData = chunkSnap.data() as { data?: Bytes | Uint8Array };
+          if (chunkData.data instanceof Bytes) {
+            return chunkData.data.toUint8Array();
+          }
+          if (chunkData.data instanceof Uint8Array) {
+            return chunkData.data;
+          }
+          throw new Error(`Invalid chunk ${idx}`);
+        })
+      );
+      parts.push(...batchParts);
+    }
+    const blobParts: BlobPart[] = parts.map((p) => p.slice().buffer);
+    const blob = new Blob(blobParts, { type: manifest.mimeType || 'video/mp4' });
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
   }
 }
 

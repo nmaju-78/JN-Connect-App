@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Phone
@@ -68,10 +70,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.firebase.auth.FirebaseUser
 import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.model.RememberedAccount
 import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnOfficialLogo
 import com.jnconnect.app.ui.components.JnPrimaryButton
@@ -81,6 +85,7 @@ import com.jnconnect.app.ui.theme.Emerald600
 import com.jnconnect.app.ui.theme.Emerald700
 import com.jnconnect.app.ui.theme.Rose50
 import com.jnconnect.app.ui.theme.Rose600
+import com.jnconnect.app.ui.theme.Slate100
 import com.jnconnect.app.ui.theme.Slate200
 import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate700
@@ -156,6 +161,8 @@ fun AuthPortalScreen(
     phoneE164Pending: String,
     phoneVerificationId: String?,
     phoneCooldownSeconds: Int,
+    rememberedAccounts: List<RememberedAccount> = emptyList(),
+    onForgetRememberedAccount: (String) -> Unit = {},
     onGoogleSignInClick: () -> Unit,
     onSendPhoneOtp: (e164Phone: String, isResend: Boolean) -> Unit,
     onVerifyPhoneOtp: (smsCode: String) -> Unit,
@@ -166,8 +173,12 @@ fun AuthPortalScreen(
     onSetLocalError: (String?) -> Unit,
     onClearFeedback: () -> Unit
 ) {
-    var mode by rememberSaveable { mutableStateOf(AuthScreenMode.REGISTER_MENU) }
-    var isLoginPhoneFlow by rememberSaveable { mutableStateOf(false) }
+    var mode by rememberSaveable {
+        mutableStateOf(
+            if (rememberedAccounts.isNotEmpty()) AuthScreenMode.LOGIN_MENU else AuthScreenMode.REGISTER_MENU
+        )
+    }
+    var isLoginPhoneFlow by rememberSaveable { mutableStateOf(rememberedAccounts.isNotEmpty()) }
 
     // Phone auth inputs
     var selectedCountryIndex by rememberSaveable { mutableStateOf(0) }
@@ -196,6 +207,11 @@ fun AuthPortalScreen(
         mode = next
     }
 
+    val isLoginTab = mode == AuthScreenMode.LOGIN_MENU ||
+        mode == AuthScreenMode.EMAIL_LOGIN ||
+        mode == AuthScreenMode.FORGOT_PASSWORD ||
+        (mode == AuthScreenMode.PHONE_AUTH && isLoginPhoneFlow)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -204,12 +220,12 @@ fun AuthPortalScreen(
             .navigationBarsPadding()
             .imePadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 24.dp),
+            .padding(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        JnOfficialLogo(size = 64.dp)
-        Spacer(modifier = Modifier.height(10.dp))
+        JnOfficialLogo(size = 60.dp)
+        Spacer(modifier = Modifier.height(8.dp))
         Text(
             text = "JN CONNECT",
             fontWeight = FontWeight.ExtraBold,
@@ -217,9 +233,70 @@ fun AuthPortalScreen(
             color = Slate900
         )
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
         JnCard {
+            // Fast segmented Sign In / Create Account tabs
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Slate100,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isLoginTab) Emerald600 else Color.Transparent,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(enabled = !busy) {
+                                isLoginPhoneFlow = true
+                                if (mode == AuthScreenMode.EMAIL_REGISTER) {
+                                    navigateTo(AuthScreenMode.EMAIL_LOGIN)
+                                } else if (mode != AuthScreenMode.EMAIL_LOGIN && mode != AuthScreenMode.PHONE_AUTH) {
+                                    navigateTo(AuthScreenMode.LOGIN_MENU)
+                                }
+                            }
+                    ) {
+                        Text(
+                            text = "Sign In",
+                            color = if (isLoginTab) Color.White else Slate700,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 10.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (!isLoginTab) Emerald600 else Color.Transparent,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(enabled = !busy) {
+                                isLoginPhoneFlow = false
+                                if (mode == AuthScreenMode.EMAIL_LOGIN || mode == AuthScreenMode.FORGOT_PASSWORD) {
+                                    navigateTo(AuthScreenMode.EMAIL_REGISTER)
+                                } else if (mode != AuthScreenMode.EMAIL_REGISTER && mode != AuthScreenMode.PHONE_AUTH) {
+                                    navigateTo(AuthScreenMode.REGISTER_MENU)
+                                }
+                            }
+                    ) {
+                        Text(
+                            text = "Create Account",
+                            color = if (!isLoginTab) Color.White else Slate700,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 10.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
             if (mode != AuthScreenMode.REGISTER_MENU && mode != AuthScreenMode.LOGIN_MENU) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -239,7 +316,7 @@ fun AuthPortalScreen(
                             }
                         },
                         enabled = !busy,
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier.size(38.dp)
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.ArrowBack,
@@ -252,16 +329,16 @@ fun AuthPortalScreen(
                         text = when (mode) {
                             AuthScreenMode.PHONE_AUTH -> when {
                                 !phoneVerificationId.isNullOrBlank() -> "Verify OTP Code"
-                                isLoginPhoneFlow -> "Log In With Phone Number"
-                                else -> "Create Account With Phone Number"
+                                isLoginPhoneFlow -> "Fast Phone Sign In"
+                                else -> "Create Account With Phone"
                             }
                             AuthScreenMode.EMAIL_REGISTER -> "Create Account With Email"
-                            AuthScreenMode.EMAIL_LOGIN -> "Log In With Email"
+                            AuthScreenMode.EMAIL_LOGIN -> "Fast Email Sign In"
                             AuthScreenMode.FORGOT_PASSWORD -> "Reset Password"
                             else -> ""
                         },
                         fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
+                        fontSize = 16.sp,
                         color = Slate900
                     )
                 }
@@ -302,24 +379,110 @@ fun AuthPortalScreen(
                 Spacer(modifier = Modifier.height(12.dp))
             }
 
+            if ((mode == AuthScreenMode.LOGIN_MENU || mode == AuthScreenMode.REGISTER_MENU) && rememberedAccounts.isNotEmpty()) {
+                Text(
+                    text = "QUICK ACCOUNTS",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    color = Slate500
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rememberedAccounts.take(3).forEach { acct ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Slate100,
+                            border = BorderStroke(1.dp, Slate200),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !busy) {
+                                    when {
+                                        acct.providerId.contains("google") -> onGoogleSignInClick()
+                                        acct.email.isNotBlank() -> {
+                                            emailInput = acct.email
+                                            isLoginPhoneFlow = true
+                                            navigateTo(AuthScreenMode.EMAIL_LOGIN)
+                                        }
+                                        acct.phone.isNotBlank() -> {
+                                            localPhoneInput = acct.phone
+                                            isLoginPhoneFlow = true
+                                            navigateTo(AuthScreenMode.PHONE_AUTH)
+                                        }
+                                        else -> {
+                                            isLoginPhoneFlow = true
+                                            navigateTo(AuthScreenMode.LOGIN_MENU)
+                                        }
+                                    }
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                UserAvatar(avatarUrl = acct.avatarUrl, name = acct.displayName, size = 38.dp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = acct.displayName.ifBlank { "@${acct.handle}" },
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        color = Slate900,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sub = listOfNotNull(
+                                        if (acct.handle.isNotBlank()) "@${acct.handle}" else null,
+                                        when {
+                                            acct.providerId.contains("google") -> "Google"
+                                            acct.email.isNotBlank() -> acct.email
+                                            acct.phone.isNotBlank() -> acct.phone
+                                            else -> null
+                                        }
+                                    ).joinToString(" · ")
+                                    Text(
+                                        text = sub,
+                                        fontSize = 11.sp,
+                                        color = Slate500,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    enabled = !busy,
+                                    onClick = { onForgetRememberedAccount(acct.uid) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Forget account",
+                                        tint = Slate500,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+            }
+
             when (mode) {
                 AuthScreenMode.REGISTER_MENU -> {
-                    Text(
-                        text = "CREATE ACCOUNT WITH",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.8.sp,
-                        color = Slate900,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
+                    AuthMethodButton(
+                        text = if (googleSigningIn) "Connecting Google..." else "1-Tap Continue With Google",
+                        icon = Icons.Default.AccountCircle,
+                        isPrimary = true,
+                        enabled = !busy,
+                        onClick = onGoogleSignInClick
                     )
 
-                    Spacer(modifier = Modifier.height(18.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     AuthMethodButton(
-                        text = "Create Account With Phone Number",
+                        text = "Create Account With Phone OTP",
                         icon = Icons.Default.Phone,
-                        isPrimary = true,
+                        isPrimary = false,
                         enabled = !busy,
                         onClick = {
                             isLoginPhoneFlow = false
@@ -327,7 +490,7 @@ fun AuthPortalScreen(
                         }
                     )
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     AuthMethodButton(
                         text = "Create Account With Email",
@@ -336,111 +499,39 @@ fun AuthPortalScreen(
                         enabled = !busy,
                         onClick = { navigateTo(AuthScreenMode.EMAIL_REGISTER) }
                     )
+                }
 
-                    Spacer(modifier = Modifier.height(12.dp))
-
+                AuthScreenMode.LOGIN_MENU -> {
                     AuthMethodButton(
-                        text = if (googleSigningIn) "Connecting Google..." else "Create Account With Google",
+                        text = if (googleSigningIn) "Signing In With Google..." else "1-Tap Continue With Google",
                         icon = Icons.Default.AccountCircle,
-                        isPrimary = false,
+                        isPrimary = true,
                         enabled = !busy,
                         onClick = onGoogleSignInClick
                     )
 
-                    Spacer(modifier = Modifier.height(18.dp))
-                    HorizontalDivider(color = Slate200)
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !busy) { navigateTo(AuthScreenMode.LOGIN_MENU) }
-                            .padding(vertical = 8.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Already have an account? ",
-                            fontSize = 14.sp,
-                            color = Slate700
-                        )
-                        Text(
-                            text = "Log In",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Emerald600
-                        )
-                    }
-                }
-
-                AuthScreenMode.LOGIN_MENU -> {
-                    Text(
-                        text = "LOG IN TO JN CONNECT",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.8.sp,
-                        color = Slate900,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
                     AuthMethodButton(
-                        text = "Log In With Phone Number",
-                        icon = Icons.Default.Phone,
-                        isPrimary = true,
-                        enabled = !busy,
-                        onClick = {
-                            isLoginPhoneFlow = true
-                            navigateTo(AuthScreenMode.PHONE_AUTH)
-                        }
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    AuthMethodButton(
-                        text = "Log In With Email",
+                        text = "Fast Sign In With Email",
                         icon = Icons.Default.Email,
                         isPrimary = false,
                         enabled = !busy,
                         onClick = { navigateTo(AuthScreenMode.EMAIL_LOGIN) }
                     )
 
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    AuthMethodButton(
-                        text = if (googleSigningIn) "Signing In With Google..." else "Log In With Google",
-                        icon = Icons.Default.AccountCircle,
-                        isPrimary = false,
-                        enabled = !busy,
-                        onClick = onGoogleSignInClick
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-                    HorizontalDivider(color = Slate200)
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !busy) { navigateTo(AuthScreenMode.REGISTER_MENU) }
-                            .padding(vertical = 8.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "New to JN CONNECT? ",
-                            fontSize = 14.sp,
-                            color = Slate700
-                        )
-                        Text(
-                            text = "Create Account",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Emerald600
-                        )
-                    }
+                    AuthMethodButton(
+                        text = "Fast Sign In With Phone OTP",
+                        icon = Icons.Default.Phone,
+                        isPrimary = false,
+                        enabled = !busy,
+                        onClick = {
+                            isLoginPhoneFlow = true
+                            navigateTo(AuthScreenMode.PHONE_AUTH)
+                        }
+                    )
                 }
 
                 AuthScreenMode.PHONE_AUTH -> {

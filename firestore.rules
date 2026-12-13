@@ -189,6 +189,17 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isValidReactionCountsMap(m) {
+      return m is map
+        && m.keys().hasOnly(['❤️', '👍', '😂', '😮', '😢', '🔥'])
+        && (!('❤️' in m) || (m['❤️'] is number && m['❤️'] >= 0))
+        && (!('👍' in m) || (m['👍'] is number && m['👍'] >= 0))
+        && (!('😂' in m) || (m['😂'] is number && m['😂'] >= 0))
+        && (!('😮' in m) || (m['😮'] is number && m['😮'] >= 0))
+        && (!('😢' in m) || (m['😢'] is number && m['😢'] >= 0))
+        && (!('🔥' in m) || (m['🔥'] is number && m['🔥'] >= 0));
+    }
+
     function isValidPost(data, postId) {
       return data.keys().hasAll([
           'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
@@ -199,7 +210,9 @@ service cloud.firestore {
           'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
           'visibility', 'mediaType', 'mediaUrl', 'caption', 'category',
           'pageId', 'pageName', 'pageHandle', 'pageAvatar',
-          'likesCount', 'commentsCount', 'createdAt', 'updatedAt'
+          'likesCount', 'reactionCounts', 'commentsCount',
+          'musicTitle', 'musicArtist', 'musicUrl', 'musicSource',
+          'createdAt', 'updatedAt'
         ])
         && data.id == postId
         && isValidId(data.id)
@@ -225,20 +238,26 @@ service cloud.firestore {
           )
         ))
         && data.likesCount is number && data.likesCount >= 0
+        && (!('reactionCounts' in data) || isValidReactionCountsMap(data.reactionCounts))
         && data.commentsCount is number && data.commentsCount >= 0
+        && (!('musicTitle' in data) || (data.musicTitle is string && data.musicTitle.size() <= 100))
+        && (!('musicArtist' in data) || (data.musicArtist is string && data.musicArtist.size() <= 80))
+        && (!('musicUrl' in data) || (data.musicUrl is string && data.musicUrl.size() <= 600000))
+        && (!('musicSource' in data) || (data.musicSource is string && data.musicSource in ['', 'file', 'online', 'library']))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidPostLike(data, postId, userId) {
       return data.keys().hasAll(['uid', 'postId', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'postId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'postId', 'reaction', 'createdAt'])
         && data.uid == userId
         && data.uid == request.auth.uid
         && isValidId(data.uid)
         && data.postId == postId
         && isValidId(data.postId)
-        && data.createdAt == request.time;
+        && (!('reaction' in data) || (data.reaction is string && data.reaction in ['❤️', '👍', '😂', '😮', '😢', '🔥']))
+        && data.createdAt is timestamp;
     }
 
     function isValidPostComment(data, postId, commentId) {
@@ -388,6 +407,13 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isOwnerLiveBypass() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'nmaju78@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
     function isEligibleToGoLive(profileData) {
       return profileData.followersCount >= 2000
         || (
@@ -528,6 +554,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
           'visibility', 'mediaType', 'mediaUrl', 'text', 'bgGradient',
+          'musicTitle', 'musicArtist', 'musicUrl', 'musicSource',
           'viewsCount', 'expiresAt', 'createdAt'
         ])
         && data.id == storyId
@@ -545,6 +572,10 @@ service cloud.firestore {
           (data.mediaType in ['photo', 'video'] && data.mediaUrl.size() >= 1)
         )
         && data.bgGradient in ['emerald', 'slate', 'sunset', 'indigo', 'rose']
+        && (!('musicTitle' in data) || (data.musicTitle is string && data.musicTitle.size() <= 100))
+        && (!('musicArtist' in data) || (data.musicArtist is string && data.musicArtist.size() <= 80))
+        && (!('musicUrl' in data) || (data.musicUrl is string && data.musicUrl.size() <= 600000))
+        && (!('musicSource' in data) || (data.musicSource is string && data.musicSource in ['', 'file', 'online', 'library']))
         && data.viewsCount is number && data.viewsCount >= 0
         && data.expiresAt is timestamp
         && data.createdAt is timestamp;
@@ -582,8 +613,8 @@ service cloud.firestore {
         && isValidId(data.ownerUid)
         && data.filename is string && data.filename.size() >= 5 && data.filename.size() <= 160
         && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 64
-        && data.size is number && data.size >= 1 && data.size <= 52428800
-        && data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 120
+        && data.size is number && data.size >= 1 && data.size <= 104857600
+        && data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 210
         && data.visibility == 'public'
         && data.createdAt == request.time;
     }
@@ -594,7 +625,7 @@ service cloud.firestore {
         && data.fileId == fileId
         && isValidId(data.fileId)
         && isValidId(chunkId)
-        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < 120
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < 210
         && data.ownerUid == request.auth.uid
         && isValidId(data.ownerUid)
         && data.data is bytes
@@ -814,11 +845,12 @@ service cloud.firestore {
             && isValidPost(incoming(), postId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'updatedAt'])
           ) ||
-          // Action B: Signed-in user likes or unlikes atomically
+          // Action B: Signed-in user reacts, unreacts, or switches reaction atomically
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'reactionCounts', 'updatedAt'])
             && incoming().likesCount is number
             && incoming().likesCount >= 0
+            && (!('reactionCounts' in incoming()) || isValidReactionCountsMap(incoming().reactionCounts))
             && (
               (
                 incoming().likesCount == existing().likesCount + 1
@@ -830,6 +862,11 @@ service cloud.firestore {
                 && existing().likesCount >= 1
                 && exists(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
                 && !existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+              ) ||
+              (
+                incoming().likesCount == existing().likesCount
+                && exists(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
               )
             )
           ) ||
@@ -843,7 +880,7 @@ service cloud.firestore {
         );
       allow delete: if isSignedIn() && isValidId(postId) && existing().authorUid == request.auth.uid;
 
-      // Likes subcollection (owner-only read prevents race-condition denies on post create/delete; writes remain Master-Gated)
+      // Reactions subcollection (owner-only read prevents race-condition denies on post create/delete; writes remain Master-Gated)
       match /likes/{userId} {
         allow get: if isOwner(userId) && isValidId(postId) && isValidId(userId);
         allow list: if false;
@@ -851,8 +888,17 @@ service cloud.firestore {
           && isValidId(postId)
           && isValidId(userId)
           && exists(/databases/$(database)/documents/posts/$(postId))
-          && isValidPostLike(incoming(), postId, userId);
-        allow update: if false;
+          && isValidPostLike(incoming(), postId, userId)
+          && incoming().createdAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(postId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/posts/$(postId))
+          && isValidPostLike(incoming(), postId, userId)
+          && incoming().uid == existing().uid
+          && incoming().postId == existing().postId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['reaction']);
         allow delete: if isOwner(userId)
           && isValidId(postId)
           && isValidId(userId)
@@ -1094,7 +1140,7 @@ service cloud.firestore {
         && incoming().startedAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid))
-        && isEligibleToGoLive(get(/databases/$(database)/documents/publicProfiles/$(request.auth.uid)).data)
+        && (isOwnerLiveBypass() || isEligibleToGoLive(get(/databases/$(database)/documents/publicProfiles/$(request.auth.uid)).data))
         && incoming().hostFollowersCount == get(/databases/$(database)/documents/publicProfiles/$(request.auth.uid)).data.followersCount;
       allow update: if isSignedIn()
         && isValidId(streamId)

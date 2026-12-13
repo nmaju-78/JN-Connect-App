@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,7 +75,6 @@ import com.jnconnect.app.ui.theme.ReelsDark
 import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.ui.theme.SurfaceBg
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -86,6 +86,7 @@ fun JnConnectRoot(
 ) {
     val state by viewModel.state.collectAsState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     var composeOpen by remember { mutableStateOf(false) }
     var composeDefaultType by remember { mutableStateOf("photo") }
@@ -98,16 +99,16 @@ fun JnConnectRoot(
     var walletInitialRecipient by remember { mutableStateOf<PublicProfile?>(null) }
     var settingsSection by remember { mutableStateOf(SettingsSection.MENU) }
     var openProfileEditor by remember { mutableStateOf(false) }
-    var splashCompleted by remember { mutableStateOf(false) }
 
     val firebaseUser = state.firebaseUser
-    LaunchedEffect(state.authReady, firebaseUser?.uid) {
-        if (state.authReady && firebaseUser == null) {
-            splashCompleted = false
-            delay(1000L)
-            splashCompleted = true
-        } else if (firebaseUser != null) {
-            splashCompleted = true
+    val profile = state.profile
+    val wallet = state.wallet
+    val settings = state.settings
+
+    LaunchedEffect(state.authReady, profile?.uid, firebaseUser?.uid) {
+        viewModel.refreshRememberedAccounts(context)
+        if (profile != null && firebaseUser != null) {
+            viewModel.recordRememberedAccount(context)
         }
     }
 
@@ -120,34 +121,29 @@ fun JnConnectRoot(
     }
 
     if (firebaseUser == null) {
-        if (!splashCompleted) {
-            JnOpeningLogoScreen()
-        } else {
-            AuthPortalScreen(
-                authError = state.authError,
-                authInfo = state.authInfo,
-                authBusy = state.authBusy,
-                googleSigningIn = signingIn,
-                phoneE164Pending = state.phoneE164Pending,
-                phoneVerificationId = state.phoneVerificationId,
-                phoneCooldownSeconds = state.phoneCooldownSeconds,
-                onGoogleSignInClick = onGoogleSignInClick,
-                onSendPhoneOtp = onSendPhoneOtp,
-                onVerifyPhoneOtp = { code -> viewModel.submitPhoneOtp(code) },
-                onResetPhoneOtp = { viewModel.resetPhoneVerification() },
-                onRegisterWithEmail = { email, pw, confirm -> viewModel.registerWithEmail(email, pw, confirm) },
-                onSignInWithEmail = { email, pw -> viewModel.signInWithEmail(email, pw) },
-                onSendPasswordReset = { email -> viewModel.sendPasswordReset(email) },
-                onSetLocalError = { msg -> viewModel.setAuthError(msg) },
-                onClearFeedback = { viewModel.clearAuthFeedback() }
-            )
-        }
+        AuthPortalScreen(
+            authError = state.authError,
+            authInfo = state.authInfo,
+            authBusy = state.authBusy,
+            googleSigningIn = signingIn,
+            phoneE164Pending = state.phoneE164Pending,
+            phoneVerificationId = state.phoneVerificationId,
+            phoneCooldownSeconds = state.phoneCooldownSeconds,
+            rememberedAccounts = state.rememberedAccounts,
+            onForgetRememberedAccount = { uid -> viewModel.forgetRememberedAccount(context, uid) },
+            onGoogleSignInClick = onGoogleSignInClick,
+            onSendPhoneOtp = onSendPhoneOtp,
+            onVerifyPhoneOtp = { code -> viewModel.submitPhoneOtp(code) },
+            onResetPhoneOtp = { viewModel.resetPhoneVerification() },
+            onRegisterWithEmail = { email, pw, confirm -> viewModel.registerWithEmail(email, pw, confirm) },
+            onSignInWithEmail = { email, pw -> viewModel.signInWithEmail(email, pw) },
+            onSendPasswordReset = { email -> viewModel.sendPasswordReset(email) },
+            onSetLocalError = { msg -> viewModel.setAuthError(msg) },
+            onClearFeedback = { viewModel.clearAuthFeedback() }
+        )
         return
     }
 
-    val profile = state.profile
-    val wallet = state.wallet
-    val settings = state.settings
     if (profile == null || wallet == null || settings == null) {
         ProfileSetupScreen(
             user = firebaseUser,
@@ -255,6 +251,7 @@ fun JnConnectRoot(
                     profiles = state.profiles,
                     followingIds = state.followingIds,
                     likedPostIds = state.likedPostIds,
+                    postReactions = state.postReactions,
                     blockedUids = blockedUids,
                     soundOn = state.globalSoundOn,
                     activeLiveCount = activeLiveCount,
@@ -273,6 +270,7 @@ fun JnConnectRoot(
                     onOpenLive = { viewModel.selectTab(AppTab.LIVE) },
                     onOpenPages = { pageId -> viewModel.openPages(pageId) },
                     onToggleLike = { post -> scope.launch { viewModel.toggleLike(post) } },
+                    onToggleReaction = { post, emoji -> scope.launch { viewModel.toggleReaction(post, emoji) } },
                     onOpenComments = { post -> commentsPost = post },
                     onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } },
                     onToggleFollow = { target -> scope.launch { viewModel.toggleFollow(target) } },
@@ -294,6 +292,7 @@ fun JnConnectRoot(
                     posts = state.posts,
                     followingPageIds = state.followingPageIds,
                     likedPostIds = state.likedPostIds,
+                    postReactions = state.postReactions,
                     blockedUids = blockedUids,
                     selectedPageId = state.selectedPageId,
                     soundOn = state.globalSoundOn,
@@ -310,6 +309,7 @@ fun JnConnectRoot(
                         composeOpen = true
                     },
                     onToggleLike = { post -> scope.launch { viewModel.toggleLike(post) } },
+                    onToggleReaction = { post, emoji -> scope.launch { viewModel.toggleReaction(post, emoji) } },
                     onOpenComments = { post -> commentsPost = post },
                     onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } },
                     onToggleSound = { viewModel.toggleGlobalSound() }
@@ -322,6 +322,8 @@ fun JnConnectRoot(
                     followingIds = state.followingIds,
                     blockedUids = blockedUids,
                     repository = viewModel.repository,
+                    userEmail = firebaseUser.email,
+                    userEmailVerified = firebaseUser.isEmailVerified,
                     onStartLive = { title, topic -> viewModel.startLiveStream(title, topic) },
                     onEndLive = { id -> viewModel.endLiveStream(id) },
                     onJoinViewer = { id -> viewModel.joinLiveViewer(id) },
@@ -348,11 +350,13 @@ fun JnConnectRoot(
                         profiles = state.profiles,
                         followingIds = state.followingIds,
                         likedPostIds = state.likedPostIds,
+                        postReactions = state.postReactions,
                         blockedUids = blockedUids,
                         soundOn = state.globalSoundOn,
                         onToggleSound = { viewModel.toggleGlobalSound() },
                         onOpenComposeVideo = { composeDefaultType = "video"; composeOpen = true },
                         onToggleLike = { post -> scope.launch { viewModel.toggleLike(post) } },
+                        onToggleReaction = { post, emoji -> scope.launch { viewModel.toggleReaction(post, emoji) } },
                         onOpenComments = { post -> commentsPost = post },
                         onToggleFollow = { target -> scope.launch { viewModel.toggleFollow(target) } },
                         onOpenSendMoney = { target ->
@@ -408,8 +412,11 @@ fun JnConnectRoot(
                         posts = state.posts,
                         pages = state.pages,
                         isFollowing = target.uid in state.followingIds,
+                        postReactions = state.postReactions,
                         soundOn = state.globalSoundOn,
                         onToggleSound = { viewModel.toggleGlobalSound() },
+                        onToggleReaction = { post, emoji -> scope.launch { viewModel.toggleReaction(post, emoji) } },
+                        onOpenComments = { post -> commentsPost = post },
                         repository = viewModel.repository,
                         openEditorInitially = openProfileEditor,
                         openCreatePageInitially = openCreatePageInProfile,
@@ -511,6 +518,7 @@ fun JnConnectRoot(
             currentUser = profile,
             ownedPages = ownedPages,
             defaultPageId = composeDefaultPageId,
+            musicCatalog = state.musicCatalog,
             onDismiss = {
                 composeOpen = false
                 composeDefaultPageId = null
@@ -531,6 +539,7 @@ fun JnConnectRoot(
         CreateStoryBottomSheet(
             currentUser = profile,
             repository = viewModel.repository,
+            musicCatalog = state.musicCatalog,
             onDismiss = { createStoryOpen = false }
         )
     }

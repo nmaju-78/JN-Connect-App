@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -99,7 +100,7 @@ object MediaCacheHydrator {
 
         val chunkCount = (manifest.getLong("chunkCount") ?: 0L).toInt()
         val expectedSize = manifest.getLong("size") ?: 0L
-        if (chunkCount !in 1..120 || expectedSize <= 0L) return null
+        if (chunkCount !in 1..210 || expectedSize <= 0L) return null
 
         val dir = cacheDir(context)
         pruneCacheIfNeeded(dir, expectedSize)
@@ -115,13 +116,23 @@ object MediaCacheHydrator {
                     val chunks = coroutineScope {
                         (start until end).map { index ->
                             async(Dispatchers.IO) {
-                                val chunkSnap = docRef.collection("chunks")
-                                    .document(index.toString())
-                                    .get()
-                                    .await()
-                                val bytes = chunkSnap.getBlob("data")?.toBytes()
-                                    ?: throw IllegalStateException("Missing video chunk $index")
-                                bytes
+                                var lastErr: Exception? = null
+                                var bytes: ByteArray? = null
+                                for (attempt in 0..2) {
+                                    try {
+                                        val chunkSnap = docRef.collection("chunks")
+                                            .document(index.toString())
+                                            .get()
+                                            .await()
+                                        bytes = chunkSnap.getBlob("data")?.toBytes()
+                                            ?: throw IllegalStateException("Missing media chunk $index")
+                                        break
+                                    } catch (e: Exception) {
+                                        lastErr = e
+                                        if (attempt < 2) delay(300L * (attempt + 1))
+                                    }
+                                }
+                                bytes ?: throw (lastErr ?: IllegalStateException("Missing media chunk $index"))
                             }
                         }.awaitAll()
                     }

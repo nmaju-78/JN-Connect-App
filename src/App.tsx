@@ -28,6 +28,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReelsView } from './components/ReelsView';
 import { SettingsView } from './components/SettingsView';
 import { WalletView, type WalletActionMode } from './components/WalletView';
+import { FIRESTORE_QUOTA_UPGRADE_URL } from './firebase';
 import { useAuthAndProfile } from './hooks/useAuthAndProfile';
 import { useSocialData } from './hooks/useSocialData';
 import type { AppTab, MediaType, Page, PublicProfile } from './types';
@@ -44,6 +45,8 @@ function JnConnectShell() {
     authBusy,
     authError,
     authInfo,
+    firestoreError,
+    quotaExceeded,
     phoneE164Pending,
     phoneOtpSent,
     phoneCooldownSeconds,
@@ -63,6 +66,7 @@ function JnConnectShell() {
     saveSettings,
     updateAccountPhone,
     setOrChangeWalletPin,
+    recoverWalletPin,
     changeAccountPassword,
   } = useAuthAndProfile();
 
@@ -71,6 +75,7 @@ function JnConnectShell() {
     profiles,
     followingIds,
     likedPostIds,
+    postReactions,
     conversations,
     liveStreams,
     pages,
@@ -80,9 +85,11 @@ function JnConnectShell() {
     transactions,
     blockedUsers,
     loadingFeed,
+    socialQuotaExceeded,
     publishPost,
     deletePost,
     toggleLike,
+    toggleReaction,
     addComment,
     toggleFollow,
     blockUser,
@@ -115,6 +122,8 @@ function JnConnectShell() {
     markStoryViewed,
     getStoryViewers,
   } = useSocialData(user?.uid, profile, wallet, settings);
+
+  const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AppTab>('feed');
   const [feedSearch, setFeedSearch] = useState('');
@@ -175,6 +184,10 @@ function JnConnectShell() {
         </div>
       </div>
     );
+  }
+
+  if (user && !profileLoading && firestoreError && (!profile || !wallet)) {
+    throw new Error(firestoreError);
   }
 
   if (!user || !profile || !wallet || !settings) {
@@ -452,6 +465,35 @@ function JnConnectShell() {
         </header>
       )}
 
+      {(quotaExceeded || socialQuotaExceeded) && !quotaBannerDismissed && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs text-amber-950">
+          <div className="max-w-[1320px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium">
+              Firebase free-tier daily read limit reached (resets at midnight Pacific). Showing
+              cached data where available.
+            </p>
+            <div className="flex items-center gap-3">
+              <a
+                href={FIRESTORE_QUOTA_UPGRADE_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="font-semibold underline text-amber-900 hover:text-amber-950"
+              >
+                Check Quota in Firebase Console
+              </a>
+              <button
+                type="button"
+                onClick={() => setQuotaBannerDismissed(true)}
+                aria-label="Dismiss quota notice"
+                className="p-1 rounded-lg hover:bg-amber-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Responsive Shell: Mobile single column -> Desktop 3-column Facebook-style workspace */}
       <div className="max-w-[1320px] mx-auto lg:px-5 lg:py-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Desktop Left Shortcut Rail */}
@@ -544,6 +586,7 @@ function JnConnectShell() {
               pages={pages}
               followingIds={followingIds}
               likedPostIds={likedPostIds}
+              postReactions={postReactions}
               stories={stories}
               viewedStoryIds={viewedStoryIds}
               loading={loadingFeed}
@@ -559,6 +602,7 @@ function JnConnectShell() {
               onGetStoryViewers={getStoryViewers}
               onSendStoryReply={(target, text) => sendDirectMessage(target, text, 'text', 0)}
               onToggleLike={toggleLike}
+              onToggleReaction={toggleReaction}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
               onToggleFollow={toggleFollow}
@@ -576,6 +620,7 @@ function JnConnectShell() {
               profiles={profiles}
               followingPageIds={followingPageIds}
               likedPostIds={likedPostIds}
+              postReactions={postReactions}
               selectedPageId={selectedPageId}
               onCreatePageInProfile={openCreatePageFromProfile}
               onSelectPage={setSelectedPageId}
@@ -587,6 +632,7 @@ function JnConnectShell() {
                 openCompose(type, page.id)
               }
               onToggleLike={toggleLike}
+              onToggleReaction={toggleReaction}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
               onViewProfile={openProfileView}
@@ -619,10 +665,12 @@ function JnConnectShell() {
               profiles={profiles}
               followingIds={followingIds}
               likedPostIds={likedPostIds}
+              postReactions={postReactions}
               activeLiveCount={activeLiveCount}
               onOpenComposeVideo={() => openCompose('video')}
               onOpenLive={() => switchMainTab('live')}
               onToggleLike={toggleLike}
+              onToggleReaction={toggleReaction}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onToggleFollow={toggleFollow}
               onOpenChat={openChatWith}
@@ -642,12 +690,15 @@ function JnConnectShell() {
               transactions={transactions}
               initialMode={walletIntent?.mode || null}
               initialRecipient={walletIntent?.recipient || null}
+              userEmail={user.email || undefined}
               returnPaystackRef={returnPaystackRef}
               onConsumeReturnPaystackRef={() => setReturnPaystackRef(null)}
               onClearInitialIntent={() => setWalletIntent(null)}
               onOpenPinSettings={() => openSettings('wallet_pin')}
               onVerifyPin={verifyWalletPin}
               onSetOrChangePin={setOrChangeWalletPin}
+              onRecoverPin={recoverWalletPin}
+              onSendPasswordReset={sendPasswordReset}
               onLookupRecipient={lookupPaymentRecipient}
               onInitializePaystackDeposit={initializePaystackDeposit}
               onVerifyPaystackDeposit={verifyPaystackDeposit}
@@ -679,6 +730,8 @@ function JnConnectShell() {
               targetProfile={activeProfileTarget}
               posts={posts}
               pages={pages}
+              postReactions={postReactions}
+              likedPostIds={likedPostIds}
               isFollowing={followingIds.has(activeProfileTarget.uid)}
               openEditorOnMount={openProfileEditor}
               onConsumeOpenEditor={() => setOpenProfileEditor(false)}
@@ -703,6 +756,8 @@ function JnConnectShell() {
               onBlockUser={blockUser}
               onOpenChat={openChatWith}
               onOpenSendMoney={openSendMoneyTo}
+              onToggleLike={toggleLike}
+              onToggleReaction={toggleReaction}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
               onSignOut={logout}
@@ -730,6 +785,8 @@ function JnConnectShell() {
               onSaveSettings={saveSettings}
               onUpdatePhone={updateAccountPhone}
               onSetOrChangePin={setOrChangeWalletPin}
+              onRecoverPin={recoverWalletPin}
+              onSendPasswordReset={sendPasswordReset}
               onChangePassword={changeAccountPassword}
               onUnblockUser={unblockUser}
               onSubmitSupport={submitSupportTicket}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ExternalLink,
   Loader2,
@@ -8,6 +8,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { hydrateMediaFromFirestoreToBlobUrl } from '../lib/media';
 
 interface MediaVideoProps {
   postId: string;
@@ -48,18 +49,54 @@ export function MediaVideo({
   const [isLoading, setIsLoading] = useState(true);
   const [errorKind, setErrorKind] = useState<VideoErrorKind>(null);
   const [deleting, setDeleting] = useState(false);
+  const [hydratedUrl, setHydratedUrl] = useState<string | null>(null);
+
+  const hydratedBlobRef = useRef<string | null>(null);
+  const attemptedHydrationRef = useRef(false);
 
   useEffect(() => {
+    attemptedHydrationRef.current = false;
+    if (hydratedBlobRef.current) {
+      URL.revokeObjectURL(hydratedBlobRef.current);
+      hydratedBlobRef.current = null;
+    }
+    setHydratedUrl(null);
     setIsLoading(true);
     setErrorKind(null);
   }, [src, retryCount]);
 
-  const effectiveSrc =
+  useEffect(() => {
+    return () => {
+      if (hydratedBlobRef.current) {
+        URL.revokeObjectURL(hydratedBlobRef.current);
+        hydratedBlobRef.current = null;
+      }
+    };
+  }, []);
+
+  const rawEffectiveSrc =
     retryCount > 0
       ? `${src}${src.includes('?') ? '&' : '?'}v=${retryCount}`
       : src;
+  const effectiveSrc = hydratedUrl || rawEffectiveSrc;
 
   const diagnosePlaybackError = async () => {
+    if (!attemptedHydrationRef.current && src.startsWith('/api/media/')) {
+      attemptedHydrationRef.current = true;
+      setIsLoading(true);
+      try {
+        const blobUrl = await hydrateMediaFromFirestoreToBlobUrl(src);
+        if (blobUrl) {
+          hydratedBlobRef.current = blobUrl;
+          setHydratedUrl(blobUrl);
+          setErrorKind(null);
+          return;
+        }
+      } catch {
+        // Proceed to standard error probe
+      }
+    }
+
     setIsLoading(false);
     try {
       const resp = await fetch(src, { method: 'HEAD', cache: 'no-store' });
@@ -163,7 +200,7 @@ export function MediaVideo({
   return (
     <div className={`relative bg-black flex items-center justify-center overflow-hidden ${containerSizeClass}`}>
       <video
-        key={`${postId}_vid_${retryCount}`}
+        key={`${postId}_vid_${retryCount}_${hydratedUrl ? 'b' : 's'}`}
         ref={videoRefCallback}
         src={isQuickTimeMov ? undefined : effectiveSrc}
         controls={controls}

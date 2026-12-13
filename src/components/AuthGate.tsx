@@ -8,12 +8,20 @@ import {
   EyeOff,
   Loader2,
   Lock,
+  LogIn,
   Mail,
   Phone,
   ShieldCheck,
+  UserPlus,
+  X,
 } from 'lucide-react';
-import type { RegistrationPayload } from '../hooks/useAuthAndProfile';
+import {
+  forgetRememberedAccount,
+  loadRememberedAccounts,
+  type RegistrationPayload,
+} from '../hooks/useAuthAndProfile';
 import { compressImageToDataUrl } from '../lib/media';
+import type { RememberedAccount } from '../types';
 import {
   formatToE164,
   sanitizeHandle,
@@ -77,9 +85,13 @@ export function AuthGate({
   onCheckHandle,
   onRegister,
 }: AuthGateProps) {
-  // Clean first-impression JN CONNECT opening screen before showing registration/login
-  const [showOpeningLogo, setShowOpeningLogo] = useState(!user);
-  const [mode, setMode] = useState<AuthScreenMode>('register_menu');
+  // Instant auth presentation (zero artificial splash delay) with fast returning-user switcher
+  const [rememberedAccounts, setRememberedAccounts] = useState<RememberedAccount[]>(() =>
+    loadRememberedAccounts()
+  );
+  const [mode, setMode] = useState<AuthScreenMode>(() =>
+    loadRememberedAccounts().length > 0 ? 'login_menu' : 'register_menu'
+  );
   const [isLoginPhoneFlow, setIsLoginPhoneFlow] = useState(false);
 
   // Phone inputs (Nigeria +234 default)
@@ -117,7 +129,6 @@ export function AuthGate({
 
   useEffect(() => {
     if (user) {
-      setShowOpeningLogo(false);
       setDisplayName((prev) => prev || user.displayName || '');
       setAvatarUrl((prev) => prev || user.photoURL || '');
       if (user.phoneNumber) {
@@ -125,10 +136,8 @@ export function AuthGate({
       }
       return;
     }
-    if (!showOpeningLogo) return;
-    const timer = setTimeout(() => setShowOpeningLogo(false), 1150);
-    return () => clearTimeout(timer);
-  }, [user, showOpeningLogo]);
+    setRememberedAccounts(loadRememberedAccounts());
+  }, [user]);
 
   const navigateTo = (nextMode: AuthScreenMode) => {
     onClearAuthFeedback();
@@ -200,30 +209,6 @@ export function AuthGate({
       setSubmitting(false);
     }
   };
-
-  // Screen 0: Clean Opening JN CONNECT Logo Screen
-  if (!user && showOpeningLogo) {
-    return (
-      <div
-        onClick={() => setShowOpeningLogo(false)}
-        className="min-h-screen bg-[#F7F8FA] flex flex-col items-center justify-center px-6 cursor-pointer select-none"
-      >
-        <div className="flex flex-col items-center text-center">
-          <img
-            src="/icon.svg"
-            alt="JN CONNECT Official Logo"
-            className="w-24 h-24 rounded-3xl shadow-md"
-          />
-          <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 mt-5">
-            JN CONNECT
-          </h1>
-          <div className="mt-6 w-28 h-1 rounded-full bg-slate-200 overflow-hidden">
-            <div className="h-full bg-emerald-600 w-2/3 rounded-full" />
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   // Screen 1: CREATE ACCOUNT WITH / LOG IN (Phone, Gmail/Email, Google)
   if (!user) {
@@ -319,6 +304,113 @@ export function AuthGate({
             {authInfo && (
               <div className="mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 leading-relaxed">
                 {authInfo}
+              </div>
+            )}
+
+            {(mode === 'register_menu' || mode === 'login_menu') && (
+              <div className="mb-5 space-y-4">
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100">
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={() => navigateTo('login_menu')}
+                    className={`min-h-[40px] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      mode === 'login_menu'
+                        ? 'bg-white text-emerald-700 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Sign In</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={() => navigateTo('register_menu')}
+                    className={`min-h-[40px] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      mode === 'register_menu'
+                        ? 'bg-white text-emerald-700 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Create Account</span>
+                  </button>
+                </div>
+
+                {rememberedAccounts.length > 0 && (
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200/85 p-3 space-y-2">
+                    <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500 px-1">
+                      Quick 1-Tap Sign In
+                    </p>
+                    <div className="space-y-1.5">
+                      {rememberedAccounts.map((acct) => {
+                        const providerLabel =
+                          acct.providerId === 'google.com'
+                            ? 'Google'
+                            : acct.providerId === 'phone'
+                            ? acct.phone || 'Phone OTP'
+                            : acct.email || 'Email';
+                        return (
+                          <div
+                            key={acct.uid}
+                            className="flex items-center gap-2 rounded-xl bg-white border border-slate-200/80 px-2.5 py-2 hover:border-emerald-400 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              disabled={authBusy}
+                              onClick={() => {
+                                onClearAuthFeedback();
+                                if (acct.providerId === 'google.com') {
+                                  void onGoogleSignIn();
+                                } else if (acct.providerId === 'phone') {
+                                  const matchedCountry = SUPPORTED_COUNTRIES.find((c) =>
+                                    acct.phone.startsWith(c.dialCode)
+                                  );
+                                  if (matchedCountry) {
+                                    setCountryDialCode(matchedCountry.dialCode);
+                                    setLocalPhoneInput(
+                                      acct.phone.slice(matchedCountry.dialCode.length)
+                                    );
+                                  } else {
+                                    setLocalPhoneInput(acct.phone);
+                                  }
+                                  setIsLoginPhoneFlow(true);
+                                  navigateTo('phone_auth');
+                                } else {
+                                  setEmailInput(acct.email);
+                                  navigateTo('email_login');
+                                }
+                              }}
+                              className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer disabled:opacity-60"
+                            >
+                              <Avatar src={acct.avatarUrl} name={acct.displayName} size="sm" />
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs font-bold text-slate-900 truncate">
+                                  {acct.displayName}
+                                </p>
+                                <p className="text-[11px] text-slate-500 truncate">
+                                  @{acct.handle} · {providerLabel}
+                                </p>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${acct.displayName} from quick sign in`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRememberedAccounts(forgetRememberedAccount(acct.uid));
+                              }}
+                              className="min-h-[32px] min-w-[32px] rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -473,6 +565,7 @@ export function AuthGate({
                       </select>
                       <input
                         type="tel"
+                        autoComplete="tel"
                         required
                         disabled={authBusy}
                         value={localPhoneInput}
@@ -573,6 +666,7 @@ export function AuthGate({
                   </label>
                   <input
                     type="email"
+                    autoComplete="email"
                     required
                     maxLength={160}
                     disabled={authBusy}
@@ -590,6 +684,7 @@ export function AuthGate({
                   <div className="relative">
                     <input
                       type={showPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
                       required
                       maxLength={128}
                       disabled={authBusy}
@@ -616,6 +711,7 @@ export function AuthGate({
                   <div className="relative">
                     <input
                       type={showConfirmPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
                       required
                       maxLength={128}
                       disabled={authBusy}
@@ -681,6 +777,7 @@ export function AuthGate({
                   </label>
                   <input
                     type="email"
+                    autoComplete="email"
                     required
                     maxLength={160}
                     disabled={authBusy}
@@ -698,6 +795,7 @@ export function AuthGate({
                   <div className="relative">
                     <input
                       type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
                       required
                       maxLength={128}
                       disabled={authBusy}
@@ -755,6 +853,7 @@ export function AuthGate({
                 </p>
                 <input
                   type="email"
+                  autoComplete="email"
                   required
                   maxLength={160}
                   disabled={authBusy}

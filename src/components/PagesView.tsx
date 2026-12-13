@@ -5,7 +5,6 @@ import {
   ExternalLink,
   Flag,
   Globe,
-  Heart,
   MapPin,
   MessageCircle,
   Plus,
@@ -17,10 +16,12 @@ import {
 } from 'lucide-react';
 import { useViewportVideoController } from '../hooks/useViewportVideoController';
 import { formatRelativeTime } from '../lib/validation';
-import type { MediaType, Page, PageCategory, Post, PublicProfile } from '../types';
+import type { MediaType, Page, PageCategory, Post, PostReaction, PublicProfile } from '../types';
 import { Avatar } from './Avatar';
 import { MediaVideo } from './MediaVideo';
+import { MusicAudioBar } from './MusicAudioBar';
 import { PageEditorModal } from './PageEditorModal';
+import { ReactionControl, ReactionSummary } from './ReactionControl';
 
 interface PagesViewProps {
   currentUser: PublicProfile;
@@ -28,6 +29,7 @@ interface PagesViewProps {
   posts: Post[];
   profiles: PublicProfile[];
   followingPageIds: Set<string>;
+  postReactions?: Map<string, PostReaction>;
   likedPostIds: Set<string>;
   selectedPageId: string | null;
   onCreatePageInProfile?: () => void;
@@ -50,6 +52,7 @@ interface PagesViewProps {
   onToggleFollowPage: (page: Page) => Promise<void>;
   onOpenComposeForPage: (page: Page, defaultType?: MediaType) => void;
   onToggleLike: (postId: string) => Promise<void>;
+  onToggleReaction?: (postId: string, emoji: PostReaction) => Promise<void>;
   onOpenComments: (postId: string, authorName: string) => void;
   onDeletePost: (postId: string) => Promise<void>;
   onViewProfile: (target: PublicProfile) => void;
@@ -63,6 +66,7 @@ export function PagesView({
   posts,
   profiles,
   followingPageIds,
+  postReactions,
   likedPostIds,
   selectedPageId,
   onCreatePageInProfile,
@@ -73,6 +77,7 @@ export function PagesView({
   onToggleFollowPage,
   onOpenComposeForPage,
   onToggleLike,
+  onToggleReaction,
   onOpenComments,
   onDeletePost,
   onViewProfile,
@@ -386,7 +391,7 @@ export function PagesView({
           ) : (
             pagePosts.map((post) => {
               const isMine = post.authorUid === currentUser.uid;
-              const isLiked = likedPostIds.has(post.id);
+              const userReaction = postReactions?.get(post.id) ?? (likedPostIds.has(post.id) ? '❤️' : undefined);
               return (
                 <article
                   key={post.id}
@@ -445,6 +450,16 @@ export function PagesView({
                     </button>
                   )}
 
+                  {post.mediaType === 'photo' && post.musicUrl && (
+                    <div className="pt-2.5">
+                      <MusicAudioBar
+                        musicTitle={post.musicTitle}
+                        musicArtist={post.musicArtist}
+                        musicUrl={post.musicUrl}
+                      />
+                    </div>
+                  )}
+
                   {post.mediaType === 'video' && post.mediaUrl && (
                     <div ref={registerContainer(post.id)} className="w-full overflow-hidden">
                       <MediaVideo
@@ -465,7 +480,11 @@ export function PagesView({
                   )}
 
                   <div className="px-4 py-2 flex items-center justify-between text-xs text-slate-500">
-                    <span className="font-mono-num">{post.likesCount} likes</span>
+                    <ReactionSummary
+                      likesCount={post.likesCount}
+                      reactionCounts={post.reactionCounts}
+                      userReaction={userReaction}
+                    />
                     <button
                       type="button"
                       onClick={() => onOpenComments(post.id, page.name)}
@@ -476,16 +495,13 @@ export function PagesView({
                   </div>
 
                   <div className="px-2 py-1 grid grid-cols-2 border-t border-slate-100">
-                    <button
-                      type="button"
-                      onClick={() => void onToggleLike(post.id)}
-                      className={`min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold transition-colors cursor-pointer ${
-                        isLiked ? 'text-rose-600 bg-rose-50/70' : 'text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      <Heart className={`w-4 h-4 ${isLiked ? 'fill-current' : ''}`} />
-                      <span>{isLiked ? 'Liked' : 'Like'}</span>
-                    </button>
+                    <ReactionControl
+                      userReaction={userReaction}
+                      likesCount={post.likesCount}
+                      onReact={(emoji) =>
+                        onToggleReaction ? onToggleReaction(post.id, emoji) : onToggleLike(post.id)
+                      }
+                    />
                     <button
                       type="button"
                       onClick={() => onOpenComments(post.id, page.name)}

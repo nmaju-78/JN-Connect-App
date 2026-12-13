@@ -164,13 +164,27 @@ data class Post(
     val pageHandle: String = "",
     val pageAvatar: String = "",
     val likesCount: Long = 0,
+    val reactionCounts: Map<String, Long> = emptyMap(),
     val commentsCount: Long = 0,
+    val musicTitle: String = "",
+    val musicArtist: String = "",
+    val musicUrl: String = "",
+    val musicSource: String = "",
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 ) {
     companion object {
         fun fromDoc(doc: DocumentSnapshot): Post? {
             if (!doc.exists()) return null
+            val rawCounts = (doc.get("reactionCounts") as? Map<*, *>)
+                ?.entries
+                ?.mapNotNull { (k, v) ->
+                    val key = k as? String ?: return@mapNotNull null
+                    val count = (v as? Number)?.toLong()?.coerceAtLeast(0L) ?: return@mapNotNull null
+                    if (key.isNotBlank() && count > 0L) key to count else null
+                }
+                ?.toMap()
+                ?: emptyMap()
             return Post(
                 id = doc.getString("id") ?: doc.id,
                 authorUid = doc.getString("authorUid") ?: "",
@@ -187,7 +201,12 @@ data class Post(
                 pageHandle = doc.getString("pageHandle") ?: "",
                 pageAvatar = doc.getString("pageAvatar") ?: "",
                 likesCount = doc.getLong("likesCount") ?: 0L,
+                reactionCounts = rawCounts,
                 commentsCount = doc.getLong("commentsCount") ?: 0L,
+                musicTitle = doc.getString("musicTitle") ?: "",
+                musicArtist = doc.getString("musicArtist") ?: "",
+                musicUrl = doc.getString("musicUrl") ?: "",
+                musicSource = doc.getString("musicSource") ?: "",
                 createdAt = doc.getTimestamp("createdAt"),
                 updatedAt = doc.getTimestamp("updatedAt")
             )
@@ -571,6 +590,10 @@ data class Story(
     val mediaUrl: String = "",
     val text: String = "",
     val bgGradient: String = "emerald",
+    val musicTitle: String = "",
+    val musicArtist: String = "",
+    val musicUrl: String = "",
+    val musicSource: String = "",
     val viewsCount: Long = 0,
     val expiresAt: Timestamp? = null,
     val createdAt: Timestamp? = null
@@ -589,6 +612,10 @@ data class Story(
                 mediaUrl = doc.getString("mediaUrl") ?: "",
                 text = doc.getString("text") ?: "",
                 bgGradient = doc.getString("bgGradient") ?: "emerald",
+                musicTitle = doc.getString("musicTitle") ?: "",
+                musicArtist = doc.getString("musicArtist") ?: "",
+                musicUrl = doc.getString("musicUrl") ?: "",
+                musicSource = doc.getString("musicSource") ?: "",
                 viewsCount = doc.getLong("viewsCount") ?: 0L,
                 expiresAt = doc.getTimestamp("expiresAt"),
                 createdAt = doc.getTimestamp("createdAt")
@@ -621,5 +648,36 @@ data class StoryView(
         }
     }
 }
+
+data class MusicCatalogTrack(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val durationSec: Int,
+    val streamUrl: String,
+    val genre: String = ""
+)
+
+data class RememberedAccount(
+    val uid: String,
+    val displayName: String,
+    val handle: String,
+    val avatarUrl: String,
+    val email: String,
+    val phone: String,
+    val providerId: String,
+    val lastSignedInAt: Long
+)
+
+data class LiveEligibilityResponse(
+    val eligible: Boolean,
+    val ownerBypass: Boolean,
+    val followersCount: Long,
+    val requiredFollowers: Long,
+    val accountAgeDays: Long,
+    val requiredDays: Long,
+    val eligibleByFollowers: Boolean,
+    val eligibleByAge: Boolean
+)
 
 

@@ -198,11 +198,14 @@ fun WalletScreen(
     // Mandatory Wallet entry PIN lock gate (locks every time user enters Wallet)
     var walletUnlocked by remember { mutableStateOf(false) }
     var gatePin by remember { mutableStateOf("") }
+    var forgotPinMode by remember { mutableStateOf(false) }
     var setupLoginPw by remember { mutableStateOf("") }
     var setupNewPin by remember { mutableStateOf("") }
     var setupConfirmPin by remember { mutableStateOf("") }
     var gateBusy by remember { mutableStateOf(false) }
     var gateError by remember { mutableStateOf<String?>(null) }
+    var gateInfo by remember { mutableStateOf<String?>(null) }
+    val currentFirebaseEmail = remember { repository.currentUser()?.email?.trim().orEmpty() }
     val hasPasswordProvider = remember {
         val u = repository.currentUser()
         u != null &&
@@ -282,17 +285,25 @@ fun WalletScreen(
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = if (settings.pinSet) "Enter Wallet PIN" else "Create Wallet PIN to Continue",
+                            text = when {
+                                !settings.pinSet -> "Create Wallet PIN to Continue"
+                                forgotPinMode -> "Reset Forgotten Wallet PIN"
+                                else -> "Enter Wallet PIN"
+                            },
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 18.sp,
                             color = Slate900
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = if (settings.pinSet) {
-                                "Your Naira Wallet is locked. Enter your 4-digit Wallet PIN to view your balance and transact."
-                            } else {
-                                "For your security, set a 4-digit Wallet PIN (different from your Login Password) before opening your Wallet."
+                            text = when {
+                                !settings.pinSet -> "For your security, set a 4-digit Wallet PIN (different from your Login Password) before opening your Wallet."
+                                forgotPinMode -> if (hasPasswordProvider) {
+                                    "Verify your account with your Login Password to set a new 4-digit Wallet PIN immediately."
+                                } else {
+                                    "Set a new 4-digit Wallet PIN using your recent Firebase session."
+                                }
+                                else -> "Your Naira Wallet is locked. Enter your 4-digit Wallet PIN to view your balance and transact."
                             },
                             fontSize = 12.sp,
                             color = Slate500,
@@ -315,9 +326,25 @@ fun WalletScreen(
                             }
                         }
 
+                        if (!gateInfo.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Emerald50,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = gateInfo!!,
+                                    color = Emerald700,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        if (settings.pinSet) {
+                        if (settings.pinSet && !forgotPinMode) {
                             // 4-dot PIN indicator
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -414,6 +441,7 @@ fun WalletScreen(
                                     scope.launch {
                                         gateBusy = true
                                         gateError = null
+                                        gateInfo = null
                                         runCatching { repository.verifyWalletPin(gatePin, settings.pinHash) }
                                             .onSuccess {
                                                 gatePin = ""
@@ -428,8 +456,124 @@ fun WalletScreen(
                                 }
                             )
                             Spacer(modifier = Modifier.height(6.dp))
+                            TextButton(
+                                onClick = {
+                                    forgotPinMode = true
+                                    gateError = null
+                                    gateInfo = null
+                                    setupLoginPw = ""
+                                    setupNewPin = ""
+                                    setupConfirmPin = ""
+                                },
+                                enabled = !gateBusy
+                            ) {
+                                Text("Forgot Wallet PIN? Reset It Now", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                            }
                             TextButton(onClick = onOpenPinSettings, enabled = !gateBusy) {
-                                Text("Manage Wallet PIN in Settings", fontSize = 12.sp, color = Emerald700)
+                                Text("Manage Wallet PIN in Settings", fontSize = 12.sp, color = Slate500)
+                            }
+                        } else if (settings.pinSet && forgotPinMode) {
+                            if (hasPasswordProvider) {
+                                OutlinedTextField(
+                                    value = setupLoginPw,
+                                    onValueChange = { setupLoginPw = it; gateError = null },
+                                    label = { Text("Current Login Password") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                            OutlinedTextField(
+                                value = setupNewPin,
+                                onValueChange = { setupNewPin = it.filter(Char::isDigit).take(4); gateError = null },
+                                label = { Text("New 4-Digit Wallet PIN") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = setupConfirmPin,
+                                onValueChange = { setupConfirmPin = it.filter(Char::isDigit).take(4); gateError = null },
+                                label = { Text("Confirm New 4-Digit Wallet PIN") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            JnPrimaryButton(
+                                text = if (gateBusy) "Resetting PIN..." else "Reset Wallet PIN & Unlock",
+                                enabled = !gateBusy,
+                                onClick = {
+                                    if (!Validation.PIN_REGEX.matches(setupNewPin) || setupNewPin != setupConfirmPin) {
+                                        gateError = "New PINs must match and contain exactly 4 digits."
+                                        return@JnPrimaryButton
+                                    }
+                                    if (hasPasswordProvider && setupLoginPw.isBlank()) {
+                                        gateError = "Enter your current Login Password to verify your identity."
+                                        return@JnPrimaryButton
+                                    }
+                                    scope.launch {
+                                        gateBusy = true
+                                        gateError = null
+                                        gateInfo = null
+                                        runCatching {
+                                            repository.recoverWalletPin(
+                                                newPinRaw = setupNewPin,
+                                                reauthPassword = setupLoginPw.ifBlank { null }
+                                            )
+                                        }.onSuccess {
+                                            setupLoginPw = ""
+                                            setupNewPin = ""
+                                            setupConfirmPin = ""
+                                            forgotPinMode = false
+                                            gatePin = ""
+                                            walletUnlocked = true
+                                        }.onFailure {
+                                            gateError = it.message ?: "Unable to reset Wallet PIN."
+                                        }
+                                        gateBusy = false
+                                    }
+                                }
+                            )
+                            if (currentFirebaseEmail.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                TextButton(
+                                    enabled = !gateBusy,
+                                    onClick = {
+                                        scope.launch {
+                                            gateBusy = true
+                                            gateError = null
+                                            gateInfo = null
+                                            runCatching { repository.sendPasswordResetEmail(currentFirebaseEmail) }
+                                                .onSuccess {
+                                                    gateInfo = "Login password reset email sent to $currentFirebaseEmail."
+                                                }
+                                                .onFailure {
+                                                    gateError = it.message ?: "Could not send password reset email."
+                                                }
+                                            gateBusy = false
+                                        }
+                                    }
+                                ) {
+                                    Text("Send Login Password Reset Email", fontSize = 12.sp, color = Emerald700)
+                                }
+                            }
+                            TextButton(
+                                enabled = !gateBusy,
+                                onClick = {
+                                    forgotPinMode = false
+                                    gateError = null
+                                    gateInfo = null
+                                }
+                            ) {
+                                Text("Back to PIN Pad", fontSize = 12.sp, color = Slate500)
                             }
                         } else {
                             if (hasPasswordProvider) {

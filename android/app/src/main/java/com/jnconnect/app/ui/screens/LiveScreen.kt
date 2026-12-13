@@ -89,6 +89,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun LiveScreen(
     currentUser: PublicProfile,
+    userEmail: String? = null,
+    userEmailVerified: Boolean = false,
     profiles: List<PublicProfile>,
     liveStreams: List<LiveStream>,
     followingIds: Set<String>,
@@ -135,8 +137,8 @@ fun LiveScreen(
         return
     }
 
-    val eligibility = remember(currentUser.followersCount, currentUser.createdAt) {
-        Validation.getLiveEligibility(currentUser.followersCount, currentUser.createdAt)
+    val eligibility = remember(currentUser.followersCount, currentUser.createdAt, userEmail, userEmailVerified) {
+        Validation.getLiveEligibility(currentUser.followersCount, currentUser.createdAt, userEmail, userEmailVerified)
     }
     val isEligible = eligibility.isEligible
 
@@ -203,6 +205,8 @@ fun LiveScreen(
             JnCard {
                 if (isEligible) {
                     val unlockReason = when {
+                        eligibility.ownerBypass ->
+                            "Owner Live Access Verified · Instant Go Live"
                         eligibility.eligibleByFollowers && eligibility.eligibleByAge ->
                             "2,000+ Followers & 7+ Months Verified · Ready to Go Live"
                         eligibility.eligibleByFollowers ->

@@ -65,6 +65,8 @@ interface SettingsViewProps {
     currentPin?: string,
     loginPassword?: string
   ) => Promise<void>;
+  onRecoverPin: (newPin: string, reauthPassword?: string) => Promise<void>;
+  onSendPasswordReset?: (email: string) => Promise<void>;
   onChangePassword: (
     currentPassword: string,
     newPassword: string,
@@ -94,6 +96,8 @@ export function SettingsView({
   onSaveSettings,
   onUpdatePhone,
   onSetOrChangePin,
+  onRecoverPin,
+  onSendPasswordReset,
   onChangePassword,
   onUnblockUser,
   onSubmitSupport,
@@ -122,6 +126,8 @@ export function SettingsView({
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [pinVerifyPassword, setPinVerifyPassword] = useState('');
+  const [forgotPinMode, setForgotPinMode] = useState(false);
+  const [sendingReset, setSendingReset] = useState(false);
 
   // Help & Support
   const [supportCategory, setSupportCategory] = useState<SupportCategory>('Wallet & Payments');
@@ -166,6 +172,8 @@ export function SettingsView({
     setNewPin('');
     setConfirmPin('');
     setPinVerifyPassword('');
+    setForgotPinMode(false);
+    setSendingReset(false);
     setSection(next);
   };
 
@@ -256,6 +264,28 @@ export function SettingsView({
       setErrorMessage('New PIN and confirmation do not match.');
       return;
     }
+    if (settings.pinSet && forgotPinMode) {
+      if (hasPasswordProvider && !pinVerifyPassword.trim()) {
+        setErrorMessage('Enter your Account Login Password to verify your identity.');
+        return;
+      }
+      setSaving(true);
+      try {
+        await onRecoverPin(newPin, hasPasswordProvider ? pinVerifyPassword : undefined);
+        setStatusMessage('Wallet PIN recovered and updated with salted scrypt hash.');
+        setCurrentPin('');
+        setNewPin('');
+        setConfirmPin('');
+        setPinVerifyPassword('');
+        setForgotPinMode(false);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to recover Wallet PIN.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     setSaving(true);
     try {
       await onSetOrChangePin(
@@ -1044,10 +1074,36 @@ export function SettingsView({
               Your 4-digit Wallet PIN authorizes transfers, bank payouts, airtime, data, electricity, and cable TV payments. PINs are hashed on the backend using salted <span className="font-mono">scrypt</span> and are never stored as plain text.
             </p>
 
+            {settings.pinSet && (
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5">
+                <span className="text-xs text-slate-700 font-medium">
+                  {forgotPinMode
+                    ? 'Resetting forgotten Wallet PIN via account verification'
+                    : 'Forgot your current 4-digit Wallet PIN?'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForgotPinMode((v) => !v);
+                    setErrorMessage(null);
+                    setStatusMessage(null);
+                    setCurrentPin('');
+                  }}
+                  className="text-xs font-bold text-emerald-700 hover:underline shrink-0 cursor-pointer"
+                >
+                  {forgotPinMode
+                    ? 'I remember my current PIN'
+                    : 'Forgot Current PIN? Reset Without Old PIN'}
+                </button>
+              </div>
+            )}
+
             {hasPasswordProvider && (
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Current Login Password (verifies PIN ≠ Password)
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  {forgotPinMode
+                    ? 'Account Login Password (verifies identity & PIN ≠ Password)'
+                    : 'Current Login Password (verifies PIN ≠ Password)'}
                 </label>
                 <input
                   type="password"
@@ -1057,10 +1113,43 @@ export function SettingsView({
                   placeholder="Enter your Login Password"
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
                 />
+                {firebaseUser.email && onSendPasswordReset && (
+                  <button
+                    type="button"
+                    disabled={sendingReset || saving}
+                    onClick={async () => {
+                      if (!firebaseUser.email) return;
+                      setErrorMessage(null);
+                      setStatusMessage(null);
+                      setSendingReset(true);
+                      try {
+                        await onSendPasswordReset(firebaseUser.email);
+                        setStatusMessage(`Password reset email sent to ${firebaseUser.email}.`);
+                      } catch (err) {
+                        setErrorMessage(
+                          err instanceof Error ? err.message : 'Unable to send reset email.'
+                        );
+                      } finally {
+                        setSendingReset(false);
+                      }
+                    }}
+                    className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer disabled:opacity-60"
+                  >
+                    {sendingReset
+                      ? 'Sending password reset email...'
+                      : 'Forgot Login Password? Send Reset Email'}
+                  </button>
+                )}
               </div>
             )}
 
-            {settings.pinSet && (
+            {forgotPinMode && !hasPasswordProvider && (
+              <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3 leading-relaxed">
+                Tap below to verify your Google or Phone session and save a new 4-digit Wallet PIN without your old PIN.
+              </p>
+            )}
+
+            {settings.pinSet && !forgotPinMode && (
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Current 4-Digit PIN
@@ -1119,7 +1208,13 @@ export function SettingsView({
               className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
             >
               {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>{settings.pinSet ? 'Update Wallet PIN' : 'Create Wallet PIN'}</span>
+              <span>
+                {forgotPinMode
+                  ? 'Recover & Save New Wallet PIN'
+                  : settings.pinSet
+                  ? 'Update Wallet PIN'
+                  : 'Create Wallet PIN'}
+              </span>
             </button>
           </form>
         )}

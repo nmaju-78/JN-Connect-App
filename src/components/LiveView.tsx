@@ -81,11 +81,17 @@ export function LiveView({
   const minFollowers = VALIDATION.LIVE_MIN_FOLLOWERS;
   const minMonths = VALIDATION.LIVE_MIN_ACCOUNT_MONTHS;
   const minDays = VALIDATION.LIVE_MIN_ACCOUNT_DAYS;
-  const eligibility = getLiveEligibility(currentUser.followersCount, currentUser.createdAt);
+  const eligibility = getLiveEligibility(
+    currentUser.followersCount,
+    currentUser.createdAt,
+    auth.currentUser?.email,
+    auth.currentUser?.emailVerified
+  );
   const {
     isEligible,
     eligibleByFollowers,
     eligibleByAge,
+    ownerBypass,
     followersCount,
     followersRemaining,
     followersPercent,
@@ -982,7 +988,9 @@ export function LiveView({
             <span className="text-xs font-mono-num font-semibold text-emerald-700 inline-flex items-center gap-1">
               <Check className="w-3.5 h-3.5" />
               <span>
-                {eligibleByFollowers && eligibleByAge
+                {ownerBypass
+                  ? 'Owner Live Access Verified'
+                  : eligibleByFollowers && eligibleByAge
                   ? `${followersCount.toLocaleString()} followers · ${accountAgeDays}d member`
                   : eligibleByFollowers
                   ? `${followersCount.toLocaleString()} followers (2,000+ goal met)`

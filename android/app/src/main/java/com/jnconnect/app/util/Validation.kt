@@ -41,9 +41,12 @@ object Validation {
     const val PAGE_WEBSITE_MAX = 160
     const val STORY_TEXT_MAX = 280
     const val STORY_DURATION_MS = 86_400_000L
+    const val OWNER_LIVE_EMAIL = "nmaju78@gmail.com"
+    const val MUSIC_MAX_BYTES = 25L * 1024L * 1024L
 
     val STORY_GRADIENTS = listOf("emerald", "slate", "sunset", "indigo", "rose")
     val STORY_REACTIONS = listOf("❤️", "🔥", "👏", "😂", "😮")
+    val POST_REACTIONS = listOf("❤️", "👍", "😂", "😮", "😢", "🔥")
 
     val PAGE_CATEGORIES = listOf(
         "Business & Brand",
@@ -117,6 +120,20 @@ object Validation {
             !uri.host.isNullOrBlank() && uri.host.contains('.')
         }.getOrDefault(false)
         return if (!valid) "Enter a valid website address (for example, https://example.com)." else null
+    }
+
+    fun validateAudioUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return "Enter an HTTPS audio URL or pick a track."
+        if (trimmed.length > 500) return "Audio URL must be 500 characters or fewer."
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            return "Online music URL must start with https://."
+        }
+        val valid = runCatching {
+            val uri = java.net.URI(trimmed)
+            !uri.host.isNullOrBlank() && uri.host.contains('.')
+        }.getOrDefault(false)
+        return if (!valid) "Enter a valid HTTPS audio link." else null
     }
 
     fun validateAmount(amount: Double, maxBalance: Double? = null): String? {
@@ -194,8 +211,12 @@ object Validation {
         return null
     }
 
+    fun isOwnerLiveEmail(email: String?, emailVerified: Boolean = true): Boolean =
+        emailVerified && email?.trim()?.lowercase(Locale.US) == OWNER_LIVE_EMAIL
+
     data class LiveEligibilityInfo(
         val isEligible: Boolean,
+        val ownerBypass: Boolean = false,
         val eligibleByFollowers: Boolean,
         val eligibleByAge: Boolean,
         val followersCount: Long,
@@ -206,7 +227,12 @@ object Validation {
         val ageProgress: Float
     )
 
-    fun getLiveEligibility(followersCountRaw: Long, createdAt: Timestamp?): LiveEligibilityInfo {
+    fun getLiveEligibility(
+        followersCountRaw: Long,
+        createdAt: Timestamp?,
+        email: String? = null,
+        emailVerified: Boolean = false
+    ): LiveEligibilityInfo {
         val followers = followersCountRaw.coerceAtLeast(0L)
         val createdMs = createdAt?.toDate()?.time
         val accountAgeDays = if (createdMs != null) {
@@ -214,10 +240,12 @@ object Validation {
         } else {
             0L
         }
+        val ownerBypass = isOwnerLiveEmail(email, emailVerified)
         val byFollowers = followers >= LIVE_MIN_FOLLOWERS
         val byAge = accountAgeDays >= LIVE_MIN_ACCOUNT_DAYS
         return LiveEligibilityInfo(
-            isEligible = byFollowers || byAge,
+            isEligible = ownerBypass || byFollowers || byAge,
+            ownerBypass = ownerBypass,
             eligibleByFollowers = byFollowers,
             eligibleByAge = byAge,
             followersCount = followers,

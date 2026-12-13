@@ -101,6 +101,29 @@ export interface SupportTicket {
 
 export type MediaType = 'text' | 'photo' | 'video';
 export type PostCategory = 'Moment' | 'Reel' | 'Update';
+export type PostReaction = '❤️' | '👍' | '😂' | '😮' | '😢' | '🔥';
+export type MusicSource = '' | 'file' | 'online' | 'library';
+
+export interface MusicCatalogTrack {
+  id: string;
+  title: string;
+  artist: string;
+  genre: string;
+  bpm: number;
+  durationSec: number;
+  url: string;
+}
+
+export interface RememberedAccount {
+  uid: string;
+  displayName: string;
+  handle: string;
+  avatarUrl: string;
+  email: string;
+  phone: string;
+  providerId: 'google.com' | 'password' | 'phone';
+  lastSignedInAt: number;
+}
 
 export interface Post {
   id: string;
@@ -118,7 +141,12 @@ export interface Post {
   pageHandle?: string;
   pageAvatar?: string;
   likesCount: number;
+  reactionCounts?: Partial<Record<PostReaction, number>>;
   commentsCount: number;
+  musicTitle?: string;
+  musicArtist?: string;
+  musicUrl?: string;
+  musicSource?: MusicSource;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
@@ -313,6 +341,10 @@ export interface Story {
   mediaUrl: string;
   text: string;
   bgGradient: StoryGradient;
+  musicTitle?: string;
+  musicArtist?: string;
+  musicUrl?: string;
+  musicSource?: MusicSource;
   viewsCount: number;
   expiresAt: Timestamp;
   createdAt: Timestamp;

@@ -11,9 +11,12 @@ import com.jnconnect.app.model.BankOption
 import com.jnconnect.app.model.BankReceiveAccountResult
 import com.jnconnect.app.model.BankResolveResult
 import com.jnconnect.app.model.BankTransferCheckRef
+import com.jnconnect.app.model.LiveEligibilityResponse
+import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
 import com.jnconnect.app.model.ProviderStatus
+import com.jnconnect.app.util.Validation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -173,6 +176,97 @@ class ApiClient(
                 throw IllegalStateException(json.optString("error").ifBlank { "Wallet PIN verification failed." })
             }
             json.optBoolean("valid", false)
+        }
+    }
+
+    suspend fun recoverWalletPin(
+        idToken: String,
+        newPin: String
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("newPin", newPin)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/pin/recover")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful) {
+                val msg = json.optString("error").ifBlank { "Unable to reset Wallet PIN." }
+                throw IllegalStateException(msg)
+            }
+            json.getString("pinHash") to json.optString("pinUpdatedAt", "")
+        }
+    }
+
+    suspend fun fetchMusicCatalog(): List<MusicCatalogTrack> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/music/catalog")
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to load music catalog." })
+            }
+            val arr = json.optJSONArray("tracks") ?: return@withContext emptyList()
+            val list = mutableListOf<MusicCatalogTrack>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "").trim()
+                val title = item.optString("title", "").trim()
+                val rawUrl = item.optString("url", "").trim()
+                if (id.isBlank() || title.isBlank() || rawUrl.isBlank()) continue
+                list.add(
+                    MusicCatalogTrack(
+                        id = id,
+                        title = title,
+                        artist = item.optString("artist", "JN Studio"),
+                        durationSec = item.optInt("durationSec", 30),
+                        streamUrl = Validation.resolveMediaUrl(rawUrl, baseUrl),
+                        genre = item.optString("genre", "")
+                    )
+                )
+            }
+            list
+        }
+    }
+
+    suspend fun checkLiveEligibility(idToken: String): LiveEligibilityResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/eligibility")
+            .header("X-Firebase-Auth", idToken)
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to check live eligibility." })
+            }
+            LiveEligibilityResponse(
+                eligible = json.optBoolean("eligible", false),
+                ownerBypass = json.optBoolean("ownerBypass", false),
+                followersCount = json.optLong("followersCount", 0L),
+                requiredFollowers = json.optLong("requiredFollowers", Validation.LIVE_MIN_FOLLOWERS),
+                accountAgeDays = json.optLong("accountAgeDays", 0L),
+                requiredDays = json.optLong("requiredDays", Validation.LIVE_MIN_ACCOUNT_DAYS),
+                eligibleByFollowers = json.optBoolean("eligibleByFollowers", false),
+                eligibleByAge = json.optBoolean("eligibleByAge", false)
+            )
         }
     }
 
@@ -422,7 +516,7 @@ class ApiClient(
     }
 
     /**
-     * Streams video or high-res photo from Android URI in 512 KB chunks (up to 100 MB),
+     * Streams video, photo, or audio from Android URI in 512 KB chunks (up to 100 MB video/photo, 25 MB audio),
      * matching /api/upload/init -> /chunk -> /complete -> /status without exhausting RAM on Tecno Pop 10.
      */
     suspend fun uploadMediaChunked(
@@ -430,11 +524,20 @@ class ApiClient(
         getIdToken: suspend (Boolean) -> String,
         uri: Uri,
         isVideo: Boolean = true,
+        mediaKind: String = if (isVideo) "video" else "photo",
         onProgress: (Float) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val cr = context.contentResolver
-        val defaultMime = if (isVideo) "video/mp4" else "image/jpeg"
-        val defaultExt = if (isVideo) "mp4" else "jpg"
+        val defaultMime = when (mediaKind) {
+            "audio" -> "audio/mp4"
+            "photo" -> "image/jpeg"
+            else -> "video/mp4"
+        }
+        val defaultExt = when (mediaKind) {
+            "audio" -> "m4a"
+            "photo" -> "jpg"
+            else -> "mp4"
+        }
         val mimeType = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: defaultMime
         var fileName = "upload_${System.currentTimeMillis()}.$defaultExt"
         var fileSize = -1L
@@ -459,8 +562,10 @@ class ApiClient(
         if (fileSize <= 0L) {
             throw IllegalStateException("Selected media file appears empty or unreadable.")
         }
-        if (fileSize > 100L * 1024L * 1024L) {
-            throw IllegalStateException("File exceeds the 100 MB upload limit.")
+        val maxLimit = if (mediaKind == "audio") Validation.MUSIC_MAX_BYTES else 100L * 1024L * 1024L
+        if (fileSize > maxLimit) {
+            val limitLabel = if (mediaKind == "audio") "25 MB" else "100 MB"
+            throw IllegalStateException("File exceeds the $limitLabel upload limit.")
         }
 
         val tokenHolder = arrayOf(getIdToken(false))

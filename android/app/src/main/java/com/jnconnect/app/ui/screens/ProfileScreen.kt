@@ -34,8 +34,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.School
@@ -43,6 +45,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
@@ -80,6 +83,9 @@ import com.jnconnect.app.model.PrivacyLevel
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnPrimaryButton
+import com.jnconnect.app.ui.components.MusicAudioPlayerBanner
+import com.jnconnect.app.ui.components.ReactionBadgesRow
+import com.jnconnect.app.ui.components.ReactionPickerBar
 import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.ui.components.rememberImageModel
 import com.jnconnect.app.ui.theme.Emerald600
@@ -103,8 +109,11 @@ fun ProfileScreen(
     posts: List<Post>,
     pages: List<Page> = emptyList(),
     isFollowing: Boolean,
+    postReactions: Map<String, String> = emptyMap(),
     soundOn: Boolean,
     onToggleSound: () -> Unit,
+    onToggleReaction: (Post, String) -> Unit = { _, _ -> },
+    onOpenComments: (Post) -> Unit = {},
     repository: JnRepository,
     openEditorInitially: Boolean = false,
     openCreatePageInitially: Boolean = false,
@@ -408,6 +417,9 @@ fun ProfileScreen(
             Text("Posts (${userPosts.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Slate900)
         }
         items(userPosts, key = { it.id }) { post ->
+            var showReactions by remember(post.id) { mutableStateOf(false) }
+            val myReaction = postReactions[post.id]
+
             JnCard {
                 if (post.caption.isNotBlank()) {
                     val isShortStatus = post.mediaType == "text" && post.caption.length <= 140
@@ -432,6 +444,17 @@ fun ProfileScreen(
                             .clip(RoundedCornerShape(14.dp))
                             .background(Slate100)
                     )
+                    if (post.musicUrl.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        MusicAudioPlayerBanner(
+                            musicTitle = post.musicTitle,
+                            musicArtist = post.musicArtist,
+                            musicUrl = post.musicUrl,
+                            autoPlayWhenActive = false,
+                            soundOn = soundOn,
+                            onToggleSound = onToggleSound
+                        )
+                    }
                 } else if (post.mediaType == "video" && post.mediaUrl.isNotBlank()) {
                     if (post.caption.isNotBlank()) {
                         Spacer(modifier = Modifier.height(8.dp))
@@ -447,12 +470,58 @@ fun ProfileScreen(
                             .clip(RoundedCornerShape(14.dp))
                     )
                 }
+
                 Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "${post.likesCount} likes · ${post.commentsCount} comments",
-                    fontSize = 11.sp,
-                    color = Slate500
+                ReactionBadgesRow(
+                    reactionCounts = post.reactionCounts,
+                    totalLikes = post.likesCount,
+                    onClick = { showReactions = !showReactions }
                 )
+
+                if (showReactions) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    ReactionPickerBar(
+                        currentReaction = myReaction,
+                        onSelectEmoji = { emoji ->
+                            onToggleReaction(post, emoji)
+                            showReactions = false
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                HorizontalDivider(color = Slate200)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { showReactions = !showReactions }) {
+                        if (!myReaction.isNullOrBlank()) {
+                            Text(myReaction, fontSize = 16.sp)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.FavoriteBorder,
+                                contentDescription = "React",
+                                tint = Slate700,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (myReaction != null) "Reacted" else "React",
+                            color = if (myReaction != null) Emerald700 else Slate700,
+                            fontSize = 12.sp,
+                            fontWeight = if (myReaction != null) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                    TextButton(onClick = { onOpenComments(post) }) {
+                        Icon(
+                            imageVector = Icons.Default.ChatBubbleOutline,
+                            contentDescription = "Comments",
+                            tint = Slate700,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("${post.commentsCount}", color = Slate700, fontSize = 12.sp)
+                    }
+                }
             }
         }
     }

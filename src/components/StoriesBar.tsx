@@ -6,6 +6,7 @@ import {
   Film,
   ImagePlus,
   Loader2,
+  Music2,
   Pause,
   Play,
   Plus,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   formatFileSize,
+  hydrateMediaFromFirestoreToBlobUrl,
   isImageFile,
   isVideoFile,
   MAX_VIDEO_SIZE_BYTES,
@@ -31,6 +33,7 @@ import {
   VALIDATION,
 } from '../lib/validation';
 import type {
+  MusicSource,
   PublicProfile,
   Story,
   StoryGradient,
@@ -39,6 +42,7 @@ import type {
   StoryView,
 } from '../types';
 import { Avatar } from './Avatar';
+import { MusicPicker, type MusicSelection } from './MusicPicker';
 
 interface StoriesBarProps {
   currentUser: PublicProfile;
@@ -50,6 +54,10 @@ interface StoriesBarProps {
     mediaUrl: string;
     text: string;
     bgGradient: StoryGradient;
+    musicTitle?: string;
+    musicArtist?: string;
+    musicUrl?: string;
+    musicSource?: MusicSource;
   }) => Promise<void>;
   onDeleteStory: (storyId: string) => Promise<void>;
   onMarkStoryViewed: (storyId: string, reaction?: StoryReaction) => Promise<void>;
@@ -347,6 +355,7 @@ function CreateStoryModal({
   const [uploadProgress, setUploadProgress] = useState(0);
   const [publishing, setPublishing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [musicSelection, setMusicSelection] = useState<MusicSelection | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -413,6 +422,14 @@ function CreateStoryModal({
           mediaUrl: '',
           text: text.trim(),
           bgGradient,
+          ...(musicSelection?.musicUrl
+            ? {
+                musicTitle: musicSelection.musicTitle,
+                musicArtist: musicSelection.musicArtist,
+                musicUrl: musicSelection.musicUrl,
+                musicSource: musicSelection.musicSource,
+              }
+            : {}),
         });
         onClose();
       } catch (err) {
@@ -456,6 +473,14 @@ function CreateStoryModal({
         mediaUrl: finalUrl,
         text: text.trim(),
         bgGradient,
+        ...(musicSelection?.musicUrl
+          ? {
+              musicTitle: musicSelection.musicTitle,
+              musicArtist: musicSelection.musicArtist,
+              musicUrl: musicSelection.musicUrl,
+              musicSource: musicSelection.musicSource,
+            }
+          : {}),
       });
       onClose();
     } catch (err) {
@@ -668,6 +693,12 @@ function CreateStoryModal({
             </>
           )}
 
+          <MusicPicker
+            value={musicSelection}
+            disabled={publishing}
+            onChange={setMusicSelection}
+          />
+
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
               {error}
@@ -728,8 +759,12 @@ function StoryViewerModal({
   const [loadingViewers, setLoadingViewers] = useState(false);
   const [viewers, setViewers] = useState<StoryView[]>([]);
   const [videoError, setVideoError] = useState(false);
+  const [hydratedMusicUrl, setHydratedMusicUrl] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
+  const musicBlobRef = useRef<string | null>(null);
+  const attemptedMusicHydrationRef = useRef(false);
 
   const goNext = useCallback(() => {
     if (!group) {
@@ -770,6 +805,12 @@ function StoryViewerModal({
 
   // Reset transient state & mark seen when story changes
   useEffect(() => {
+    attemptedMusicHydrationRef.current = false;
+    if (musicBlobRef.current) {
+      URL.revokeObjectURL(musicBlobRef.current);
+      musicBlobRef.current = null;
+    }
+    setHydratedMusicUrl(null);
     if (!story) return;
     setProgress(0);
     setConfirmDelete(false);
@@ -780,6 +821,15 @@ function StoryViewerModal({
       void onMarkStoryViewed(story.id);
     }
   }, [story?.id, currentUser.uid, onMarkStoryViewed]);
+
+  useEffect(() => {
+    return () => {
+      if (musicBlobRef.current) {
+        URL.revokeObjectURL(musicBlobRef.current);
+        musicBlobRef.current = null;
+      }
+    };
+  }, []);
 
   // Auto-advance timer for photo & text stories (video advances via timeupdate/ended)
   useEffect(() => {
@@ -812,6 +862,18 @@ function StoryViewerModal({
       void vid.play().catch(() => undefined);
     }
   }, [paused, viewersOpen, confirmDelete, story]);
+
+  // Sync attached story music playback
+  useEffect(() => {
+    const audio = musicAudioRef.current;
+    if (!audio || !story?.musicUrl) return;
+    audio.muted = muted;
+    if (paused || viewersOpen || confirmDelete) {
+      if (!audio.paused) audio.pause();
+    } else {
+      void audio.play().catch(() => undefined);
+    }
+  }, [paused, viewersOpen, confirmDelete, muted, story?.id, story?.musicUrl, hydratedMusicUrl]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -945,7 +1007,7 @@ function StoryViewerModal({
             </button>
 
             <div className="flex items-center gap-1 shrink-0">
-              {story.mediaType === 'video' && (
+              {(story.mediaType === 'video' || Boolean(story.musicUrl)) && (
                 <button
                   type="button"
                   onClick={() => setMuted((m) => !m)}
@@ -1058,6 +1120,45 @@ function StoryViewerModal({
               onError={() => setVideoError(true)}
               className="w-full h-full object-contain"
             />
+          )}
+
+          {story.musicUrl && (
+            <audio
+              key={`${story.id}_music_${hydratedMusicUrl ? 'b' : 's'}`}
+              ref={musicAudioRef}
+              src={hydratedMusicUrl || story.musicUrl}
+              autoPlay
+              loop
+              muted={muted}
+              playsInline
+              onError={() => {
+                if (
+                  !attemptedMusicHydrationRef.current &&
+                  story.musicUrl?.startsWith('/api/media/')
+                ) {
+                  attemptedMusicHydrationRef.current = true;
+                  void hydrateMediaFromFirestoreToBlobUrl(story.musicUrl).then((blobUrl) => {
+                    if (blobUrl) {
+                      musicBlobRef.current = blobUrl;
+                      setHydratedMusicUrl(blobUrl);
+                    }
+                  });
+                }
+              }}
+              className="hidden"
+            />
+          )}
+
+          {story.musicUrl && (
+            <div className="pointer-events-none absolute top-24 left-4 right-4 z-20 flex justify-center">
+              <div className="inline-flex items-center gap-1.5 max-w-full px-3 py-1 rounded-full bg-black/60 backdrop-blur-xs border border-white/15 text-white text-[11px] font-semibold">
+                <Music2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                <span className="truncate">
+                  {story.musicTitle || 'Attached Music'}
+                  {story.musicArtist ? ` · ${story.musicArtist}` : ''}
+                </span>
+              </div>
+            </div>
           )}
 
           {story.mediaType !== 'text' && story.text && (

@@ -14,20 +14,23 @@ import {
 } from 'lucide-react';
 import { SHOWCASE_REELS } from '../data/showcaseContent';
 import { useViewportVideoController } from '../hooks/useViewportVideoController';
-import type { Post, PublicProfile } from '../types';
+import type { Post, PostReaction, PublicProfile } from '../types';
 import { Avatar } from './Avatar';
 import { MediaVideo } from './MediaVideo';
+import { ReactionControl } from './ReactionControl';
 
 interface ReelsViewProps {
   currentUser: PublicProfile;
   posts: Post[];
   profiles: PublicProfile[];
   followingIds: Set<string>;
+  postReactions?: Map<string, PostReaction>;
   likedPostIds: Set<string>;
   activeLiveCount?: number;
   onOpenComposeVideo: () => void;
   onOpenLive?: () => void;
   onToggleLike: (postId: string) => Promise<void>;
+  onToggleReaction?: (postId: string, emoji: PostReaction) => Promise<void>;
   onOpenComments: (postId: string, authorName: string) => void;
   onToggleFollow: (target: PublicProfile) => Promise<void>;
   onOpenChat: (target: PublicProfile) => void;
@@ -40,11 +43,13 @@ export function ReelsView({
   posts,
   profiles,
   followingIds,
+  postReactions,
   likedPostIds,
   activeLiveCount = 0,
   onOpenComposeVideo,
   onOpenLive,
   onToggleLike,
+  onToggleReaction,
   onOpenComments,
   onToggleFollow,
   onOpenChat,
@@ -127,7 +132,7 @@ export function ReelsView({
         className="h-full overflow-y-scroll snap-y snap-mandatory no-scrollbar"
       >
         {videoPosts.map((post) => {
-          const isLiked = likedPostIds.has(post.id);
+          const userReaction = postReactions?.get(post.id) ?? (likedPostIds.has(post.id) ? '❤️' : undefined);
           const isMine = post.authorUid === currentUser.uid;
           const authorProfile =
             profileMap.get(post.authorUid) || (isMine ? currentUser : undefined);
@@ -188,28 +193,24 @@ export function ReelsView({
                 </p>
                 <div className="flex items-center gap-1.5 text-xs text-white/75">
                   <Music2 className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Original Audio · {displayAuthorName}</span>
+                  <span className="truncate">
+                    {post.musicTitle
+                      ? `${post.musicTitle}${post.musicArtist ? ` · ${post.musicArtist}` : ''}`
+                      : `Original Audio · ${displayAuthorName}`}
+                  </span>
                 </div>
               </div>
 
               {/* Right Action Rail */}
               <div className="absolute bottom-5 right-3 z-10 flex flex-col items-center gap-3.5">
-                <button
-                  type="button"
-                  onClick={() => void onToggleLike(post.id)}
-                  className="flex flex-col items-center gap-1 text-white cursor-pointer min-w-[44px]"
-                >
-                  <div
-                    className={`w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-md ${
-                      isLiked ? 'bg-rose-500 text-white' : 'bg-black/45 text-white'
-                    }`}
-                  >
-                    <Heart className={`w-5 h-5 ${isLiked ? 'fill-current' : ''}`} />
-                  </div>
-                  <span className="text-[11px] font-semibold font-mono-num">
-                    {post.likesCount}
-                  </span>
-                </button>
+                <ReactionControl
+                  variant="dark"
+                  userReaction={userReaction}
+                  likesCount={post.likesCount}
+                  onReact={(emoji) =>
+                    onToggleReaction ? onToggleReaction(post.id, emoji) : onToggleLike(post.id)
+                  }
+                />
 
                 <button
                   type="button"

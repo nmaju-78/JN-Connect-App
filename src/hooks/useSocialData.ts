@@ -15,15 +15,17 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, handleFirestoreError, isFirestoreQuotaError, OperationType } from '../firebase';
 import { deleteUploadedMedia } from '../lib/media';
 import {
+  POST_REACTIONS,
   deriveAccountNumber,
   formatCurrency,
   getLiveEligibility,
   hashPhoneLookupKey,
   sanitizeHandle,
   validateAmount,
+  validateAudioUrl,
   validateCaption,
   validateHandle,
   validatePageName,
@@ -39,6 +41,7 @@ import type {
   LiveStream,
   LiveTopic,
   MediaType,
+  MusicSource,
   Page,
   PageCategory,
   PageFollow,
@@ -46,6 +49,7 @@ import type {
   Post,
   PostCategory,
   PostComment,
+  PostReaction,
   PublicProfile,
   Story,
   StoryGradient,
@@ -203,7 +207,8 @@ export function useSocialData(
   const [rawPosts, setRawPosts] = useState<Post[]>([]);
   const [rawProfiles, setRawProfiles] = useState<PublicProfile[]>([]);
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
-  const [likedPostIds, setLikedPostIds] = useState<Set<string>>(new Set());
+  const [postReactions, setPostReactions] = useState<Map<string, PostReaction>>(new Map());
+  const likedPostIds = useMemo(() => new Set(postReactions.keys()), [postReactions]);
   const [rawConversations, setRawConversations] = useState<Conversation[]>([]);
   const [rawLiveStreams, setRawLiveStreams] = useState<LiveStream[]>([]);
   const [rawPages, setRawPages] = useState<Page[]>([]);
@@ -216,8 +221,12 @@ export function useSocialData(
   const [transactionsLoaded, setTransactionsLoaded] = useState(false);
   const [blockedUsers, setBlockedUsers] = useState<BlockedUser[]>([]);
   const [loadingFeed, setLoadingFeed] = useState(true);
+  const [socialQuotaExceeded, setSocialQuotaExceeded] = useState(false);
   const [pendingPostIds, setPendingPostIds] = useState<Set<string>>(new Set());
   const demoResetLastTxRef = useRef<string | null>(null);
+  const checkedStoryViewsRef = useRef<Set<string>>(new Set());
+  const checkedLikesRef = useRef<Set<string>>(new Set());
+  const hasProfile = Boolean(profile);
 
   useEffect(() => {
     const timer = window.setInterval(() => setStoryNowMs(Date.now()), 60_000);
@@ -225,12 +234,15 @@ export function useSocialData(
   }, []);
 
   useEffect(() => {
-    if (!uid || !profile) {
+    checkedStoryViewsRef.current.clear();
+    checkedLikesRef.current.clear();
+
+    if (!uid || !hasProfile) {
       setRawPosts([]);
       setPendingPostIds(new Set());
       setRawProfiles([]);
       setFollowingIds(new Set());
-      setLikedPostIds(new Set());
+      setPostReactions(new Map());
       setRawConversations([]);
       setRawLiveStreams([]);
       setRawPages([]);
@@ -242,15 +254,31 @@ export function useSocialData(
       setTransactionsLoaded(false);
       setBlockedUsers([]);
       setLoadingFeed(false);
+      setSocialQuotaExceeded(false);
       demoResetLastTxRef.current = null;
       return;
     }
 
     setLoadingFeed(true);
     setTransactionsLoaded(false);
+    setSocialQuotaExceeded(false);
+
+    const reportSocialListenerError = (error: unknown, path: string) => {
+      setLoadingFeed(false);
+      if (isFirestoreQuotaError(error)) {
+        setSocialQuotaExceeded(true);
+        console.warn(`Firestore quota reached on ${path}:`, error);
+        return;
+      }
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (err) {
+        console.error(`Firestore listener error (${path}):`, err);
+      }
+    };
 
     const unsubPosts = onSnapshot(
-      query(collection(db, 'posts'), where('visibility', '==', 'public'), limit(60)),
+      query(collection(db, 'posts'), where('visibility', '==', 'public'), limit(30)),
       (snap) => {
         const rows = snap.docs.map((d) => ({ ...(d.data() as Post), id: d.id }));
         const pending = new Set(
@@ -261,22 +289,22 @@ export function useSocialData(
         setLoadingFeed(false);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'posts');
+        reportSocialListenerError(error, 'posts');
       }
     );
 
     const unsubProfiles = onSnapshot(
-      query(collection(db, 'publicProfiles'), where('isPublic', '==', true), limit(50)),
+      query(collection(db, 'publicProfiles'), where('isPublic', '==', true), limit(30)),
       (snap) => {
         setRawProfiles(snap.docs.map((d) => d.data() as PublicProfile));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'publicProfiles');
+        reportSocialListenerError(error, 'publicProfiles');
       }
     );
 
     const unsubFollows = onSnapshot(
-      query(collection(db, 'follows'), where('followerUid', '==', uid), limit(200)),
+      query(collection(db, 'follows'), where('followerUid', '==', uid), limit(100)),
       (snap) => {
         const set = new Set<string>();
         snap.docs.forEach((d) => {
@@ -286,46 +314,46 @@ export function useSocialData(
         setFollowingIds(set);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'follows');
+        reportSocialListenerError(error, 'follows');
       }
     );
 
     const unsubConversations = onSnapshot(
-      query(collection(db, 'conversations'), where('participantUids', 'array-contains', uid), limit(50)),
+      query(collection(db, 'conversations'), where('participantUids', 'array-contains', uid), limit(30)),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as Conversation);
         setRawConversations(sortByTimestampDesc(rows, 'updatedAt'));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'conversations');
+        reportSocialListenerError(error, 'conversations');
       }
     );
 
     const unsubTransactions = onSnapshot(
-      query(collection(db, 'walletTransactions'), where('participantUids', 'array-contains', uid), limit(100)),
+      query(collection(db, 'walletTransactions'), where('participantUids', 'array-contains', uid), limit(40)),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as WalletTransaction);
         setTransactions(sortByTimestampDesc(rows, 'createdAt'));
         setTransactionsLoaded(true);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'walletTransactions');
+        reportSocialListenerError(error, 'walletTransactions');
       }
     );
 
     const unsubBlocks = onSnapshot(
-      query(collection(db, 'blocks'), where('blockerUid', '==', uid), limit(100)),
+      query(collection(db, 'blocks'), where('blockerUid', '==', uid), limit(50)),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as BlockedUser);
         setBlockedUsers(sortByTimestampDesc(rows, 'createdAt'));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'blocks');
+        reportSocialListenerError(error, 'blocks');
       }
     );
 
     const unsubLiveStreams = onSnapshot(
-      query(collection(db, 'liveStreams'), where('status', 'in', ['live', 'ended']), limit(40)),
+      query(collection(db, 'liveStreams'), where('status', 'in', ['live', 'ended']), limit(25)),
       (snap) => {
         const rows = snap.docs
           .map((d) => ({ ...(d.data() as LiveStream), id: d.id }))
@@ -338,23 +366,23 @@ export function useSocialData(
         setRawLiveStreams(rows);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'liveStreams');
+        reportSocialListenerError(error, 'liveStreams');
       }
     );
 
     const unsubPages = onSnapshot(
-      query(collection(db, 'pages'), where('isPublic', '==', true), limit(60)),
+      query(collection(db, 'pages'), where('isPublic', '==', true), limit(30)),
       (snap) => {
         const rows = snap.docs.map((d) => ({ ...(d.data() as Page), id: d.id }));
         setRawPages(sortByTimestampDesc(rows, 'createdAt'));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'pages');
+        reportSocialListenerError(error, 'pages');
       }
     );
 
     const unsubPageFollows = onSnapshot(
-      query(collection(db, 'pageFollows'), where('followerUid', '==', uid), limit(200)),
+      query(collection(db, 'pageFollows'), where('followerUid', '==', uid), limit(100)),
       (snap) => {
         const set = new Set<string>();
         snap.docs.forEach((d) => {
@@ -364,12 +392,12 @@ export function useSocialData(
         setFollowingPageIds(set);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'pageFollows');
+        reportSocialListenerError(error, 'pageFollows');
       }
     );
 
     const unsubStories = onSnapshot(
-      query(collection(db, 'stories'), where('visibility', '==', 'public'), limit(100)),
+      query(collection(db, 'stories'), where('visibility', '==', 'public'), limit(40)),
       (snap) => {
         const rows = snap.docs.map((d) => ({ ...(d.data() as Story), id: d.id }));
         const pending = new Set(
@@ -379,7 +407,7 @@ export function useSocialData(
         setRawStories(sortByTimestampDesc(rows, 'createdAt'));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'stories');
+        reportSocialListenerError(error, 'stories');
       }
     );
 
@@ -395,7 +423,7 @@ export function useSocialData(
       unsubPageFollows();
       unsubStories();
     };
-  }, [uid, profile]);
+  }, [uid, hasProfile]);
 
   // Clear leftover demo/sandbox balances when the account has zero verified incoming deposits/transfers
   useEffect(() => {
@@ -472,16 +500,25 @@ export function useSocialData(
   const storySyncIds = useMemo(
     () =>
       stories
-        .slice(0, 60)
-        .filter((s) => !pendingStoryIds.has(s.id) && VALIDATION.ID_PATTERN.test(s.id))
+        .slice(0, 30)
+        .filter(
+          (s) =>
+            !pendingStoryIds.has(s.id) &&
+            !checkedStoryViewsRef.current.has(s.id) &&
+            VALIDATION.ID_PATTERN.test(s.id)
+        )
+        .slice(0, 20)
         .map((s) => s.id),
     [stories, pendingStoryIds]
   );
   const storySyncKey = storySyncIds.join(',');
 
   useEffect(() => {
-    if (!uid || !profile || storySyncIds.length === 0) {
-      if (!uid || !profile) setViewedStoryIds(new Set());
+    if (!uid || !hasProfile) {
+      setViewedStoryIds(new Set());
+      return;
+    }
+    if (storySyncIds.length === 0 || socialQuotaExceeded) {
       return;
     }
 
@@ -492,20 +529,25 @@ export function useSocialData(
           storySyncIds.map(async (storyId) => {
             try {
               const snap = await getDoc(doc(db, 'stories', storyId, 'views', uid));
+              checkedStoryViewsRef.current.add(storyId);
               return snap.exists() ? storyId : null;
-            } catch {
+            } catch (err) {
+              if (isFirestoreQuotaError(err)) {
+                setSocialQuotaExceeded(true);
+              }
               return null;
             }
           })
         );
         if (!cancelled) {
-          setViewedStoryIds((prev) => {
-            const next = new Set(results.filter((id): id is string => Boolean(id)));
-            prev.forEach((id) => {
-              if (pendingStoryIds.has(id)) next.add(id);
+          const found = results.filter((id): id is string => Boolean(id));
+          if (found.length > 0) {
+            setViewedStoryIds((prev) => {
+              const next = new Set(prev);
+              found.forEach((id) => next.add(id));
+              return next;
             });
-            return next;
-          });
+          }
         }
       } catch {
         // Non-blocking
@@ -517,38 +559,32 @@ export function useSocialData(
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uid, Boolean(profile), storySyncKey]);
+  }, [uid, hasProfile, storySyncKey, socialQuotaExceeded]);
 
   const likeSyncIds = useMemo(
     () =>
       posts
-        .slice(0, 40)
+        .slice(0, 30)
         .filter(
           (p) =>
             p.likesCount > 0 &&
             !pendingPostIds.has(p.id) &&
+            !checkedLikesRef.current.has(p.id) &&
             VALIDATION.ID_PATTERN.test(p.id)
         )
+        .slice(0, 20)
         .map((p) => p.id),
     [posts, pendingPostIds]
   );
   const likeSyncKey = likeSyncIds.join(',');
 
-  // Hydrate per-post like status for current user
+  // Hydrate per-post reaction status once per discovered post for current user
   useEffect(() => {
-    if (!uid || !profile) {
-      setLikedPostIds(new Set());
+    if (!uid || !hasProfile) {
+      setPostReactions(new Map());
       return;
     }
-
-    if (likeSyncIds.length === 0) {
-      setLikedPostIds((prev) => {
-        const preserved = new Set<string>();
-        prev.forEach((id) => {
-          if (pendingPostIds.has(id)) preserved.add(id);
-        });
-        return preserved;
-      });
+    if (likeSyncIds.length === 0 || socialQuotaExceeded) {
       return;
     }
 
@@ -559,14 +595,25 @@ export function useSocialData(
           likeSyncIds.map(async (postId) => {
             try {
               const snap = await getDoc(doc(db, 'posts', postId, 'likes', uid));
-              return snap.exists() ? postId : null;
+              checkedLikesRef.current.add(postId);
+              if (!snap.exists()) return null;
+              const rawReaction = (snap.data() as { reaction?: string } | undefined)?.reaction;
+              const reaction: PostReaction = POST_REACTIONS.includes(rawReaction as PostReaction)
+                ? (rawReaction as PostReaction)
+                : '❤️';
+              return { postId, reaction };
             } catch (err) {
+              if (isFirestoreQuotaError(err)) {
+                setSocialQuotaExceeded(true);
+                return null;
+              }
               const code = (err as { code?: string } | null)?.code || '';
               if (
                 code === 'permission-denied' ||
                 code === 'not-found' ||
                 code === 'unavailable'
               ) {
+                checkedLikesRef.current.add(postId);
                 return null;
               }
               throw err;
@@ -574,17 +621,24 @@ export function useSocialData(
           })
         );
         if (!cancelled) {
-          const next = new Set(results.filter((id): id is string => Boolean(id)));
-          setLikedPostIds((prev) => {
-            prev.forEach((id) => {
-              if (pendingPostIds.has(id)) next.add(id);
+          const found = results.filter(
+            (item): item is { postId: string; reaction: PostReaction } => Boolean(item)
+          );
+          if (found.length > 0) {
+            setPostReactions((prev) => {
+              const next = new Map(prev);
+              found.forEach(({ postId, reaction }) => next.set(postId, reaction));
+              return next;
             });
-            return next;
-          });
+          }
         }
       } catch (error) {
         if (!cancelled) {
-          handleFirestoreError(error, OperationType.GET, 'posts/likes');
+          if (isFirestoreQuotaError(error)) {
+            setSocialQuotaExceeded(true);
+            return;
+          }
+          console.warn('Unable to sync post likes:', error);
         }
       }
     };
@@ -594,7 +648,7 @@ export function useSocialData(
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uid, Boolean(profile), likeSyncKey]);
+  }, [uid, hasProfile, likeSyncKey, socialQuotaExceeded]);
 
   const publishPost = useCallback(
     async (input: {
@@ -603,12 +657,22 @@ export function useSocialData(
       mediaUrl: string;
       category: PostCategory;
       page?: Page | null;
+      musicTitle?: string;
+      musicArtist?: string;
+      musicUrl?: string;
+      musicSource?: MusicSource;
     }) => {
       if (!uid || !profile) throw new Error('Complete your profile first.');
       const capErr = validateCaption(input.caption, input.mediaType);
       if (capErr) throw new Error(capErr);
       if (input.page && input.page.ownerUid !== uid) {
         throw new Error('Only the owner of this Page can publish posts on it.');
+      }
+
+      const cleanMusicUrl = (input.musicUrl || '').trim();
+      if (input.mediaType === 'photo' && cleanMusicUrl) {
+        const audioErr = validateAudioUrl(cleanMusicUrl);
+        if (audioErr) throw new Error(audioErr);
       }
 
       const postRef = doc(collection(db, 'posts'));
@@ -628,10 +692,22 @@ export function useSocialData(
         caption: input.caption.trim().slice(0, VALIDATION.CAPTION_MAX),
         category: input.category,
         likesCount: 0,
+        reactionCounts: {},
         commentsCount: 0,
         createdAt: now,
         updatedAt: now,
       };
+
+      if (input.mediaType === 'photo' && cleanMusicUrl) {
+        postPayload.musicTitle = (input.musicTitle || 'Attached Music')
+          .trim()
+          .slice(0, VALIDATION.MUSIC_TITLE_MAX);
+        postPayload.musicArtist = (input.musicArtist || '')
+          .trim()
+          .slice(0, VALIDATION.MUSIC_ARTIST_MAX);
+        postPayload.musicUrl = cleanMusicUrl.slice(0, VALIDATION.MEDIA_URL_MAX);
+        postPayload.musicSource = input.musicSource || 'online';
+      }
 
       if (input.page) {
         const pageMeta = normalizeProfileFields({
@@ -672,6 +748,7 @@ export function useSocialData(
       try {
         const localPost = posts.find((p) => p.id === postId);
         let mediaUrl = localPost?.mediaUrl || '';
+        let musicUrl = localPost?.musicUrl || '';
         let authorUid = localPost?.authorUid || '';
         let pageId = localPost?.pageId || '';
         if (!localPost) {
@@ -679,6 +756,7 @@ export function useSocialData(
           if (snap.exists()) {
             const data = snap.data() as Partial<Post>;
             mediaUrl = data.mediaUrl || '';
+            musicUrl = data.musicUrl || '';
             authorUid = data.authorUid || '';
             pageId = data.pageId || '';
           }
@@ -686,7 +764,10 @@ export function useSocialData(
         if (authorUid && authorUid !== uid) return;
 
         if (mediaUrl.startsWith('/api/media/')) {
-          await deleteUploadedMedia(mediaUrl, postId);
+          await deleteUploadedMedia(mediaUrl, postId, 'post');
+        }
+        if (musicUrl.startsWith('/api/media/')) {
+          await deleteUploadedMedia(musicUrl, postId, 'post');
         }
 
         const batch = writeBatch(db);
@@ -717,52 +798,125 @@ export function useSocialData(
     [uid, posts, profile]
   );
 
-  const toggleLike = useCallback(
-    async (postId: string) => {
+  const toggleReaction = useCallback(
+    async (postId: string, emoji: PostReaction = '❤️') => {
       if (!uid) return;
-      const alreadyLiked = likedPostIds.has(postId);
-      const likeRef = doc(db, 'posts', postId, 'likes', uid);
-      const postRef = doc(db, 'posts', postId);
-      const batch = writeBatch(db);
+      const targetEmoji: PostReaction = POST_REACTIONS.includes(emoji) ? emoji : '❤️';
+      const prevReaction = postReactions.get(postId);
+      const removingOptimistic = prevReaction === targetEmoji;
 
-      if (alreadyLiked) {
-        batch.delete(likeRef);
-        batch.update(postRef, {
-          likesCount: increment(-1),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(likeRef, {
-          uid,
-          postId,
-          createdAt: serverTimestamp(),
-        });
-        batch.update(postRef, {
-          likesCount: increment(1),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      setLikedPostIds((prev) => {
-        const next = new Set(prev);
-        if (alreadyLiked) next.delete(postId);
-        else next.add(postId);
+      const prevPostsSnapshot = rawPosts;
+      setPostReactions((prev) => {
+        const next = new Map(prev);
+        if (removingOptimistic) next.delete(postId);
+        else next.set(postId, targetEmoji);
         return next;
       });
+      setRawPosts((prev) =>
+        prev.map((p) => {
+          if (p.id !== postId) return p;
+          const counts: Partial<Record<PostReaction, number>> = { ...(p.reactionCounts || {}) };
+          let nextLikes = p.likesCount;
+          if (removingOptimistic) {
+            nextLikes = Math.max(0, nextLikes - 1);
+            const cur = counts[targetEmoji] || 0;
+            if (cur <= 1) delete counts[targetEmoji];
+            else counts[targetEmoji] = cur - 1;
+          } else if (prevReaction) {
+            const oldCount = counts[prevReaction] || 0;
+            if (oldCount <= 1) delete counts[prevReaction];
+            else counts[prevReaction] = oldCount - 1;
+            counts[targetEmoji] = (counts[targetEmoji] || 0) + 1;
+          } else {
+            nextLikes += 1;
+            counts[targetEmoji] = (counts[targetEmoji] || 0) + 1;
+          }
+          return { ...p, likesCount: nextLikes, reactionCounts: counts };
+        })
+      );
+
+      const likeRef = doc(db, 'posts', postId, 'likes', uid);
+      const postRef = doc(db, 'posts', postId);
 
       try {
+        const [likeSnap, postSnap] = await Promise.all([getDoc(likeRef), getDoc(postRef)]);
+        if (!postSnap.exists()) {
+          throw new Error('Post no longer exists.');
+        }
+        const postData = postSnap.data() as Partial<Post>;
+        const existingLikes = Math.max(0, Math.floor(postData.likesCount || 0));
+        const counts: Partial<Record<PostReaction, number>> = {};
+        if (postData.reactionCounts) {
+          for (const key of POST_REACTIONS) {
+            const val = postData.reactionCounts[key];
+            if (typeof val === 'number' && val > 0) {
+              counts[key] = Math.floor(val);
+            }
+          }
+        }
+
+        const existingReactionRaw = likeSnap.exists()
+          ? (likeSnap.data() as { reaction?: string } | undefined)?.reaction
+          : undefined;
+        const existingReaction: PostReaction | undefined = likeSnap.exists()
+          ? POST_REACTIONS.includes(existingReactionRaw as PostReaction)
+            ? (existingReactionRaw as PostReaction)
+            : '❤️'
+          : undefined;
+
+        const batch = writeBatch(db);
+        let nextLikes = existingLikes;
+
+        if (existingReaction === targetEmoji) {
+          batch.delete(likeRef);
+          nextLikes = Math.max(0, existingLikes - 1);
+          const cur = counts[targetEmoji] || 0;
+          if (cur <= 1) delete counts[targetEmoji];
+          else counts[targetEmoji] = cur - 1;
+        } else if (existingReaction) {
+          batch.update(likeRef, { reaction: targetEmoji });
+          const oldCount = counts[existingReaction] || 0;
+          if (oldCount <= 1) delete counts[existingReaction];
+          else counts[existingReaction] = oldCount - 1;
+          counts[targetEmoji] = (counts[targetEmoji] || 0) + 1;
+        } else {
+          batch.set(likeRef, {
+            uid,
+            postId,
+            reaction: targetEmoji,
+            createdAt: serverTimestamp(),
+          });
+          nextLikes = existingLikes + 1;
+          counts[targetEmoji] = (counts[targetEmoji] || 0) + 1;
+        }
+
+        batch.update(postRef, {
+          likesCount: nextLikes,
+          reactionCounts: counts,
+          updatedAt: serverTimestamp(),
+        });
+
         await batch.commit();
+        checkedLikesRef.current.add(postId);
       } catch (error) {
-        setLikedPostIds((prev) => {
-          const next = new Set(prev);
-          if (alreadyLiked) next.add(postId);
+        setPostReactions((prev) => {
+          const next = new Map(prev);
+          if (prevReaction) next.set(postId, prevReaction);
           else next.delete(postId);
           return next;
         });
+        setRawPosts(prevPostsSnapshot);
         handleFirestoreError(error, OperationType.WRITE, `posts/${postId}/likes/${uid}`);
       }
     },
-    [uid, likedPostIds]
+    [uid, postReactions, rawPosts]
+  );
+
+  const toggleLike = useCallback(
+    async (postId: string) => {
+      await toggleReaction(postId, postReactions.get(postId) || '❤️');
+    },
+    [toggleReaction, postReactions]
   );
 
   const addComment = useCallback(
@@ -1701,7 +1855,12 @@ export function useSocialData(
   const startLiveStream = useCallback(
     async (input: { title: string; topic: LiveTopic }): Promise<string> => {
       if (!uid || !profile) throw new Error('Complete your profile first.');
-      const eligibility = getLiveEligibility(profile.followersCount, profile.createdAt);
+      const eligibility = getLiveEligibility(
+        profile.followersCount,
+        profile.createdAt,
+        auth.currentUser?.email,
+        auth.currentUser?.emailVerified
+      );
       if (!eligibility.isEligible) {
         throw new Error(
           `Going Live requires at least ${VALIDATION.LIVE_MIN_FOLLOWERS.toLocaleString()} followers/friends or an account at least ${VALIDATION.LIVE_MIN_ACCOUNT_MONTHS} months (${VALIDATION.LIVE_MIN_ACCOUNT_DAYS} days) old.`
@@ -2074,10 +2233,15 @@ export function useSocialData(
       mediaUrl: string;
       text: string;
       bgGradient: StoryGradient;
+      musicTitle?: string;
+      musicArtist?: string;
+      musicUrl?: string;
+      musicSource?: MusicSource;
     }): Promise<void> => {
       if (!uid || !profile) throw new Error('Complete your profile first.');
       const cleanText = input.text.trim().slice(0, VALIDATION.STORY_TEXT_MAX);
       const cleanMediaUrl = input.mediaUrl.trim().slice(0, VALIDATION.MEDIA_URL_MAX);
+      const cleanMusicUrl = (input.musicUrl || '').trim();
 
       if (input.mediaType === 'text' && !cleanText) {
         throw new Error('Write a message for your text story.');
@@ -2085,14 +2249,17 @@ export function useSocialData(
       if ((input.mediaType === 'photo' || input.mediaType === 'video') && !cleanMediaUrl) {
         throw new Error('Select a photo or video to share to your story.');
       }
+      if (cleanMusicUrl) {
+        const audioErr = validateAudioUrl(cleanMusicUrl);
+        if (audioErr) throw new Error(audioErr);
+      }
 
       const storyRef = doc(collection(db, 'stories'));
       const now = serverTimestamp();
       const expiresAt = Timestamp.fromMillis(Date.now() + VALIDATION.STORY_DURATION_MS);
       const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
 
-      const batch = writeBatch(db);
-      batch.set(storyRef, {
+      const storyPayload: Record<string, unknown> = {
         id: storyRef.id,
         authorUid: uid,
         authorName: safeName,
@@ -2106,7 +2273,21 @@ export function useSocialData(
         viewsCount: 0,
         expiresAt,
         createdAt: now,
-      });
+      };
+
+      if (cleanMusicUrl) {
+        storyPayload.musicTitle = (input.musicTitle || 'Attached Music')
+          .trim()
+          .slice(0, VALIDATION.MUSIC_TITLE_MAX);
+        storyPayload.musicArtist = (input.musicArtist || '')
+          .trim()
+          .slice(0, VALIDATION.MUSIC_ARTIST_MAX);
+        storyPayload.musicUrl = cleanMusicUrl.slice(0, VALIDATION.MEDIA_URL_MAX);
+        storyPayload.musicSource = input.musicSource || 'online';
+      }
+
+      const batch = writeBatch(db);
+      batch.set(storyRef, storyPayload);
 
       try {
         await batch.commit();
@@ -2123,12 +2304,14 @@ export function useSocialData(
       try {
         const localStory = rawStories.find((s) => s.id === storyId);
         let mediaUrl = localStory?.mediaUrl || '';
+        let musicUrl = localStory?.musicUrl || '';
         let authorUid = localStory?.authorUid || '';
         if (!localStory) {
           const snap = await getDoc(doc(db, 'stories', storyId));
           if (snap.exists()) {
             const data = snap.data() as Partial<Story>;
             mediaUrl = data.mediaUrl || '';
+            musicUrl = data.musicUrl || '';
             authorUid = data.authorUid || '';
           }
         }
@@ -2136,6 +2319,9 @@ export function useSocialData(
 
         if (mediaUrl.startsWith('/api/media/')) {
           await deleteUploadedMedia(mediaUrl, storyId, 'story');
+        }
+        if (musicUrl.startsWith('/api/media/')) {
+          await deleteUploadedMedia(musicUrl, storyId, 'story');
         }
 
         await deleteDoc(doc(db, 'stories', storyId));
@@ -2250,6 +2436,7 @@ export function useSocialData(
     posts,
     profiles,
     followingIds,
+    postReactions,
     likedPostIds,
     conversations,
     liveStreams,
@@ -2260,8 +2447,10 @@ export function useSocialData(
     transactions,
     blockedUsers,
     loadingFeed,
+    socialQuotaExceeded,
     publishPost,
     deletePost,
+    toggleReaction,
     toggleLike,
     addComment,
     toggleFollow,
@@ -2312,7 +2501,7 @@ export function usePostComments(postId: string | null) {
     setError(null);
     const path = `posts/${postId}/comments`;
     const unsub = onSnapshot(
-      query(collection(db, 'posts', postId, 'comments'), where('postId', '==', postId), limit(60)),
+      query(collection(db, 'posts', postId, 'comments'), where('postId', '==', postId), limit(40)),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as PostComment);
         setComments(sortByTimestampAsc(rows));
@@ -2321,7 +2510,11 @@ export function usePostComments(postId: string | null) {
       },
       (err) => {
         console.error('Failed to load post comments:', path, err);
-        setError('Unable to load comments right now.');
+        setError(
+          isFirestoreQuotaError(err)
+            ? 'Database daily read limit reached. Try again after quota resets.'
+            : 'Unable to load comments right now.'
+        );
         setLoading(false);
       }
     );
@@ -2349,7 +2542,7 @@ export function useConversationMessages(conversationId: string | null, currentUi
       query(
         collection(db, 'conversations', conversationId, 'messages'),
         where('participantUids', 'array-contains', currentUid),
-        limit(100)
+        limit(50)
       ),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as DirectMessage);
@@ -2359,7 +2552,11 @@ export function useConversationMessages(conversationId: string | null, currentUi
       },
       (err) => {
         console.error('Failed to load conversation messages:', path, err);
-        setError('Unable to load messages for this chat right now.');
+        setError(
+          isFirestoreQuotaError(err)
+            ? 'Database daily read limit reached. Try again after quota resets.'
+            : 'Unable to load messages for this chat right now.'
+        );
         setLoading(false);
       }
     );
@@ -2384,7 +2581,7 @@ export function useLiveComments(streamId: string | null) {
       query(
         collection(db, 'liveStreams', streamId, 'comments'),
         where('streamId', '==', streamId),
-        limit(100)
+        limit(40)
       ),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as LiveComment);
@@ -2392,7 +2589,8 @@ export function useLiveComments(streamId: string | null) {
         setLoading(false);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+        setLoading(false);
+        console.warn('Unable to load live comments:', path, error);
       }
     );
     return unsub;

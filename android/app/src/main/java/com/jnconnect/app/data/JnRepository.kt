@@ -30,6 +30,7 @@ import com.jnconnect.app.model.Conversation
 import com.jnconnect.app.model.DirectMessage
 import com.jnconnect.app.model.LiveComment
 import com.jnconnect.app.model.LiveStream
+import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
@@ -38,6 +39,7 @@ import com.jnconnect.app.model.PostComment
 import com.jnconnect.app.model.PrivacyLevel
 import com.jnconnect.app.model.ProviderStatus
 import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.model.RememberedAccount
 import com.jnconnect.app.model.Story
 import com.jnconnect.app.model.StoryView
 import com.jnconnect.app.model.UserAccount
@@ -46,6 +48,7 @@ import com.jnconnect.app.model.Wallet
 import com.jnconnect.app.model.WalletTransaction
 import com.jnconnect.app.util.ScryptPin
 import com.jnconnect.app.util.Validation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
@@ -54,6 +57,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -532,23 +536,91 @@ class JnRepository(
         awaitClose { reg.remove() }
     }
 
-    suspend fun hasLikedPost(postId: String, uid: String): Boolean {
+    suspend fun getPostReaction(postId: String, uid: String): String? {
         val snap = db.collection("posts").document(postId).collection("likes").document(uid).get().await()
-        return snap.exists()
+        if (!snap.exists()) return null
+        val emoji = snap.getString("reaction").orEmpty()
+        return if (emoji in Validation.POST_REACTIONS) emoji else "❤️"
     }
 
-    suspend fun toggleLike(post: Post, uid: String, currentlyLiked: Boolean) {
+    suspend fun toggleReaction(post: Post, uid: String, targetEmoji: String = "❤️") {
+        val safeEmoji = if (targetEmoji in Validation.POST_REACTIONS) targetEmoji else "❤️"
         val postRef = db.collection("posts").document(post.id)
         val likeRef = postRef.collection("likes").document(uid)
-        val batch = db.batch()
-        if (currentlyLiked) {
-            batch.delete(likeRef)
-            batch.update(postRef, mapOf("likesCount" to FieldValue.increment(-1), "updatedAt" to FieldValue.serverTimestamp()))
-        } else {
-            batch.set(likeRef, mapOf("uid" to uid, "postId" to post.id, "createdAt" to FieldValue.serverTimestamp()))
-            batch.update(postRef, mapOf("likesCount" to FieldValue.increment(1), "updatedAt" to FieldValue.serverTimestamp()))
-        }
-        batch.commit().await()
+
+        db.runTransaction { tx ->
+            val postSnap = tx.get(postRef)
+            if (!postSnap.exists()) return@runTransaction
+            val likeSnap = tx.get(likeRef)
+            val currentLikes = (postSnap.getLong("likesCount") ?: 0L).coerceAtLeast(0L)
+            val counts = mutableMapOf<String, Long>()
+            val existingCounts = postSnap.get("reactionCounts") as? Map<*, *>
+            existingCounts?.forEach { (k, v) ->
+                val key = k as? String ?: return@forEach
+                val num = (v as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                if (key in Validation.POST_REACTIONS && num > 0L) {
+                    counts[key] = num
+                }
+            }
+
+            val prevEmoji = if (likeSnap.exists()) {
+                val r = likeSnap.getString("reaction").orEmpty()
+                if (r in Validation.POST_REACTIONS) r else "❤️"
+            } else {
+                null
+            }
+
+            val now = FieldValue.serverTimestamp()
+            when {
+                prevEmoji == null -> {
+                    tx.set(
+                        likeRef,
+                        mapOf(
+                            "uid" to uid,
+                            "postId" to post.id,
+                            "reaction" to safeEmoji,
+                            "createdAt" to now
+                        )
+                    )
+                    counts[safeEmoji] = (counts[safeEmoji] ?: 0L) + 1L
+                    tx.update(
+                        postRef,
+                        mapOf(
+                            "likesCount" to (currentLikes + 1L),
+                            "reactionCounts" to counts,
+                            "updatedAt" to now
+                        )
+                    )
+                }
+                prevEmoji == safeEmoji -> {
+                    tx.delete(likeRef)
+                    val dec = (counts[prevEmoji] ?: 1L) - 1L
+                    if (dec > 0L) counts[prevEmoji] = dec else counts.remove(prevEmoji)
+                    tx.update(
+                        postRef,
+                        mapOf(
+                            "likesCount" to (currentLikes - 1L).coerceAtLeast(0L),
+                            "reactionCounts" to counts,
+                            "updatedAt" to now
+                        )
+                    )
+                }
+                else -> {
+                    tx.update(likeRef, "reaction", safeEmoji)
+                    val dec = (counts[prevEmoji] ?: 1L) - 1L
+                    if (dec > 0L) counts[prevEmoji] = dec else counts.remove(prevEmoji)
+                    counts[safeEmoji] = (counts[safeEmoji] ?: 0L) + 1L
+                    tx.update(
+                        postRef,
+                        mapOf(
+                            "likesCount" to currentLikes,
+                            "reactionCounts" to counts,
+                            "updatedAt" to now
+                        )
+                    )
+                }
+            }
+        }.await()
     }
 
     suspend fun addComment(post: Post, me: PublicProfile, rawText: String) {
@@ -579,6 +651,54 @@ class JnRepository(
         batch.commit().await()
     }
 
+    private suspend fun resolveMusicAttachment(
+        context: Context,
+        user: FirebaseUser,
+        tokenProvider: suspend (Boolean) -> String,
+        musicUri: Uri?,
+        musicTitleRaw: String,
+        musicArtistRaw: String,
+        musicUrlRaw: String,
+        musicSourceRaw: String,
+        onProgress: (Float) -> Unit
+    ): Map<String, String> {
+        val title = musicTitleRaw.trim().take(100)
+        val artist = musicArtistRaw.trim().take(80)
+        if (musicUri != null) {
+            val uploadedAudioUrl = uploadMediaWithFirestoreFallback(
+                context = context,
+                user = user,
+                tokenProvider = tokenProvider,
+                uri = musicUri,
+                mediaKind = "audio",
+                onProgress = onProgress
+            )
+            return mapOf(
+                "musicTitle" to title.ifBlank { "Custom Audio" },
+                "musicArtist" to artist.ifBlank { "Uploaded Audio" },
+                "musicUrl" to uploadedAudioUrl,
+                "musicSource" to "file"
+            )
+        }
+        val cleanUrl = musicUrlRaw.trim().take(500)
+        if (cleanUrl.isBlank()) {
+            return emptyMap()
+        }
+        val validSource = when (musicSourceRaw) {
+            "library", "file", "online" -> musicSourceRaw
+            else -> if (cleanUrl.startsWith("/api/music/")) "library" else "online"
+        }
+        if (validSource == "online") {
+            Validation.validateAudioUrl(cleanUrl)?.let { throw IllegalArgumentException(it) }
+        }
+        return mapOf(
+            "musicTitle" to title.ifBlank { "Background Music" },
+            "musicArtist" to artist.ifBlank { "Online Track" },
+            "musicUrl" to cleanUrl,
+            "musicSource" to validSource
+        )
+    }
+
     suspend fun publishPost(
         context: Context,
         me: PublicProfile,
@@ -587,7 +707,12 @@ class JnRepository(
         mediaUri: Uri?,
         category: String,
         onProgress: (Float) -> Unit,
-        targetPage: Page? = null
+        targetPage: Page? = null,
+        musicUri: Uri? = null,
+        musicTitle: String = "",
+        musicArtist: String = "",
+        musicUrl: String = "",
+        musicSource: String = ""
     ) {
         val caption = captionRaw.trim().take(Validation.CAPTION_MAX)
         if (mediaType == "text" && caption.isBlank()) {
@@ -603,21 +728,43 @@ class JnRepository(
                 ?: throw IllegalStateException("Unable to authenticate upload. Please sign in again.")
         }
 
+        val hasMusic = mediaType == "photo" && (musicUri != null || musicUrl.isNotBlank())
         val finalMediaUrl = when {
             mediaType == "text" || mediaUri == null -> ""
             mediaType == "photo" -> {
-                onProgress(0.25f)
+                onProgress(0.2f)
                 val compressed = runCatching {
                     api.compressImageUriToDataUrl(context, mediaUri, 1080, 420_000)
                 }.getOrNull()
                 if (!compressed.isNullOrBlank()) {
-                    onProgress(1f)
+                    if (!hasMusic) onProgress(1f) else onProgress(0.45f)
                     compressed
                 } else {
-                    uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
+                    uploadMediaWithFirestoreFallback(
+                        context, user, tokenProvider, mediaUri, mediaKind = "photo"
+                    ) { p -> onProgress(if (hasMusic) p * 0.5f else p) }
                 }
             }
-            else -> uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
+            else -> uploadMediaWithFirestoreFallback(
+                context, user, tokenProvider, mediaUri, mediaKind = "video", onProgress = onProgress
+            )
+        }
+
+        val musicFields = if (hasMusic) {
+            resolveMusicAttachment(
+                context = context,
+                user = user,
+                tokenProvider = tokenProvider,
+                musicUri = musicUri,
+                musicTitleRaw = musicTitle,
+                musicArtistRaw = musicArtist,
+                musicUrlRaw = musicUrl,
+                musicSourceRaw = musicSource
+            ) { audioProgress ->
+                onProgress((0.5f + audioProgress * 0.5f).coerceIn(0.5f, 1f))
+            }
+        } else {
+            emptyMap()
         }
 
         val postId = "p_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
@@ -636,10 +783,12 @@ class JnRepository(
             "caption" to caption,
             "category" to category,
             "likesCount" to 0L,
+            "reactionCounts" to emptyMap<String, Long>(),
             "commentsCount" to 0L,
             "createdAt" to now,
             "updatedAt" to now
         )
+        postData.putAll(musicFields)
         if (targetPage != null) {
             val safePageName = targetPage.name.trim().let { if (it.length >= 2) it.take(60) else "JN Page" }
             val safePageHandle = Validation.sanitizeHandle(targetPage.handle.ifBlank { "page" })
@@ -668,30 +817,49 @@ class JnRepository(
         user: FirebaseUser,
         tokenProvider: suspend (Boolean) -> String,
         uri: Uri,
-        isVideo: Boolean,
+        isVideo: Boolean = true,
+        mediaKind: String = if (isVideo) "video" else "photo",
         onProgress: (Float) -> Unit
     ): String {
         return try {
-            api.uploadMediaChunked(context, tokenProvider, uri, isVideo = isVideo, onProgress = onProgress)
-        } catch (_: BackendUnavailableException) {
-            uploadMediaDirectToFirestore(context, user.uid, uri, isVideo, onProgress)
+            api.uploadMediaChunked(
+                context = context,
+                getIdToken = tokenProvider,
+                uri = uri,
+                isVideo = mediaKind == "video",
+                mediaKind = mediaKind,
+                onProgress = onProgress
+            )
+        } catch (err: Exception) {
+            if (err is CancellationException) throw err
+            // Fall back to direct permanent Firestore chunk storage for files up to 50 MB
+            // whenever the HTTP upload route cannot initialize or is unavailable.
+            uploadMediaDirectToFirestore(context, user.uid, uri, mediaKind, onProgress)
         }
     }
 
     /**
-     * Direct Firestore chunked upload (up to 50 MB / 120 chunks) used when the HTTP
-     * server upload route is not yet deployed, matching server.ts mediaFiles schema.
+     * Direct Firestore chunked upload (up to 50 MB / 210 chunks, 25 MB for audio) used when the HTTP
+     * server upload route is unavailable or fails initialization, matching server.ts mediaFiles schema.
      */
     private suspend fun uploadMediaDirectToFirestore(
         context: Context,
         ownerUid: String,
         uri: Uri,
-        isVideo: Boolean,
+        mediaKind: String,
         onProgress: (Float) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val cr = context.contentResolver
-        val defaultExt = if (isVideo) "mp4" else "jpg"
-        val defaultMime = if (isVideo) "video/mp4" else "image/jpeg"
+        val defaultExt = when (mediaKind) {
+            "audio" -> "m4a"
+            "photo" -> "jpg"
+            else -> "mp4"
+        }
+        val defaultMime = when (mediaKind) {
+            "audio" -> "audio/mp4"
+            "photo" -> "image/jpeg"
+            else -> "video/mp4"
+        }
         val rawMime = cr.getType(uri)?.trim().orEmpty()
         val mimeType = (if (rawMime.length in 3..64) rawMime else defaultMime).take(64)
 
@@ -714,18 +882,19 @@ class JnRepository(
             throw IllegalStateException("Selected media file appears empty or unreadable.")
         }
 
-        val maxDirectBytes = 50L * 1024L * 1024L
+        val maxDirectBytes = if (mediaKind == "audio") Validation.MUSIC_MAX_BYTES else 50L * 1024L * 1024L
         if (fileSize > maxDirectBytes) {
             val sizeMb = ((fileSize * 10.0) / (1024.0 * 1024.0)).toInt() / 10.0
+            val limitLabel = if (mediaKind == "audio") "25 MB" else "50 MB"
             throw IllegalStateException(
-                "This file is $sizeMb MB. Choose a clip under 50 MB, or tap Share / Deploy App in Google AI Studio for 100 MB server transcoding."
+                "This file is $sizeMb MB. Choose a file under $limitLabel."
             )
         }
 
         val rawExt = displayName.substringAfterLast('.', "").lowercase(Locale.US)
             .replace(Regex("[^a-z0-9]"), "")
         val safeExt = when {
-            rawExt in setOf("mp4", "mov", "webm", "m4v", "3gp", "mkv", "jpg", "jpeg", "png", "webp") ->
+            rawExt in setOf("mp4", "mov", "webm", "m4v", "3gp", "mkv", "jpg", "jpeg", "png", "webp", "mp3", "m4a", "aac", "wav", "ogg", "flac", "opus") ->
                 if (rawExt == "jpeg") "jpg" else rawExt
             else -> defaultExt
         }
@@ -735,8 +904,8 @@ class JnRepository(
         val fileId = MediaCacheHydrator.filenameToFileId(filename)
         val chunkSize = 512 * 1024 // 512 KB <= 600 KB Firestore rule cap
         val chunkCount = ceil(fileSize.toDouble() / chunkSize.toDouble()).toInt().coerceAtLeast(1)
-        if (chunkCount > 120) {
-            throw IllegalStateException("File requires too many chunks for direct storage. Pick a smaller video under 50 MB.")
+        if (chunkCount > 210) {
+            throw IllegalStateException("File requires too many chunks for direct storage. Pick a smaller file.")
         }
 
         val mediaDocRef = db.collection("mediaFiles").document(fileId)
@@ -778,8 +947,8 @@ class JnRepository(
                     }
                     if (offset <= 0) break
 
-                    if (chunkIndex >= 120) {
-                        throw IllegalStateException("File requires too many chunks for direct storage. Pick a smaller video under 50 MB.")
+                    if (chunkIndex >= 210) {
+                        throw IllegalStateException("File requires too many chunks for direct storage.")
                     }
 
                     val slice = if (offset == buffer.size) buffer else buffer.copyOf(offset)
@@ -829,7 +998,7 @@ class JnRepository(
             val docRef = db.collection("mediaFiles").document(fileId)
             val snap = docRef.get().await()
             if (!snap.exists() || snap.getString("ownerUid") != uid) return
-            val chunkCount = (snap.getLong("chunkCount") ?: 0L).toInt().coerceIn(0, 120)
+            val chunkCount = (snap.getLong("chunkCount") ?: 0L).toInt().coerceIn(0, 210)
             for (idx in 0 until chunkCount) {
                 runCatching { docRef.collection("chunks").document(idx.toString()).delete().await() }
             }
@@ -839,12 +1008,20 @@ class JnRepository(
 
     suspend fun deletePost(post: Post, uid: String) {
         if (post.authorUid != uid) return
+        val idToken = if (post.mediaUrl.startsWith("/api/media/") || post.musicUrl.startsWith("/api/media/")) {
+            runCatching { currentUser()?.getIdToken(false)?.await()?.token }.getOrNull()
+        } else null
         if (post.mediaUrl.startsWith("/api/media/")) {
-            val idToken = runCatching { currentUser()?.getIdToken(false)?.await()?.token }.getOrNull()
             if (!idToken.isNullOrBlank()) {
                 api.deleteUploadedMedia(idToken, post.mediaUrl, post.id)
             }
             deleteFirestoreMediaIfOwned(post.mediaUrl, uid)
+        }
+        if (post.musicUrl.startsWith("/api/media/")) {
+            if (!idToken.isNullOrBlank()) {
+                api.deleteUploadedMedia(idToken, post.musicUrl, post.id)
+            }
+            deleteFirestoreMediaIfOwned(post.musicUrl, uid)
         }
         val profileSnap = runCatching {
             db.collection("publicProfiles").document(uid).get().await()
@@ -1229,6 +1406,97 @@ class JnRepository(
         }
         sessionWalletPin = cleanPin
         return true
+    }
+
+    suspend fun recoverWalletPin(
+        newPinRaw: String,
+        reauthPassword: String? = null
+    ) {
+        val newPin = newPinRaw.filter(Char::isDigit).take(4)
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val pwCandidate = reauthPassword?.takeIf { it.isNotBlank() } ?: sessionLoginPassword.ifBlank { null }
+        Validation.validatePinDistinctFromPassword(newPin, pwCandidate)?.let {
+            throw IllegalArgumentException(it)
+        }
+
+        val hasPassword = user.providerData.any { it.providerId == EmailAuthProvider.PROVIDER_ID } &&
+            !user.email.isNullOrBlank()
+        var freshlyReauthed = false
+        if (!reauthPassword.isNullOrBlank()) {
+            if (!hasPassword) {
+                throw IllegalStateException("Password verification is only available for email/password accounts.")
+            }
+            try {
+                val cred = EmailAuthProvider.getCredential(user.email!!, reauthPassword)
+                user.reauthenticate(cred).await()
+                sessionLoginPassword = reauthPassword
+                freshlyReauthed = true
+            } catch (_: Exception) {
+                throw IllegalStateException("Incorrect login password. Enter your current login password to reset your Wallet PIN.")
+            }
+        }
+
+        val tokenResult = user.getIdToken(true).await()
+        val idToken = tokenResult.token ?: throw IllegalStateException("Session expired. Sign out and sign back in to reset your PIN.")
+
+        val (pinHash, pinUpdatedAt) = try {
+            api.recoverWalletPin(idToken, newPin)
+        } catch (err: Exception) {
+            if (err is BackendUnavailableException) {
+                if (!freshlyReauthed) {
+                    val claims = tokenResult.claims
+                    val authTimeSec = (claims["auth_time"] as? Number)?.toLong() ?: 0L
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    if (authTimeSec <= 0L || nowSec - authTimeSec > 300L) {
+                        throw IllegalStateException("For your security, verify your login password or sign in again before resetting your Wallet PIN.")
+                    }
+                }
+                val generatedHash = withContext(Dispatchers.Default) { ScryptPin.hash(newPin) }
+                val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.format(Date())
+                generatedHash to isoNow
+            } else {
+                throw err
+            }
+        }
+
+        val settingsRef = db.collection("userSettings").document(user.uid)
+        val now = FieldValue.serverTimestamp()
+        if (settingsRef.get().await().exists()) {
+            settingsRef.update(
+                mapOf(
+                    "pinHash" to pinHash,
+                    "pinSet" to true,
+                    "pinUpdatedAt" to pinUpdatedAt,
+                    "updatedAt" to now
+                )
+            ).await()
+        } else {
+            settingsRef.set(
+                mapOf(
+                    "uid" to user.uid,
+                    "notifyLikes" to true,
+                    "notifyComments" to true,
+                    "notifyMessages" to true,
+                    "notifyPayments" to true,
+                    "twoFactorPrompt" to false,
+                    "loginAlerts" to true,
+                    "biometricLock" to false,
+                    "profileDiscoverable" to true,
+                    "allowDmsFrom" to "everyone",
+                    "privacyPhoneLookup" to true,
+                    "pinHash" to pinHash,
+                    "pinSet" to true,
+                    "pinUpdatedAt" to pinUpdatedAt,
+                    "createdAt" to now,
+                    "updatedAt" to now
+                )
+            ).await()
+        }
+        localPinFailCount = 0
+        localPinLockUntilMs = 0L
+        sessionWalletPin = newPin
     }
 
     suspend fun changeOrCreatePassword(
@@ -1902,7 +2170,13 @@ class JnRepository(
     }
 
     suspend fun startLiveStream(me: PublicProfile, rawTitle: String, topic: String): String {
-        val eligibility = Validation.getLiveEligibility(me.followersCount, me.createdAt)
+        val user = currentUser()
+        val eligibility = Validation.getLiveEligibility(
+            me.followersCount,
+            me.createdAt,
+            user?.email,
+            user?.isEmailVerified == true
+        )
         if (!eligibility.isEligible) {
             throw IllegalStateException("Going Live requires at least 2,000 followers or an account at least 7 months (210 days) old.")
         }
@@ -2291,7 +2565,12 @@ class JnRepository(
         mediaUri: Uri?,
         textRaw: String,
         bgGradientRaw: String,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        musicUri: Uri? = null,
+        musicTitle: String = "",
+        musicArtist: String = "",
+        musicUrl: String = "",
+        musicSource: String = ""
     ) {
         val text = textRaw.trim().take(Validation.STORY_TEXT_MAX)
         val bgGradient = if (bgGradientRaw in Validation.STORY_GRADIENTS) bgGradientRaw else "emerald"
@@ -2309,21 +2588,43 @@ class JnRepository(
                 ?: throw IllegalStateException("Unable to authenticate Story upload. Please sign in again.")
         }
 
+        val hasMusic = musicUri != null || musicUrl.isNotBlank()
         val finalMediaUrl = when {
             mediaType == "text" || mediaUri == null -> ""
             mediaType == "photo" -> {
-                onProgress(0.25f)
+                onProgress(0.2f)
                 val compressed = runCatching {
                     api.compressImageUriToDataUrl(context, mediaUri, 1080, 420_000)
                 }.getOrNull()
                 if (!compressed.isNullOrBlank()) {
-                    onProgress(1f)
+                    if (!hasMusic) onProgress(1f) else onProgress(0.45f)
                     compressed
                 } else {
-                    uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = false, onProgress = onProgress)
+                    uploadMediaWithFirestoreFallback(
+                        context, user, tokenProvider, mediaUri, mediaKind = "photo"
+                    ) { p -> onProgress(if (hasMusic) p * 0.5f else p) }
                 }
             }
-            else -> uploadMediaWithFirestoreFallback(context, user, tokenProvider, mediaUri, isVideo = true, onProgress = onProgress)
+            else -> uploadMediaWithFirestoreFallback(
+                context, user, tokenProvider, mediaUri, mediaKind = "video"
+            ) { p -> onProgress(if (hasMusic) p * 0.5f else p) }
+        }
+
+        val musicFields = if (hasMusic) {
+            resolveMusicAttachment(
+                context = context,
+                user = user,
+                tokenProvider = tokenProvider,
+                musicUri = musicUri,
+                musicTitleRaw = musicTitle,
+                musicArtistRaw = musicArtist,
+                musicUrlRaw = musicUrl,
+                musicSourceRaw = musicSource
+            ) { audioProgress ->
+                onProgress((0.5f + audioProgress * 0.5f).coerceIn(0.5f, 1f))
+            }
+        } else {
+            emptyMap()
         }
 
         val safeName = me.displayName.trim().let { if (it.length >= 2) it.take(60) else "JN Member" }
@@ -2335,33 +2636,42 @@ class JnRepository(
         val now = FieldValue.serverTimestamp()
         val expiresAt = Timestamp(Date(System.currentTimeMillis() + Validation.STORY_DURATION_MS))
 
-        db.collection("stories").document(storyId).set(
-            mapOf(
-                "id" to storyId,
-                "authorUid" to me.uid,
-                "authorName" to safeName,
-                "authorHandle" to safeHandle,
-                "authorAvatar" to safeAvatar,
-                "visibility" to "public",
-                "mediaType" to mediaType,
-                "mediaUrl" to finalMediaUrl,
-                "text" to text,
-                "bgGradient" to bgGradient,
-                "viewsCount" to 0L,
-                "expiresAt" to expiresAt,
-                "createdAt" to now
-            )
-        ).await()
+        val storyPayload = mutableMapOf<String, Any>(
+            "id" to storyId,
+            "authorUid" to me.uid,
+            "authorName" to safeName,
+            "authorHandle" to safeHandle,
+            "authorAvatar" to safeAvatar,
+            "visibility" to "public",
+            "mediaType" to mediaType,
+            "mediaUrl" to finalMediaUrl,
+            "text" to text,
+            "bgGradient" to bgGradient,
+            "viewsCount" to 0L,
+            "expiresAt" to expiresAt,
+            "createdAt" to now
+        )
+        storyPayload.putAll(musicFields)
+
+        db.collection("stories").document(storyId).set(storyPayload).await()
     }
 
     suspend fun deleteStory(story: Story, uid: String) {
         if (story.authorUid != uid) return
+        val idToken = if (story.mediaUrl.startsWith("/api/media/") || story.musicUrl.startsWith("/api/media/")) {
+            runCatching { currentUser()?.getIdToken(false)?.await()?.token }.getOrNull()
+        } else null
         if (story.mediaUrl.startsWith("/api/media/")) {
-            val idToken = runCatching { currentUser()?.getIdToken(false)?.await()?.token }.getOrNull()
             if (!idToken.isNullOrBlank()) {
                 api.deleteUploadedMedia(idToken, story.mediaUrl, story.id, ownerParam = "storyId")
             }
             deleteFirestoreMediaIfOwned(story.mediaUrl, uid)
+        }
+        if (story.musicUrl.startsWith("/api/media/")) {
+            if (!idToken.isNullOrBlank()) {
+                api.deleteUploadedMedia(idToken, story.musicUrl, story.id, ownerParam = "storyId")
+            }
+            deleteFirestoreMediaIfOwned(story.musicUrl, uid)
         }
         db.collection("stories").document(story.id).delete().await()
     }
@@ -2411,5 +2721,89 @@ class JnRepository(
                 .sortedByDescending { it.viewedAt?.toDate()?.time ?: 0L }
         }.getOrElse { emptyList() }
     }
+
+    suspend fun fetchMusicCatalog(): List<MusicCatalogTrack> =
+        runCatching { api.fetchMusicCatalog() }.getOrElse { emptyList() }
+
+    // Non-sensitive remembered account hints ONLY (never stores passwords, PINs, or tokens)
+    fun loadRememberedAccounts(context: Context): List<RememberedAccount> {
+        return runCatching {
+            val prefs = context.getSharedPreferences("jn_remembered_accounts_v1", Context.MODE_PRIVATE)
+            val raw = prefs.getString("accounts", "[]") ?: "[]"
+            val arr = JSONArray(raw)
+            val list = mutableListOf<RememberedAccount>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val uid = obj.optString("uid", "").trim()
+                if (uid.isBlank()) continue
+                list.add(
+                    RememberedAccount(
+                        uid = uid,
+                        displayName = obj.optString("displayName", "JN Member"),
+                        handle = obj.optString("handle", ""),
+                        avatarUrl = obj.optString("avatarUrl", ""),
+                        email = obj.optString("email", ""),
+                        phone = obj.optString("phone", ""),
+                        providerId = obj.optString("providerId", "password"),
+                        lastSignedInAt = obj.optLong("lastSignedInAt", 0L)
+                    )
+                )
+            }
+            list.sortedByDescending { it.lastSignedInAt }.take(5)
+        }.getOrElse { emptyList() }
+    }
+
+    fun saveRememberedAccount(context: Context, profile: PublicProfile, user: FirebaseUser): List<RememberedAccount> {
+        val providerId = when {
+            user.providerData.any { it.providerId == GoogleAuthProvider.PROVIDER_ID } -> "google.com"
+            user.providerData.any { it.providerId == PhoneAuthProvider.PROVIDER_ID } || !user.phoneNumber.isNullOrBlank() -> "phone"
+            else -> "password"
+        }
+        val compactAvatar = if (profile.avatarUrl.length <= 160_000) profile.avatarUrl else ""
+        val entry = RememberedAccount(
+            uid = profile.uid,
+            displayName = profile.displayName.ifBlank { user.displayName ?: "JN Member" }.take(60),
+            handle = profile.handle.take(24),
+            avatarUrl = compactAvatar,
+            email = (user.email ?: "").take(160),
+            phone = (user.phoneNumber ?: "").take(32),
+            providerId = providerId,
+            lastSignedInAt = System.currentTimeMillis()
+        )
+        val merged = (listOf(entry) + loadRememberedAccounts(context).filter { it.uid != entry.uid })
+            .sortedByDescending { it.lastSignedInAt }
+            .take(5)
+        persistRememberedAccounts(context, merged)
+        return merged
+    }
+
+    fun forgetRememberedAccount(context: Context, uid: String): List<RememberedAccount> {
+        val next = loadRememberedAccounts(context).filter { it.uid != uid }
+        persistRememberedAccounts(context, next)
+        return next
+    }
+
+    private fun persistRememberedAccounts(context: Context, list: List<RememberedAccount>) {
+        val arr = JSONArray()
+        list.forEach { acc ->
+            arr.put(
+                JSONObject().apply {
+                    put("uid", acc.uid)
+                    put("displayName", acc.displayName)
+                    put("handle", acc.handle)
+                    put("avatarUrl", acc.avatarUrl)
+                    put("email", acc.email)
+                    put("phone", acc.phone)
+                    put("providerId", acc.providerId)
+                    put("lastSignedInAt", acc.lastSignedInAt)
+                }
+            )
+        }
+        context.getSharedPreferences("jn_remembered_accounts_v1", Context.MODE_PRIVATE)
+            .edit()
+            .putString("accounts", arr.toString())
+            .apply()
+    }
 }
+
 

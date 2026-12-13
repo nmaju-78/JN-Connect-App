@@ -39,6 +39,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -117,6 +118,7 @@ fun SettingsScreen(
     var newPin by remember { mutableStateOf("") }
     var confPin by remember { mutableStateOf("") }
     var loginPwForPin by remember { mutableStateOf("") }
+    var forgotPinMode by remember { mutableStateOf(false) }
     var supportCat by remember { mutableStateOf("Wallet & Payments") }
     var supportSub by remember { mutableStateOf("") }
     var supportMsg by remember { mutableStateOf("") }
@@ -427,20 +429,29 @@ fun SettingsScreen(
                     item {
                         JnCard {
                             val hasPw = firebaseUser.providerData.any { it.providerId == "password" }
+                            val userEmail = firebaseUser.email?.trim().orEmpty()
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = Emerald50,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = "Your 4-digit Wallet Transfer PIN must be different from your Login Password. PINs are hashed with salted scrypt and never stored in plain text.",
+                                    text = if (forgotPinMode && settings.pinSet) {
+                                        if (hasPw) {
+                                            "Forgot your Wallet PIN? Enter your current Login Password below to set a new 4-digit PIN without the old PIN."
+                                        } else {
+                                            "Forgot your Wallet PIN? Reset it using your fresh Firebase login session (sign out and back in if prompted)."
+                                        }
+                                    } else {
+                                        "Your 4-digit Wallet Transfer PIN must be different from your Login Password. PINs are hashed with salted scrypt and never stored in plain text."
+                                    },
                                     color = Emerald700,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(10.dp)
                                 )
                             }
                             Spacer(modifier = Modifier.height(10.dp))
-                            if (settings.pinSet) {
+                            if (settings.pinSet && !forgotPinMode) {
                                 OutlinedTextField(
                                     value = curPin, onValueChange = { curPin = it.filter(Char::isDigit).take(4) },
                                     label = { Text("Current 4-Digit Wallet PIN") },
@@ -479,7 +490,12 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             JnPrimaryButton(
-                                text = if (busy) "Saving PIN..." else if (settings.pinSet) "Update Wallet PIN" else "Create Wallet PIN",
+                                text = when {
+                                    busy -> "Saving PIN..."
+                                    forgotPinMode && settings.pinSet -> "Reset Wallet PIN"
+                                    settings.pinSet -> "Update Wallet PIN"
+                                    else -> "Create Wallet PIN"
+                                },
                                 enabled = !busy,
                                 onClick = {
                                     if (!Validation.PIN_REGEX.matches(newPin) || newPin != confPin) {
@@ -497,20 +513,69 @@ fun SettingsScreen(
                                     scope.launch {
                                         busy = true; errorMsg = null; statusMsg = null
                                         runCatching {
-                                            repository.setOrChangeWalletPin(
-                                                settings = settings,
-                                                newPin = newPin,
-                                                currentPin = if (settings.pinSet) curPin else null,
-                                                loginPassword = loginPwForPin.ifBlank { null }
-                                            )
+                                            if (forgotPinMode && settings.pinSet) {
+                                                repository.recoverWalletPin(
+                                                    newPinRaw = newPin,
+                                                    reauthPassword = loginPwForPin.ifBlank { null }
+                                                )
+                                            } else {
+                                                repository.setOrChangeWalletPin(
+                                                    settings = settings,
+                                                    newPin = newPin,
+                                                    currentPin = if (settings.pinSet) curPin else null,
+                                                    loginPassword = loginPwForPin.ifBlank { null }
+                                                )
+                                            }
                                         }.onSuccess {
-                                            statusMsg = "Wallet Transfer PIN saved securely (separate from your Login Password)."
+                                            statusMsg = if (forgotPinMode && settings.pinSet) {
+                                                "Wallet Transfer PIN reset successfully."
+                                            } else {
+                                                "Wallet Transfer PIN saved securely (separate from your Login Password)."
+                                            }
                                             curPin = ""; newPin = ""; confPin = ""; loginPwForPin = ""
+                                            forgotPinMode = false
                                         }.onFailure { errorMsg = it.message }
                                         busy = false
                                     }
                                 }
                             )
+                            if (settings.pinSet) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        forgotPinMode = !forgotPinMode
+                                        errorMsg = null
+                                        statusMsg = null
+                                        curPin = ""
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (forgotPinMode) "I remember my current PIN" else "Forgot Current PIN? Reset Without Old PIN",
+                                        fontSize = 12.sp,
+                                        color = Emerald700,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                            if (userEmail.isNotBlank()) {
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true; errorMsg = null; statusMsg = null
+                                            runCatching { repository.sendPasswordResetEmail(userEmail) }
+                                                .onSuccess { statusMsg = "Login password reset email sent to $userEmail." }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Send Login Password Reset Email", fontSize = 12.sp, color = Slate700)
+                                }
+                            }
                         }
                     }
                 }

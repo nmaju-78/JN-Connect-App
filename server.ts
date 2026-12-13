@@ -89,6 +89,20 @@ const MIME_EXT_MAP: Record<string, string> = {
   'image/avif': 'avif',
   'image/heic': 'heic',
   'image/heif': 'heif',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/x-aac': 'aac',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/webm': 'weba',
+  'audio/flac': 'flac',
 };
 
 const EXT_MIME_MAP: Record<string, string> = {
@@ -116,6 +130,15 @@ const EXT_MIME_MAP: Record<string, string> = {
   avif: 'image/avif',
   heic: 'image/heic',
   heif: 'image/heif',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/opus',
+  weba: 'audio/webm',
+  flac: 'audio/flac',
 };
 
 const VIDEO_EXTS = new Set([
@@ -137,7 +160,7 @@ const VIDEO_EXTS = new Set([
   'm2ts',
 ]);
 
-const SAFE_MEDIA_FILENAME = /^[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|mpg|avi|wmv|flv|ts|mts|m2ts|jpg|jpeg|png|webp|gif|avif|heic|heif)$/;
+const SAFE_MEDIA_FILENAME = /^[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|mpg|avi|wmv|flv|ts|mts|m2ts|jpg|jpeg|png|webp|gif|avif|heic|heif|mp3|m4a|aac|wav|ogg|oga|opus|weba|flac)$/;
 const SAFE_UPLOAD_ID = /^[a-zA-Z0-9_-]{8,64}$/;
 const SAFE_IDEMPOTENCY_KEY = /^[a-zA-Z0-9_-]{8,128}$/;
 const SAFE_PAYSTACK_REF = /^[a-zA-Z0-9_-]{6,100}$/;
@@ -160,6 +183,7 @@ interface UploadJobState {
   url?: string;
   mimeType?: string;
   size?: number;
+  persisted?: boolean;
   error?: string;
   createdAt: number;
   updatedAt: number;
@@ -441,6 +465,9 @@ function resolveMediaExtension(rawMime: string | undefined, filename: string | u
   if (cleanMime.startsWith('image/')) {
     return { ext: 'jpg', mimeType: 'image/jpeg' };
   }
+  if (cleanMime.startsWith('audio/')) {
+    return { ext: 'mp3', mimeType: 'audio/mpeg' };
+  }
   return null;
 }
 
@@ -591,7 +618,8 @@ function readFirestoreTimestampMs(fields: Record<string, FirestoreRestValue> | n
 }
 
 const FIRESTORE_MEDIA_CHUNK_BYTES = 512 * 1024; // 512 KB per Firestore chunk (< 600 KB rule limit)
-const MAX_PERSISTENT_MEDIA_BYTES = 50 * 1024 * 1024; // 50 MB max per persisted media file
+const MAX_PERSISTENT_MEDIA_BYTES = 100 * 1024 * 1024; // 100 MB max per persisted media file
+const MAX_PERSISTENT_CHUNKS = 210;
 const mediaHydrationInFlight = new Map<string, Promise<boolean>>();
 
 function mediaFilenameToFileId(filename: string): string {
@@ -623,7 +651,7 @@ async function persistMediaToFirestore(
   }
 
   const chunkCount = Math.ceil(stat.size / FIRESTORE_MEDIA_CHUNK_BYTES);
-  if (chunkCount < 1 || chunkCount > 120) {
+  if (chunkCount < 1 || chunkCount > MAX_PERSISTENT_CHUNKS) {
     return false;
   }
 
@@ -768,9 +796,35 @@ async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
       };
       const chunkCount = Math.floor(readFirestoreNumber(manifestJson.fields || null, 'chunkCount') ?? 0);
       const expectedSize = Math.floor(readFirestoreNumber(manifestJson.fields || null, 'size') ?? 0);
-      if (chunkCount < 1 || chunkCount > 120 || expectedSize <= 0) {
+      if (chunkCount < 1 || chunkCount > MAX_PERSISTENT_CHUNKS || expectedSize <= 0) {
         return false;
       }
+
+      const fetchChunkWithRetry = async (idx: number): Promise<Buffer> => {
+        let lastErr: Error | null = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            const chunkResp = await fetch(`${baseDocUrl}/chunks/${idx}`, { method: 'GET' });
+            if (!chunkResp.ok) {
+              throw new Error(`Missing media chunk ${idx} (${chunkResp.status})`);
+            }
+            const chunkJson = (await chunkResp.json().catch(() => ({}))) as {
+              fields?: { data?: { bytesValue?: string } };
+            };
+            const b64 = chunkJson.fields?.data?.bytesValue;
+            if (!b64) {
+              throw new Error(`Empty media chunk ${idx}`);
+            }
+            return Buffer.from(b64, 'base64');
+          } catch (err) {
+            lastErr = err instanceof Error ? err : new Error(String(err));
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+            }
+          }
+        }
+        throw lastErr || new Error(`Failed chunk ${idx}`);
+      };
 
       const outStream = await fs.promises.open(tmpTarget, 'w');
       let writtenTotal = 0;
@@ -778,21 +832,9 @@ async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
         for (let start = 0; start < chunkCount; start += 6) {
           const end = Math.min(chunkCount, start + 6);
           const batchBuffers = await Promise.all(
-            Array.from({ length: end - start }, async (_unused, offsetIdx) => {
-              const idx = start + offsetIdx;
-              const chunkResp = await fetch(`${baseDocUrl}/chunks/${idx}`, { method: 'GET' });
-              if (!chunkResp.ok) {
-                throw new Error(`Missing media chunk ${idx} (${chunkResp.status})`);
-              }
-              const chunkJson = (await chunkResp.json().catch(() => ({}))) as {
-                fields?: { data?: { bytesValue?: string } };
-              };
-              const b64 = chunkJson.fields?.data?.bytesValue;
-              if (!b64) {
-                throw new Error(`Empty media chunk ${idx}`);
-              }
-              return Buffer.from(b64, 'base64');
-            })
+            Array.from({ length: end - start }, (_unused, offsetIdx) =>
+              fetchChunkWithRetry(start + offsetIdx)
+            )
           );
 
           for (const buf of batchBuffers) {
@@ -845,7 +887,7 @@ async function deletePersistedMediaFromFirestore(filename: string, idToken: stri
   const commitUrl = getFirestoreCommitUrl();
 
   const writes: Array<Record<string, unknown>> = [];
-  for (let i = 0; i < Math.min(chunkCount, 120); i += 1) {
+  for (let i = 0; i < Math.min(chunkCount, MAX_PERSISTENT_CHUNKS); i += 1) {
     writes.push({ delete: `${prefix}/mediaFiles/${fileId}/chunks/${i}` });
   }
   writes.push({ delete: `${prefix}/mediaFiles/${fileId}` });
@@ -865,8 +907,32 @@ async function deletePersistedMediaFromFirestore(filename: string, idToken: stri
 
 const LIVE_MIN_FOLLOWERS = 2000;
 const LIVE_MIN_ACCOUNT_DAYS = 210;
+const OWNER_LIVE_EMAIL = 'nmaju78@gmail.com';
 
-function computeLiveEligibility(followersCount: number, createdAtMs: number | null) {
+function isOwnerLiveBypass(email: string | undefined, emailVerified: boolean): boolean {
+  return Boolean(emailVerified && (email || '').trim().toLowerCase() === OWNER_LIVE_EMAIL);
+}
+
+function getIdTokenAuthTimeSec(idToken: string): number | null {
+  try {
+    const parts = idToken.split('.');
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      auth_time?: unknown;
+    };
+    return typeof payload.auth_time === 'number' && Number.isFinite(payload.auth_time)
+      ? payload.auth_time
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function computeLiveEligibility(
+  followersCount: number,
+  createdAtMs: number | null,
+  ownerBypass = false
+) {
   const safeFollowers = Math.max(0, Math.floor(followersCount || 0));
   const accountAgeDays =
     createdAtMs !== null && Number.isFinite(createdAtMs)
@@ -882,8 +948,132 @@ function computeLiveEligibility(followersCount: number, createdAtMs: number | nu
     requiredMonths: 7,
     eligibleByFollowers,
     eligibleByAge,
-    eligible: eligibleByFollowers || eligibleByAge,
+    ownerBypass,
+    eligible: ownerBypass || eligibleByFollowers || eligibleByAge,
   };
+}
+
+interface MusicCatalogItem {
+  id: string;
+  title: string;
+  artist: string;
+  genre: string;
+  bpm: number;
+  durationSec: number;
+  chordHz: [number, number, number, number];
+}
+
+const BUILTIN_MUSIC_CATALOG: MusicCatalogItem[] = [
+  {
+    id: 'afrobeat_groove',
+    title: 'Lagos Groove',
+    artist: 'JN Studio',
+    genre: 'Afrobeats',
+    bpm: 108,
+    durationSec: 12,
+    chordHz: [220, 277.18, 329.63, 440],
+  },
+  {
+    id: 'lagos_lofi',
+    title: 'Island Sunset Lo-Fi',
+    artist: 'JN Beats',
+    genre: 'Chill Lo-Fi',
+    bpm: 86,
+    durationSec: 12,
+    chordHz: [196, 246.94, 293.66, 392],
+  },
+  {
+    id: 'warm_acoustic',
+    title: 'Golden Hour Acoustic',
+    artist: 'Abuja Strings',
+    genre: 'Acoustic',
+    bpm: 96,
+    durationSec: 12,
+    chordHz: [261.63, 329.63, 392, 523.25],
+  },
+  {
+    id: 'midnight_chill',
+    title: 'Midnight Neon',
+    artist: 'Naija Synth',
+    genre: 'Ambient',
+    bpm: 90,
+    durationSec: 12,
+    chordHz: [174.61, 220, 261.63, 349.23],
+  },
+  {
+    id: 'gospel_praise',
+    title: 'Morning Grace',
+    artist: 'Joy Choir',
+    genre: 'Uplifting',
+    bpm: 100,
+    durationSec: 12,
+    chordHz: [293.66, 369.99, 440, 587.33],
+  },
+  {
+    id: 'celebrate_brass',
+    title: 'Naija Celebration',
+    artist: 'Eko Brass',
+    genre: 'Party',
+    bpm: 116,
+    durationSec: 12,
+    chordHz: [246.94, 311.13, 369.99, 493.88],
+  },
+];
+
+const generatedMusicCache = new Map<string, Buffer>();
+
+function getOrSynthesizeMusicWav(track: MusicCatalogItem): Buffer {
+  const existing = generatedMusicCache.get(track.id);
+  if (existing) return existing;
+
+  const sampleRate = 22050;
+  const totalSamples = sampleRate * track.durationSec;
+  const dataBytes = totalSamples * 2;
+  const buffer = Buffer.alloc(44 + dataBytes);
+
+  buffer.write('RIFF', 0);
+  buffer.writeUInt32LE(36 + dataBytes, 4);
+  buffer.write('WAVE', 8);
+  buffer.write('fmt ', 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * 2, 28);
+  buffer.writeUInt16LE(2, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write('data', 36);
+  buffer.writeUInt32LE(dataBytes, 40);
+
+  const beatSec = 60 / track.bpm;
+  for (let i = 0; i < totalSamples; i += 1) {
+    const t = i / sampleRate;
+    const beatIndex = Math.floor(t / beatSec);
+    const beatPhase = (t % beatSec) / beatSec;
+    const noteFreq = track.chordHz[beatIndex % track.chordHz.length];
+    const bassFreq = track.chordHz[0] / 2;
+
+    const pluckEnv = Math.exp(-beatPhase * 4.2);
+    const padEnv = 0.35 + 0.15 * Math.sin(2 * Math.PI * (t / 4));
+    const melody = Math.sin(2 * Math.PI * noteFreq * t) * pluckEnv * 0.42;
+    const harmony = Math.sin(2 * Math.PI * (noteFreq * 1.5) * t) * pluckEnv * 0.16;
+    const bass = Math.sin(2 * Math.PI * bassFreq * t) * padEnv * 0.32;
+    const kick =
+      beatIndex % 2 === 0 && beatPhase < 0.18
+        ? Math.sin(2 * Math.PI * (95 - beatPhase * 260) * t) * Math.exp(-beatPhase * 18) * 0.35
+        : 0;
+
+    const fadeSamples = Math.floor(sampleRate * 0.08);
+    let edgeFade = 1;
+    if (i < fadeSamples) edgeFade = i / fadeSamples;
+    else if (i > totalSamples - fadeSamples) edgeFade = (totalSamples - i) / fadeSamples;
+
+    const sample = Math.max(-0.92, Math.min(0.92, (melody + harmony + bass + kick) * edgeFade));
+    buffer.writeInt16LE(Math.round(sample * 32767), 44 + i * 2);
+  }
+
+  generatedMusicCache.set(track.id, buffer);
+  return buffer;
 }
 
 interface PaystackBankEntry {
@@ -1066,15 +1256,85 @@ async function startServer() {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    const ownerBypass = isOwnerLiveBypass(authUser.email, authUser.emailVerified);
     const docRes = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
     const followersCount = readFirestoreNumber(docRes.fields, 'followersCount') ?? 0;
     const createdAtMs = readFirestoreTimestampMs(docRes.fields, 'createdAt');
-    const eligibility = computeLiveEligibility(followersCount, createdAtMs);
+    const eligibility = computeLiveEligibility(followersCount, createdAtMs, ownerBypass);
     res.json({
       ok: true,
       ...eligibility,
     });
   });
+
+  app.get('/api/music/catalog', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      tracks: BUILTIN_MUSIC_CATALOG.map((t) => ({
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+        genre: t.genre,
+        bpm: t.bpm,
+        durationSec: t.durationSec,
+        url: `/api/music/stream/${t.id}`,
+      })),
+    });
+  });
+
+  function serveMusicTrack(req: Request, res: Response) {
+    const trackId = (req.params.trackId || '').replace(/\.wav$/i, '').trim();
+    const track = BUILTIN_MUSIC_CATALOG.find((t) => t.id === trackId);
+    if (!track) {
+      res.status(404).json({ error: 'Music track not found.' });
+      return;
+    }
+    const wav = getOrSynthesizeMusicWav(track);
+    const totalSize = wav.length;
+
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Encoding', 'identity');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+      if (!match) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(Number.parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      const slice = wav.subarray(start, end + 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(slice.length));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      res.end(slice);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    res.status(200).end(wav);
+  }
+
+  app.head('/api/music/stream/:trackId', serveMusicTrack);
+  app.get('/api/music/stream/:trackId', serveMusicTrack);
 
   // Payment provider configuration status (never falls back to fake/simulated credits)
   app.get('/api/wallet/provider-status', (_req, res) => {
@@ -1574,6 +1834,39 @@ async function startServer() {
     }
 
     res.status(200).json({ valid: true });
+  });
+
+  // Reset/recover a forgotten 4-digit Wallet PIN after fresh Firebase Auth verification (auth_time <= 5 min)
+  app.post('/api/wallet/pin/recover', express.json({ limit: '16kb' }), async (req, res) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required to recover Wallet PIN.' });
+      return;
+    }
+
+    const authTimeSec = getIdTokenAuthTimeSec(authUser.idToken);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (authTimeSec === null || nowSec - authTimeSec > 300) {
+      res.status(403).json({
+        requiresReauth: true,
+        error: 'For your security, please verify your sign-in again before resetting your Wallet PIN.',
+      });
+      return;
+    }
+
+    const { newPin } = (req.body || {}) as { newPin?: string };
+    if (!newPin || !PIN_REGEX.test(newPin)) {
+      res.status(400).json({ error: 'New Wallet PIN must be exactly 4 numeric digits.' });
+      return;
+    }
+
+    pinAttempts.delete(authUser.uid);
+    const pinHash = hashPinScrypt(newPin);
+    res.status(200).json({
+      ok: true,
+      pinHash,
+      pinUpdatedAt: new Date().toISOString(),
+    });
   });
 
   // Step 1 for Wallet Funding: Initialize real Paystack NGN checkout (does NOT modify balance)
@@ -2435,7 +2728,7 @@ async function startServer() {
     const resolved = resolveMediaExtension(mimeType, filename);
     if (!resolved) {
       res.status(400).json({
-        error: 'Unsupported file format. Please choose an MP4, MOV, WebM, M4V, 3GP, MKV, AVI, or JPEG/PNG image.',
+        error: 'Unsupported file format. Please choose an MP4, MOV, WebM, M4V, 3GP, MKV, AVI, JPEG/PNG image, or MP3/M4A/WAV audio.',
       });
       return;
     }
@@ -2772,6 +3065,7 @@ async function startServer() {
           url: existingJob.url,
           mimeType: existingJob.mimeType || 'video/mp4',
           size: existingJob.size || 0,
+          persisted: existingJob.persisted === true,
         });
         return;
       }
@@ -2826,7 +3120,7 @@ async function startServer() {
       try {
         const processed = await ensureBrowserPlayableVideo(rawFinalPath, session.ext, session.mimeType);
         const persistedPath = path.join(UPLOAD_DIR, processed.finalFilename);
-        await persistMediaToFirestore(
+        const persisted = await persistMediaToFirestore(
           persistedPath,
           processed.finalFilename,
           processed.mimeType,
@@ -2840,6 +3134,7 @@ async function startServer() {
           url: `/api/media/${processed.finalFilename}`,
           mimeType: processed.mimeType,
           size: processed.size,
+          persisted,
           createdAt: job.createdAt,
           updatedAt: Date.now(),
         };
@@ -2886,6 +3181,7 @@ async function startServer() {
       url: fastResult.url,
       mimeType: fastResult.mimeType,
       size: fastResult.size,
+      persisted: fastResult.persisted === true,
     });
   });
 
@@ -2925,6 +3221,7 @@ async function startServer() {
       url: job.url,
       mimeType: job.mimeType,
       size: job.size,
+      persisted: job.persisted === true,
     });
   });
 
@@ -2976,7 +3273,7 @@ async function startServer() {
         }
       }
 
-      await persistMediaToFirestore(
+      const persisted = await persistMediaToFirestore(
         path.join(UPLOAD_DIR, finalFilename),
         finalFilename,
         finalMime,
@@ -2988,6 +3285,7 @@ async function startServer() {
         url: finalUrl,
         mimeType: finalMime,
         size: finalSize,
+        persisted,
       });
     }
   );
@@ -3106,7 +3404,9 @@ async function startServer() {
 
     const authorUid = readFirestoreString(ownerDoc.fields, 'authorUid');
     const docMediaUrl = readFirestoreString(ownerDoc.fields, 'mediaUrl');
-    if (authorUid !== auth.uid || docMediaUrl !== `/api/media/${filename}`) {
+    const docMusicUrl = readFirestoreString(ownerDoc.fields, 'musicUrl');
+    const targetUrl = `/api/media/${filename}`;
+    if (authorUid !== auth.uid || (docMediaUrl !== targetUrl && docMusicUrl !== targetUrl)) {
       res.status(403).json({ error: 'You can only delete media from your own post or story.' });
       return;
     }
@@ -3522,10 +3822,11 @@ async function startServer() {
         }
 
         if (role === 'host') {
+          const ownerBypass = isOwnerLiveBypass(authUser.email, authUser.emailVerified);
           const profDoc = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
           const followersCount = readFirestoreNumber(profDoc.fields, 'followersCount') ?? 0;
           const createdAtMs = readFirestoreTimestampMs(profDoc.fields, 'createdAt');
-          const eligibility = computeLiveEligibility(followersCount, createdAtMs);
+          const eligibility = computeLiveEligibility(followersCount, createdAtMs, ownerBypass);
           if (!eligibility.eligible) {
             safeWsSend(ws, {
               type: 'error',

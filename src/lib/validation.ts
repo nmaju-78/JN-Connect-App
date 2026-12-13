@@ -38,7 +38,11 @@ export const VALIDATION = {
   PAGE_WEBSITE_MAX: 160,
   STORY_TEXT_MAX: 280,
   STORY_DURATION_MS: 24 * 60 * 60 * 1000,
+  MUSIC_TITLE_MAX: 100,
+  MUSIC_ARTIST_MAX: 80,
 } as const;
+
+export const OWNER_LIVE_EMAIL = 'nmaju78@gmail.com';
 
 export const STORY_GRADIENTS = [
   { id: 'emerald', label: 'Emerald', bgClass: 'from-emerald-600 via-emerald-700 to-teal-900' },
@@ -49,6 +53,17 @@ export const STORY_GRADIENTS = [
 ] as const;
 
 export const STORY_REACTIONS = ['❤️', '🔥', '👏', '😂', '😮'] as const;
+
+export const POST_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🔥'] as const;
+
+export const POST_REACTION_LABELS: Record<(typeof POST_REACTIONS)[number], string> = {
+  '❤️': 'Love',
+  '👍': 'Like',
+  '😂': 'Haha',
+  '😮': 'Wow',
+  '😢': 'Sad',
+  '🔥': 'Fire',
+};
 
 export const PAGE_CATEGORIES = [
   'Business & Brand',
@@ -141,10 +156,15 @@ export function validatePasswordDistinctFromPin(password: string, walletPin?: st
   return null;
 }
 
+export function isOwnerLiveEmail(email?: string | null, emailVerified?: boolean): boolean {
+  return Boolean(emailVerified && (email || '').trim().toLowerCase() === OWNER_LIVE_EMAIL);
+}
+
 export interface LiveEligibilityInfo {
   isEligible: boolean;
   eligibleByFollowers: boolean;
   eligibleByAge: boolean;
+  ownerBypass: boolean;
   followersCount: number;
   followersRemaining: number;
   followersPercent: number;
@@ -155,11 +175,14 @@ export interface LiveEligibilityInfo {
 
 export function getLiveEligibility(
   followersCountRaw: number | undefined,
-  createdAt: { toDate?: () => Date; seconds?: number } | Date | string | null | undefined
+  createdAt: { toDate?: () => Date; seconds?: number } | Date | string | null | undefined,
+  email?: string | null,
+  emailVerified?: boolean
 ): LiveEligibilityInfo {
   const followersCount = Math.max(0, Math.floor(followersCountRaw || 0));
   const minFollowers = VALIDATION.LIVE_MIN_FOLLOWERS;
   const minDays = VALIDATION.LIVE_MIN_ACCOUNT_DAYS;
+  const ownerBypass = isOwnerLiveEmail(email, emailVerified);
 
   let createdMs: number | null = null;
   if (createdAt instanceof Date) {
@@ -183,9 +206,10 @@ export function getLiveEligibility(
   const eligibleByFollowers = followersCount >= minFollowers;
   const eligibleByAge = accountAgeDays >= minDays;
   return {
-    isEligible: eligibleByFollowers || eligibleByAge,
+    isEligible: ownerBypass || eligibleByFollowers || eligibleByAge,
     eligibleByFollowers,
     eligibleByAge,
+    ownerBypass,
     followersCount,
     followersRemaining: Math.max(0, minFollowers - followersCount),
     followersPercent: Math.min(100, Math.round((followersCount / minFollowers) * 100)),
@@ -309,6 +333,21 @@ export function validateWebsite(rawUrl: string): string | null {
   }
   if (!/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(clean)) {
     return 'Website must start with https:// or http:// (or leave blank).';
+  }
+  return null;
+}
+
+export function validateAudioUrl(rawUrl: string): string | null {
+  const clean = rawUrl.trim();
+  if (!clean) return 'Enter an online music link (https://...) or upload a track.';
+  if (clean.length > VALIDATION.MEDIA_URL_MAX) {
+    return 'Music link is too long.';
+  }
+  if (clean.startsWith('/api/music/stream/') || clean.startsWith('/api/media/')) {
+    return null;
+  }
+  if (!/^https:\/\/[^\s/$.?#].[^\s]*$/i.test(clean)) {
+    return 'Online music URL must start with https:// (for example, an MP3, M4A, WAV, or OGG audio link).';
   }
   return null;
 }

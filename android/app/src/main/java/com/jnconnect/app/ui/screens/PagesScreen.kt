@@ -84,6 +84,9 @@ import com.jnconnect.app.model.Post
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnPrimaryButton
+import com.jnconnect.app.ui.components.MusicAudioPlayerBanner
+import com.jnconnect.app.ui.components.ReactionBadgesRow
+import com.jnconnect.app.ui.components.ReactionPickerBar
 import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.ui.components.rememberImageModel
 import com.jnconnect.app.ui.theme.Emerald50
@@ -111,6 +114,7 @@ fun PagesScreen(
     posts: List<Post>,
     followingPageIds: Set<String>,
     likedPostIds: Set<String>,
+    postReactions: Map<String, String> = emptyMap(),
     blockedUids: Set<String>,
     selectedPageId: String?,
     soundOn: Boolean,
@@ -120,6 +124,7 @@ fun PagesScreen(
     onToggleFollowPage: (Page) -> Unit,
     onCreatePostAsPage: (Page, String) -> Unit,
     onToggleLike: (Post) -> Unit,
+    onToggleReaction: (Post, String) -> Unit = { _, _ -> },
     onOpenComments: (Post) -> Unit,
     onDeletePost: (Post) -> Unit,
     onToggleSound: () -> Unit
@@ -168,6 +173,7 @@ fun PagesScreen(
             posts = posts,
             isFollowing = activePage.id in followingPageIds,
             likedPostIds = likedPostIds,
+            postReactions = postReactions,
             soundOn = soundOn,
             confirmingDelete = confirmDeleteId == activePage.id,
             deleting = deletingPage,
@@ -195,6 +201,7 @@ fun PagesScreen(
             },
             onCreatePostAsPage = { type -> onCreatePostAsPage(activePage, type) },
             onToggleLike = onToggleLike,
+            onToggleReaction = onToggleReaction,
             onOpenComments = onOpenComments,
             onDeletePost = onDeletePost,
             onToggleSound = onToggleSound
@@ -470,6 +477,7 @@ private fun PageDetailContent(
     posts: List<Post>,
     isFollowing: Boolean,
     likedPostIds: Set<String>,
+    postReactions: Map<String, String> = emptyMap(),
     soundOn: Boolean,
     confirmingDelete: Boolean,
     deleting: Boolean,
@@ -481,6 +489,7 @@ private fun PageDetailContent(
     onConfirmDelete: () -> Unit,
     onCreatePostAsPage: (String) -> Unit,
     onToggleLike: (Post) -> Unit,
+    onToggleReaction: (Post, String) -> Unit = { _, _ -> },
     onOpenComments: (Post) -> Unit,
     onDeletePost: (Post) -> Unit,
     onToggleSound: () -> Unit
@@ -711,7 +720,8 @@ private fun PageDetailContent(
             }
         } else {
             items(pagePosts, key = { it.id }) { post ->
-                val isLiked = post.id in likedPostIds
+                val myReaction = postReactions[post.id]
+                var showReactions by remember(post.id) { mutableStateOf(false) }
                 val postOwner = post.authorUid == currentUser.uid
 
                 JnCard {
@@ -758,6 +768,17 @@ private fun PageDetailContent(
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(Slate100)
                         )
+                        if (post.musicUrl.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            MusicAudioPlayerBanner(
+                                musicTitle = post.musicTitle,
+                                musicArtist = post.musicArtist,
+                                musicUrl = post.musicUrl,
+                                autoPlayWhenActive = false,
+                                soundOn = soundOn,
+                                onToggleSound = onToggleSound
+                            )
+                        }
                     } else if (post.mediaType == "video" && post.mediaUrl.isNotBlank()) {
                         Spacer(modifier = Modifier.height(10.dp))
                         VisibilityVideoPlayer(
@@ -773,17 +794,44 @@ private fun PageDetailContent(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    ReactionBadgesRow(
+                        reactionCounts = post.reactionCounts,
+                        totalLikes = post.likesCount,
+                        onClick = { showReactions = !showReactions }
+                    )
+
+                    if (showReactions) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        ReactionPickerBar(
+                            currentReaction = myReaction,
+                            onSelectEmoji = { emoji ->
+                                onToggleReaction(post, emoji)
+                                showReactions = false
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
                     HorizontalDivider(color = Slate200)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { onToggleLike(post) }) {
-                            Icon(
-                                imageVector = if (isLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                contentDescription = "Like",
-                                tint = if (isLiked) Rose600 else Slate700,
-                                modifier = Modifier.size(18.dp)
-                            )
+                        TextButton(onClick = { showReactions = !showReactions }) {
+                            if (!myReaction.isNullOrBlank()) {
+                                Text(myReaction, fontSize = 16.sp)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.FavoriteBorder,
+                                    contentDescription = "React",
+                                    tint = Slate700,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("${post.likesCount}", color = Slate700, fontSize = 12.sp)
+                            Text(
+                                text = if (myReaction != null) "Reacted" else "React",
+                                color = if (myReaction != null) Emerald700 else Slate700,
+                                fontSize = 12.sp,
+                                fontWeight = if (myReaction != null) FontWeight.SemiBold else FontWeight.Normal
+                            )
                         }
                         TextButton(onClick = { onOpenComments(post) }) {
                             Icon(

@@ -47,6 +47,10 @@ import {
   validatePinDistinctFromPassword,
   VALIDATION,
 } from '../lib/validation';
+import {
+  enrollWebAuthnBiometric,
+  verifyWebAuthnBiometric,
+} from '../lib/biometrics';
 import type {
   PrivacyLevel,
   PublicProfile,
@@ -137,6 +141,11 @@ export type SettingsUpdatePayload = Partial<
     | 'profileDiscoverable'
     | 'allowDmsFrom'
     | 'privacyPhoneLookup'
+    | 'biometricCredentialId'
+    | 'biometricPublicKey'
+    | 'biometricType'
+    | 'biometricLabel'
+    | 'biometricEnrolledAt'
   >
 >;
 
@@ -156,6 +165,11 @@ export function buildDefaultUserSettings(uid: string): Omit<UserSettings, 'creat
     pinHash: '',
     pinSet: false,
     pinUpdatedAt: '',
+    biometricCredentialId: '',
+    biometricPublicKey: '',
+    biometricType: '',
+    biometricLabel: '',
+    biometricEnrolledAt: '',
   };
 }
 
@@ -913,6 +927,11 @@ export function useAuthAndProfile() {
             pinHash: settings.pinHash,
             pinSet: settings.pinSet,
             pinUpdatedAt: settings.pinUpdatedAt,
+            biometricCredentialId: settings.biometricCredentialId || '',
+            biometricPublicKey: settings.biometricPublicKey || '',
+            biometricType: settings.biometricType || '',
+            biometricLabel: settings.biometricLabel || '',
+            biometricEnrolledAt: settings.biometricEnrolledAt || '',
           }
         : buildDefaultUserSettings(user.uid);
 
@@ -1281,6 +1300,84 @@ export function useAuthAndProfile() {
     [user, settings]
   );
 
+  const enrollWalletBiometric = useCallback(
+    async (pin?: string) => {
+      if (!user || !profile) throw new Error('Sign in required to enroll Fingerprint / Face ID.');
+      const idToken = await user.getIdToken();
+      const enrolled = await enrollWebAuthnBiometric(
+        user.uid,
+        profile.handle,
+        profile.displayName,
+        idToken,
+        pin?.trim() || undefined
+      );
+
+      const settingsRef = doc(db, 'userSettings', user.uid);
+      const now = serverTimestamp();
+      try {
+        if (settings) {
+          await updateDoc(settingsRef, {
+            biometricCredentialId: enrolled.biometricCredentialId,
+            biometricPublicKey: enrolled.biometricPublicKey,
+            biometricType: enrolled.biometricType,
+            biometricLabel: enrolled.biometricLabel,
+            biometricEnrolledAt: enrolled.biometricEnrolledAt,
+            biometricLock: true,
+            updatedAt: now,
+          });
+        } else {
+          await setDoc(settingsRef, {
+            ...buildDefaultUserSettings(user.uid),
+            biometricCredentialId: enrolled.biometricCredentialId,
+            biometricPublicKey: enrolled.biometricPublicKey,
+            biometricType: enrolled.biometricType,
+            biometricLabel: enrolled.biometricLabel,
+            biometricEnrolledAt: enrolled.biometricEnrolledAt,
+            biometricLock: true,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, `userSettings/${user.uid}`);
+      }
+    },
+    [user, profile, settings]
+  );
+
+  const verifyWalletBiometric = useCallback(async (): Promise<string> => {
+    if (!user) throw new Error('Sign in required.');
+    const credId = settings?.biometricCredentialId || '';
+    if (!credId) {
+      throw new Error('Fingerprint / Face ID is not enabled on this wallet yet. Enable it in Wallet Security Settings.');
+    }
+    if (settings?.biometricType === 'android_ecdsa') {
+      throw new Error(
+        'This wallet was enrolled using Android native Fingerprint / Face ID. Unlock with your Android app biometric or enter your 4-digit Wallet PIN here.'
+      );
+    }
+    const idToken = await user.getIdToken();
+    return verifyWebAuthnBiometric(credId, idToken);
+  }, [user, settings]);
+
+  const removeWalletBiometric = useCallback(async () => {
+    if (!user || !settings) return;
+    const settingsRef = doc(db, 'userSettings', user.uid);
+    try {
+      await updateDoc(settingsRef, {
+        biometricCredentialId: '',
+        biometricPublicKey: '',
+        biometricType: '',
+        biometricLabel: '',
+        biometricEnrolledAt: '',
+        biometricLock: false,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `userSettings/${user.uid}`);
+    }
+  }, [user, settings]);
+
   const effectiveSettings: UserSettings | null = user
     ? settings || {
         ...buildDefaultUserSettings(user.uid),
@@ -1323,5 +1420,8 @@ export function useAuthAndProfile() {
     setOrChangeWalletPin,
     recoverWalletPin,
     changeAccountPassword,
+    enrollWalletBiometric,
+    verifyWalletBiometric,
+    removeWalletBiometric,
   };
 }

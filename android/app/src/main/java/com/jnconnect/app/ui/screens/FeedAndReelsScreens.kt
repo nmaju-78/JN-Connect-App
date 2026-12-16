@@ -34,6 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubbleOutline
@@ -43,6 +45,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sensors
@@ -610,13 +613,17 @@ fun ReelsScreen(
     postReactions: Map<String, String> = emptyMap(),
     blockedUids: Set<String>,
     soundOn: Boolean,
+    activeLiveCount: Int = 0,
     onToggleSound: () -> Unit,
     onOpenComposeVideo: () -> Unit,
+    onOpenLive: () -> Unit = {},
     onToggleLike: (Post) -> Unit,
     onToggleReaction: (Post, String) -> Unit = { _, _ -> },
     onOpenComments: (Post) -> Unit,
     onToggleFollow: (PublicProfile) -> Unit,
-    onOpenSendMoney: (PublicProfile) -> Unit
+    onOpenChat: (PublicProfile) -> Unit = {},
+    onOpenSendMoney: (PublicProfile) -> Unit,
+    onDeletePost: (Post) -> Unit = {}
 ) {
     val reels = remember(posts, blockedUids) {
         posts.filter { it.mediaType == "video" && it.mediaUrl.isNotBlank() && it.authorUid !in blockedUids }
@@ -630,6 +637,34 @@ fun ReelsScreen(
                 .padding(24.dp),
             contentAlignment = Alignment.Center
         ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Reels", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Rose600,
+                    modifier = Modifier.clickable(onClick = onOpenLive)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Sensors, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (activeLiveCount > 0) "Live ($activeLiveCount)" else "Live",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("No Video Reels Yet", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                 Spacer(modifier = Modifier.height(6.dp))
@@ -671,6 +706,7 @@ fun ReelsScreen(
                     soundOn = soundOn,
                     onToggleSound = onToggleSound,
                     cropFill = true,
+                    showBottomTimeline = true,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -683,7 +719,7 @@ fun ReelsScreen(
                                 colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
                             )
                         )
-                        .padding(start = 16.dp, end = 74.dp, top = 48.dp, bottom = 22.dp)
+                        .padding(start = 16.dp, end = 74.dp, top = 48.dp, bottom = 92.dp)
                 ) {
                     Column {
                         if (showReactions) {
@@ -740,13 +776,34 @@ fun ReelsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.MusicNote,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.8f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (reel.musicTitle.isNotBlank()) {
+                                    "${reel.musicTitle}${if (reel.musicArtist.isNotBlank()) " · ${reel.musicArtist}" else ""}"
+                                } else {
+                                    "Original Audio · ${reel.authorName}"
+                                },
+                                color = Color.White.copy(alpha = 0.8f),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
 
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 12.dp, bottom = 72.dp),
+                        .padding(end = 12.dp, bottom = 98.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -784,12 +841,30 @@ fun ReelsScreen(
 
                     if (!isOwner) {
                         IconButton(
+                            onClick = { onOpenChat(author) },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Chat", tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+
+                        IconButton(
                             onClick = { onOpenSendMoney(author) },
                             modifier = Modifier
                                 .size(44.dp)
                                 .background(Emerald600, CircleShape)
                         ) {
                             Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Send Naira", tint = Color.White)
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { onDeletePost(reel) },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .background(Rose600.copy(alpha = 0.85f), CircleShape)
+                        ) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete Reel", tint = Color.White)
                         }
                     }
 
@@ -800,6 +875,74 @@ fun ReelsScreen(
                             .background(Color.White.copy(alpha = 0.2f), CircleShape)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = "Create Reel", tint = Color.White)
+                    }
+                }
+            }
+        }
+
+        // Top Floating Reels Bar (Live + Sound + Upload)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Reels",
+                color = Color.White,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 16.sp
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Rose600.copy(alpha = 0.92f),
+                    modifier = Modifier.clickable(onClick = onOpenLive)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Sensors, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (activeLiveCount > 0) "Live ($activeLiveCount)" else "Live",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onToggleSound,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = if (soundOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                        contentDescription = if (soundOn) "Mute reels" else "Unmute reels",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Emerald600,
+                    modifier = Modifier.clickable(onClick = onOpenComposeVideo)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Reel", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }

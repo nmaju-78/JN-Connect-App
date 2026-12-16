@@ -118,19 +118,29 @@ object MediaCacheHydrator {
                             async(Dispatchers.IO) {
                                 var lastErr: Exception? = null
                                 var bytes: ByteArray? = null
+                                var missingPermanently = false
                                 for (attempt in 0..2) {
                                     try {
                                         val chunkSnap = docRef.collection("chunks")
                                             .document(index.toString())
                                             .get()
                                             .await()
+                                        if (!chunkSnap.exists()) {
+                                            missingPermanently = true
+                                            break
+                                        }
                                         bytes = chunkSnap.getBlob("data")?.toBytes()
-                                            ?: throw IllegalStateException("Missing media chunk $index")
+                                        if (bytes == null) {
+                                            missingPermanently = true
+                                        }
                                         break
                                     } catch (e: Exception) {
                                         lastErr = e
                                         if (attempt < 2) delay(300L * (attempt + 1))
                                     }
+                                }
+                                if (missingPermanently) {
+                                    throw IllegalStateException("Missing media chunk $index")
                                 }
                                 bytes ?: throw (lastErr ?: IllegalStateException("Missing media chunk $index"))
                             }

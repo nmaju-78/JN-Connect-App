@@ -120,6 +120,11 @@ data class UserSettings(
     val pinHash: String = "",
     val pinSet: Boolean = false,
     val pinUpdatedAt: String = "",
+    val biometricCredentialId: String = "",
+    val biometricPublicKey: String = "",
+    val biometricType: String = "",
+    val biometricLabel: String = "",
+    val biometricEnrolledAt: String = "",
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 ) {
@@ -141,6 +146,11 @@ data class UserSettings(
                 pinHash = doc.getString("pinHash") ?: "",
                 pinSet = doc.getBoolean("pinSet") ?: false,
                 pinUpdatedAt = doc.getString("pinUpdatedAt") ?: "",
+                biometricCredentialId = doc.getString("biometricCredentialId") ?: "",
+                biometricPublicKey = doc.getString("biometricPublicKey") ?: "",
+                biometricType = doc.getString("biometricType") ?: "",
+                biometricLabel = doc.getString("biometricLabel") ?: "",
+                biometricEnrolledAt = doc.getString("biometricEnrolledAt") ?: "",
                 createdAt = doc.getTimestamp("createdAt"),
                 updatedAt = doc.getTimestamp("updatedAt")
             )
@@ -253,7 +263,12 @@ data class Conversation(
     val participantAAvatar: String = "",
     val participantBAvatar: String = "",
     val lastMessage: String = "",
+    val lastMessageType: String = "text",
     val lastSenderUid: String = "",
+    val lastReadAtA: Timestamp? = null,
+    val lastReadAtB: Timestamp? = null,
+    val unreadCountA: Long = 0L,
+    val unreadCountB: Long = 0L,
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 ) {
@@ -273,7 +288,12 @@ data class Conversation(
                 participantAAvatar = doc.getString("participantAAvatar") ?: "",
                 participantBAvatar = doc.getString("participantBAvatar") ?: "",
                 lastMessage = doc.getString("lastMessage") ?: "",
+                lastMessageType = doc.getString("lastMessageType") ?: "text",
                 lastSenderUid = doc.getString("lastSenderUid") ?: "",
+                lastReadAtA = doc.getTimestamp("lastReadAtA"),
+                lastReadAtB = doc.getTimestamp("lastReadAtB"),
+                unreadCountA = doc.getLong("unreadCountA") ?: 0L,
+                unreadCountB = doc.getLong("unreadCountB") ?: 0L,
                 createdAt = doc.getTimestamp("createdAt"),
                 updatedAt = doc.getTimestamp("updatedAt")
             )
@@ -289,12 +309,30 @@ data class DirectMessage(
     val text: String = "",
     val messageType: String = "text",
     val paymentAmount: Double = 0.0,
+    val mediaUrl: String = "",
+    val mediaDurationSec: Long = 0L,
+    val replyToId: String = "",
+    val replyToSenderUid: String = "",
+    val replyToText: String = "",
+    val reactions: Map<String, String> = emptyMap(),
+    val edited: Boolean = false,
+    val editedAt: Timestamp? = null,
+    val deleted: Boolean = false,
     val createdAt: Timestamp? = null
 ) {
     companion object {
         @Suppress("UNCHECKED_CAST")
         fun fromDoc(doc: DocumentSnapshot): DirectMessage? {
             if (!doc.exists()) return null
+            val rawReactions = (doc.get("reactions") as? Map<*, *>)
+                ?.entries
+                ?.mapNotNull { (k, v) ->
+                    val key = k as? String
+                    val value = v as? String
+                    if (!key.isNullOrBlank() && !value.isNullOrBlank()) key to value else null
+                }
+                ?.toMap()
+                ?: emptyMap()
             return DirectMessage(
                 id = doc.getString("id") ?: doc.id,
                 conversationId = doc.getString("conversationId") ?: "",
@@ -303,6 +341,15 @@ data class DirectMessage(
                 text = doc.getString("text") ?: "",
                 messageType = doc.getString("messageType") ?: "text",
                 paymentAmount = doc.getDouble("paymentAmount") ?: 0.0,
+                mediaUrl = doc.getString("mediaUrl") ?: "",
+                mediaDurationSec = doc.getLong("mediaDurationSec") ?: 0L,
+                replyToId = doc.getString("replyToId") ?: "",
+                replyToSenderUid = doc.getString("replyToSenderUid") ?: "",
+                replyToText = doc.getString("replyToText") ?: "",
+                reactions = rawReactions,
+                edited = doc.getBoolean("edited") ?: false,
+                editedAt = doc.getTimestamp("editedAt"),
+                deleted = doc.getBoolean("deleted") ?: false,
                 createdAt = doc.getTimestamp("createdAt")
             )
         }
@@ -482,6 +529,9 @@ data class LiveStream(
     val status: String = "live",
     val viewerCount: Long = 0,
     val likesCount: Long = 0,
+    val layoutMode: String = "solo",
+    val broadcastSource: String = "camera",
+    val gameTitle: String = "",
     val startedAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 ) {
@@ -500,6 +550,9 @@ data class LiveStream(
                 status = doc.getString("status") ?: "live",
                 viewerCount = doc.getLong("viewerCount") ?: 0L,
                 likesCount = doc.getLong("likesCount") ?: 0L,
+                layoutMode = doc.getString("layoutMode") ?: "solo",
+                broadcastSource = doc.getString("broadcastSource") ?: "camera",
+                gameTitle = doc.getString("gameTitle") ?: "",
                 startedAt = doc.getTimestamp("startedAt"),
                 updatedAt = doc.getTimestamp("updatedAt")
             )
@@ -680,4 +733,30 @@ data class LiveEligibilityResponse(
     val eligibleByAge: Boolean
 )
 
+data class ChatMediaItem(
+    val id: String,
+    val label: String,
+    val kind: String,
+    val url: String,
+    val mimeType: String = ""
+)
 
+data class BiometricEnrollPayload(
+    val biometricCredentialId: String,
+    val biometricPublicKey: String,
+    val biometricType: String,
+    val biometricLabel: String,
+    val biometricEnrolledAt: String
+)
+
+data class ActiveCallSession(
+    val callId: String,
+    val peerUid: String,
+    val peerName: String,
+    val peerHandle: String,
+    val peerAvatar: String,
+    val mode: String,
+    val direction: String,
+    val conversationId: String,
+    val acceptedInitially: Boolean = false
+)

@@ -813,6 +813,7 @@ fun StoryViewerDialog(
                         soundOn = soundOn,
                         onToggleSound = onToggleSound,
                         cropFill = false,
+                        showBottomTimeline = false,
                         modifier = Modifier.fillMaxSize()
                     )
                 }

@@ -1,5 +1,5 @@
 import { auth, db } from '../firebase';
-import { Bytes, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { Bytes, deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { VALIDATION } from './validation';
 
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i;
@@ -382,20 +382,25 @@ async function ensureMediaPersistedFromClient(
   }
   await firstBatch.commit();
 
-  for (let startIdx = firstLimit; startIdx < chunkCount; startIdx += 4) {
-    const endIdx = Math.min(chunkCount, startIdx + 4);
-    const batch = writeBatch(db);
-    for (let i = startIdx; i < endIdx; i += 1) {
-      const start = i * FIRESTORE_MEDIA_CHUNK_BYTES;
-      const slice = allBytes.subarray(start, Math.min(start + FIRESTORE_MEDIA_CHUNK_BYTES, allBytes.length));
-      batch.set(doc(db, 'mediaFiles', fileId, 'chunks', String(i)), {
-        fileId,
-        chunkIndex: i,
-        ownerUid: user.uid,
-        data: Bytes.fromUint8Array(slice),
-      });
+  try {
+    for (let startIdx = firstLimit; startIdx < chunkCount; startIdx += 4) {
+      const endIdx = Math.min(chunkCount, startIdx + 4);
+      const batch = writeBatch(db);
+      for (let i = startIdx; i < endIdx; i += 1) {
+        const start = i * FIRESTORE_MEDIA_CHUNK_BYTES;
+        const slice = allBytes.subarray(start, Math.min(start + FIRESTORE_MEDIA_CHUNK_BYTES, allBytes.length));
+        batch.set(doc(db, 'mediaFiles', fileId, 'chunks', String(i)), {
+          fileId,
+          chunkIndex: i,
+          ownerUid: user.uid,
+          data: Bytes.fromUint8Array(slice),
+        });
+      }
+      await batch.commit();
     }
-    await batch.commit();
+  } catch (err) {
+    await deleteDoc(doc(db, 'mediaFiles', fileId)).catch(() => undefined);
+    throw err;
   }
 }
 

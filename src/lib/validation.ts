@@ -32,6 +32,7 @@ export const VALIDATION = {
   LIVE_MIN_ACCOUNT_DAYS: 210,
   LIVE_TITLE_MIN: 3,
   LIVE_TITLE_MAX: 120,
+  LIVE_GAME_TITLE_MAX: 60,
   LIVE_COMMENT_MAX: 400,
   PAGE_NAME_MIN: 2,
   PAGE_NAME_MAX: 60,
@@ -65,6 +66,24 @@ export const POST_REACTION_LABELS: Record<(typeof POST_REACTIONS)[number], strin
   '🔥': 'Fire',
 };
 
+export const CHAT_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏', '🔥'] as const;
+
+export const CHAT_QUICK_EMOJIS = [
+  '❤️', '😂', '🔥', '👍', '🙌', '😍', '🥳', '😭',
+  '👏', '🙏', '💯', '🚀', '⚡', '👑', '💵', '🇳🇬',
+  '✨', '🤩', '🤝', '😎', '🫶', '🎉', '🎶', '🥂',
+] as const;
+
+export interface ChatMediaItem {
+  id: string;
+  kind: 'sticker' | 'gif';
+  label: string;
+  category: string;
+  tags: string[];
+  emoji: string;
+  url: string;
+}
+
 export const PAGE_CATEGORIES = [
   'Business & Brand',
   'Creator & Public Figure',
@@ -81,6 +100,13 @@ export const LIVE_TOPICS = [
   'Faith & Community',
   'Sports & Gaming',
   'Q&A',
+] as const;
+
+export const LIVE_LAYOUT_MODES = [
+  { id: 'solo', label: 'Solo Window', desc: 'Single full stage feed' },
+  { id: 'split', label: 'Dual Split', desc: 'Camera + Game / Co-Window side by side' },
+  { id: 'game_pip', label: 'Game + Facecam PiP', desc: 'Full game screen with floating camera window' },
+  { id: 'multi_grid', label: '4-Pane Multi-Window', desc: 'Camera, Game, Stage Info & Live Activity grid' },
 ] as const;
 
 export const RELATIONSHIP_OPTIONS = [

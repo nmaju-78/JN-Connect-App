@@ -9,6 +9,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Fingerprint,
   HelpCircle,
   Info,
   KeyRound,
@@ -72,6 +73,9 @@ interface SettingsViewProps {
     newPassword: string,
     currentPinCheck?: string
   ) => Promise<string>;
+  onEnrollBiometric?: (pin?: string) => Promise<void>;
+  onRemoveBiometric?: () => Promise<void>;
+  onVerifyBiometric?: () => Promise<string>;
   onUnblockUser: (blockedUid: string) => Promise<void>;
   onSubmitSupport: (input: {
     category: SupportCategory;
@@ -99,6 +103,9 @@ export function SettingsView({
   onRecoverPin,
   onSendPasswordReset,
   onChangePassword,
+  onEnrollBiometric,
+  onRemoveBiometric,
+  onVerifyBiometric,
   onUnblockUser,
   onSubmitSupport,
   onSignOut,
@@ -128,6 +135,8 @@ export function SettingsView({
   const [pinVerifyPassword, setPinVerifyPassword] = useState('');
   const [forgotPinMode, setForgotPinMode] = useState(false);
   const [sendingReset, setSendingReset] = useState(false);
+  const [biometricPinInput, setBiometricPinInput] = useState('');
+  const [biometricBusy, setBiometricBusy] = useState(false);
 
   // Help & Support
   const [supportCategory, setSupportCategory] = useState<SupportCategory>('Wallet & Payments');
@@ -185,6 +194,52 @@ export function SettingsView({
       setStatusMessage('Preference updated.');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to save preference.');
+    }
+  };
+
+  const handleEnrollBiometric = async () => {
+    if (!onEnrollBiometric) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setBiometricBusy(true);
+    try {
+      await onEnrollBiometric(biometricPinInput || undefined);
+      setBiometricPinInput('');
+      setStatusMessage('Fingerprint / Face ID enrolled and linked to your JN Wallet.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to enable Fingerprint / Face ID.');
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
+  const handleTestBiometric = async () => {
+    if (!onVerifyBiometric) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setBiometricBusy(true);
+    try {
+      await onVerifyBiometric();
+      setStatusMessage('Fingerprint / Face ID verified cleanly.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Biometric test failed.');
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
+  const handleRemoveBiometric = async () => {
+    if (!onRemoveBiometric) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setBiometricBusy(true);
+    try {
+      await onRemoveBiometric();
+      setStatusMessage('Fingerprint / Face ID removed from this wallet.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to remove biometrics.');
+    } finally {
+      setBiometricBusy(false);
     }
   };
 
@@ -663,13 +718,23 @@ export function SettingsView({
               <SettingsRow
                 icon={Shield}
                 title="Security Settings"
-                subtitle="Verification, login alerts & payment confirmation"
+                subtitle={
+                  settings.biometricCredentialId
+                    ? `Fingerprint/Face ID & PIN protected`
+                    : 'Verification, biometrics & login alerts'
+                }
                 onClick={() => openSection('security')}
               />
               <SettingsRow
                 icon={ShieldAlert}
-                title="Wallet PIN Settings"
-                subtitle={settings.pinSet ? '4-digit PIN active (hashed)' : 'Required before transfers & bill payments'}
+                title="Wallet PIN & Biometrics"
+                subtitle={
+                  settings.biometricCredentialId
+                    ? `4-digit PIN & ${settings.biometricLabel || 'Biometrics'} active`
+                    : settings.pinSet
+                    ? '4-digit PIN active (hashed)'
+                    : 'Required before transfers & bill payments'
+                }
                 onClick={() => openSection('wallet_pin')}
               />
               <SettingsRow
@@ -1031,6 +1096,77 @@ export function SettingsView({
                   {settings.pinSet ? 'Enabled (scrypt salted hash)' : 'Not Set'}
                 </span>
               </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Fingerprint / Face ID</span>
+                <span className={`font-semibold ${settings.biometricCredentialId ? 'text-emerald-700' : 'text-slate-600'}`}>
+                  {settings.biometricCredentialId ? settings.biometricLabel || 'Active Passkey' : 'Not Enrolled'}
+                </span>
+              </div>
+            </div>
+
+            {/* Fingerprint / Face ID Card */}
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Fingerprint className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-bold text-slate-900">Fingerprint & Face ID Wallet Lock</p>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Unlock your Wallet and approve Naira transfers with Face ID, Touch ID, Windows Hello, or Android Biometrics.
+                  </p>
+                </div>
+              </div>
+
+              {!settings.biometricCredentialId ? (
+                <div className="space-y-2.5">
+                  {settings.pinSet && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Enter Current 4-Digit Wallet PIN to Enroll Biometrics
+                      </label>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={biometricPinInput}
+                        onChange={(e) => setBiometricPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                        placeholder="••••"
+                        className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-200 bg-white font-mono-num text-base tracking-[0.35em] text-center"
+                      />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={biometricBusy}
+                    onClick={() => void handleEnrollBiometric()}
+                    className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  >
+                    {biometricBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Fingerprint className="w-4 h-4" />}
+                    <span>Enable Fingerprint / Face ID</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={biometricBusy}
+                    onClick={() => void handleTestBiometric()}
+                    className="min-h-[42px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    {biometricBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Fingerprint className="w-4 h-4" />}
+                    <span>Test Fingerprint / Face ID</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={biometricBusy}
+                    onClick={() => void handleRemoveBiometric()}
+                    className="min-h-[42px] rounded-xl bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    Remove Biometrics
+                  </button>
+                </div>
+              )}
             </div>
 
             <ToggleRow
@@ -1047,7 +1183,7 @@ export function SettingsView({
             />
             <ToggleRow
               label="Device Quick-Lock Preference"
-              description="Prompt PIN verification when switching into sensitive wallet actions"
+              description="Prompt PIN or Biometric verification when switching into sensitive wallet actions"
               checked={settings.biometricLock}
               onChange={(v) => void handleToggleSetting('biometricLock', v)}
             />
@@ -1321,11 +1457,16 @@ export function SettingsView({
         {/* 9. About JN CONNECT */}
         {section === 'about' && (
           <div className="p-5 sm:p-6 space-y-4 text-sm text-slate-700 leading-relaxed">
-            <div>
-              <h2 className="font-display text-base font-bold text-slate-900">JN CONNECT</h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Social Networking, Short Video Reels & Nigerian Naira Mobile Wallet
-              </p>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900">JN CONNECT</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Social Networking, Short Video Reels & Nigerian Naira Mobile Wallet
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] font-mono-num font-bold text-emerald-700 shrink-0">
+                v2.3.0
+              </span>
             </div>
             <p className="text-xs leading-relaxed">
               JN CONNECT unifies community social posts, vertical mobile video reels, private direct messaging, and OPay-inspired Nigerian Naira (₦) peer transfers and bill payments on Android, iPhone, and desktop browsers.

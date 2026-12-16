@@ -36,8 +36,11 @@ import type {
   BlockedUser,
   Conversation,
   DirectMessage,
+  DirectMessageType,
   FollowRelation,
+  LiveBroadcastSource,
   LiveComment,
+  LiveLayoutMode,
   LiveStream,
   LiveTopic,
   MediaType,
@@ -91,6 +94,7 @@ export interface WalletProcessInput {
   type: Exclude<TransactionType, 'bill_pay' | 'topup'>;
   amount: number;
   pin?: string;
+  biometricToken?: string;
   note?: string;
   recipient?: PublicProfile;
   notifyInChat?: boolean;
@@ -1075,12 +1079,18 @@ export function useSocialData(
     async (
       target: PublicProfile,
       rawText: string,
-      messageType: 'text' | 'payment' = 'text',
-      paymentAmount = 0
+      messageType: DirectMessageType = 'text',
+      paymentAmount = 0,
+      options?: {
+        mediaUrl?: string;
+        mediaDurationSec?: number;
+        replyTo?: { id: string; senderUid: string; text: string };
+      }
     ) => {
       if (!uid || !profile || target.uid === uid) return;
       const text = rawText.trim().slice(0, VALIDATION.MESSAGE_MAX);
-      if (!text) return;
+      const mediaUrl = (options?.mediaUrl || '').trim().slice(0, VALIDATION.MEDIA_URL_MAX);
+      if (!text && !mediaUrl) return;
 
       const normalizeParticipant = (p: PublicProfile) => {
         const cleanName = (p.displayName || '').trim();
@@ -1104,16 +1114,48 @@ export function useSocialData(
       const pB = normalizeParticipant(firstIsMe ? target : profile);
       const now = serverTimestamp();
 
-      let convExists = false;
+      const summaryText = text
+        ? text.slice(0, 500)
+        : messageType === 'image'
+        ? '📷 Photo'
+        : messageType === 'video'
+        ? '🎥 Video'
+        : messageType === 'audio'
+        ? '🎤 Voice note'
+        : messageType === 'gif'
+        ? '🎞️ GIF'
+        : messageType === 'sticker'
+        ? '✨ Sticker'
+        : messageType === 'call'
+        ? '📞 Call'
+        : 'Message';
+
+      let existingConvData: Partial<Conversation> | null = null;
       try {
         const snap = await getDoc(convRef);
-        convExists = snap.exists();
+        if (snap.exists()) {
+          existingConvData = snap.data() as Partial<Conversation>;
+        }
       } catch (error) {
         handleFirestoreError(error, OperationType.GET, `conversations/${convId}`);
       }
 
+      const prevUnreadA = Math.max(0, Number(existingConvData?.unreadCountA || 0));
+      const prevUnreadB = Math.max(0, Number(existingConvData?.unreadCountB || 0));
+      const readAndUnreadFields = firstIsMe
+        ? {
+            lastReadAtA: now,
+            unreadCountA: 0,
+            unreadCountB: Math.min(9999, prevUnreadB + 1),
+          }
+        : {
+            lastReadAtB: now,
+            unreadCountB: 0,
+            unreadCountA: Math.min(9999, prevUnreadA + 1),
+          };
+
       const batch = writeBatch(db);
-      if (!convExists) {
+      if (!existingConvData) {
         batch.set(convRef, {
           id: convId,
           participantUids: sorted,
@@ -1125,20 +1167,24 @@ export function useSocialData(
           participantBHandle: pB.handle,
           participantAAvatar: pA.avatarUrl,
           participantBAvatar: pB.avatarUrl,
-          lastMessage: text.slice(0, 500),
+          lastMessage: summaryText,
+          lastMessageType: messageType,
           lastSenderUid: uid,
+          ...readAndUnreadFields,
           createdAt: now,
           updatedAt: now,
         });
       } else {
         batch.update(convRef, {
-          lastMessage: text.slice(0, 500),
+          lastMessage: summaryText,
+          lastMessageType: messageType,
           lastSenderUid: uid,
+          ...readAndUnreadFields,
           updatedAt: now,
         });
       }
 
-      batch.set(msgRef, {
+      const msgPayload: Record<string, unknown> = {
         id: msgRef.id,
         conversationId: convId,
         participantUids: sorted,
@@ -1147,7 +1193,20 @@ export function useSocialData(
         messageType,
         paymentAmount,
         createdAt: now,
-      });
+      };
+      if (mediaUrl) {
+        msgPayload.mediaUrl = mediaUrl;
+      }
+      if (typeof options?.mediaDurationSec === 'number' && options.mediaDurationSec > 0) {
+        msgPayload.mediaDurationSec = Math.min(3600, Math.round(options.mediaDurationSec));
+      }
+      if (options?.replyTo?.id) {
+        msgPayload.replyToId = options.replyTo.id.slice(0, 128);
+        msgPayload.replyToSenderUid = options.replyTo.senderUid.slice(0, 128);
+        msgPayload.replyToText = options.replyTo.text.trim().slice(0, 200);
+      }
+
+      batch.set(msgRef, msgPayload);
 
       try {
         await batch.commit();
@@ -1156,6 +1215,136 @@ export function useSocialData(
       }
     },
     [uid, profile]
+  );
+
+  const markConversationRead = useCallback(
+    async (conv: Conversation) => {
+      if (!uid) return;
+      const isA = conv.participantA === uid;
+      if (!isA && conv.participantB !== uid) return;
+      const myUnread = isA ? Number(conv.unreadCountA || 0) : Number(conv.unreadCountB || 0);
+      const myLastReadMs = (isA ? conv.lastReadAtA?.toMillis?.() : conv.lastReadAtB?.toMillis?.()) ?? 0;
+      const updatedMs = conv.updatedAt?.toMillis?.() ?? 0;
+      if (myUnread === 0 && (conv.lastSenderUid === uid || myLastReadMs >= updatedMs)) {
+        return;
+      }
+      try {
+        await updateDoc(
+          doc(db, 'conversations', conv.id),
+          isA
+            ? { lastReadAtA: serverTimestamp(), unreadCountA: 0 }
+            : { lastReadAtB: serverTimestamp(), unreadCountB: 0 }
+        );
+      } catch {
+        // Non-blocking read-receipt sync
+      }
+    },
+    [uid]
+  );
+
+  const toggleMessageReaction = useCallback(
+    async (
+      conversationId: string,
+      messageId: string,
+      emoji: string,
+      currentReactions?: Record<string, string>
+    ) => {
+      if (!uid) return;
+      const nextReactions: Record<string, string> = {};
+      if (currentReactions) {
+        Object.entries(currentReactions).forEach(([k, v]) => {
+          if (k && typeof v === 'string' && v) nextReactions[k] = v;
+        });
+      }
+      if (nextReactions[uid] === emoji) {
+        delete nextReactions[uid];
+      } else {
+        nextReactions[uid] = emoji;
+      }
+      try {
+        await updateDoc(doc(db, 'conversations', conversationId, 'messages', messageId), {
+          reactions: nextReactions,
+        });
+      } catch (error) {
+        handleFirestoreError(
+          error,
+          OperationType.UPDATE,
+          `conversations/${conversationId}/messages/${messageId}`
+        );
+      }
+    },
+    [uid]
+  );
+
+  const editDirectMessage = useCallback(
+    async (conversationId: string, messageId: string, rawText: string, isLastMessage: boolean) => {
+      if (!uid) return;
+      const text = rawText.trim().slice(0, VALIDATION.MESSAGE_MAX);
+      if (!text) return;
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'conversations', conversationId, 'messages', messageId), {
+        text,
+        edited: true,
+        editedAt: now,
+      });
+      if (isLastMessage) {
+        batch.update(doc(db, 'conversations', conversationId), {
+          lastMessage: text.slice(0, 500),
+          lastSenderUid: uid,
+          updatedAt: now,
+        });
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(
+          error,
+          OperationType.UPDATE,
+          `conversations/${conversationId}/messages/${messageId}`
+        );
+      }
+    },
+    [uid]
+  );
+
+  const unsendDirectMessage = useCallback(
+    async (conversationId: string, msg: DirectMessage, isLastMessage: boolean) => {
+      if (!uid || msg.senderUid !== uid || msg.messageType === 'payment') return;
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'conversations', conversationId, 'messages', msg.id), {
+        text: 'This message was unsent',
+        mediaUrl: '',
+        deleted: true,
+        editedAt: now,
+      });
+      if (isLastMessage) {
+        batch.update(doc(db, 'conversations', conversationId), {
+          lastMessage: 'Message unsent',
+          lastMessageType: 'text',
+          lastSenderUid: uid,
+          updatedAt: now,
+        });
+      }
+      try {
+        await batch.commit();
+        if (msg.mediaUrl && msg.mediaUrl.startsWith('/api/media/')) {
+          const filename = msg.mediaUrl.slice('/api/media/'.length).split('?')[0];
+          const fileId = filename.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+          if (fileId) {
+            void deleteDoc(doc(db, 'mediaFiles', fileId)).catch(() => undefined);
+          }
+        }
+      } catch (error) {
+        handleFirestoreError(
+          error,
+          OperationType.UPDATE,
+          `conversations/${conversationId}/messages/${msg.id}`
+        );
+      }
+    },
+    [uid]
   );
 
   const lookupPaymentRecipient = useCallback(
@@ -1687,8 +1876,8 @@ export function useSocialData(
         throw new Error(amtErr);
       }
 
-      if (!settings?.pinSet) {
-        throw new Error('Set up a 4-digit Wallet PIN in Security / Wallet PIN Settings before making payments.');
+      if (!settings?.pinSet && !input.biometricToken) {
+        throw new Error('Set up a 4-digit Wallet PIN or Fingerprint / Face ID in Settings before making payments.');
       }
 
       const txDocRef = doc(db, 'walletTransactions', input.idempotencyKey);
@@ -1710,6 +1899,7 @@ export function useSocialData(
           amount: rounded,
           availableBalance: wallet.balance,
           pin: input.pin,
+          biometricToken: input.biometricToken,
           pinHash: settings?.pinHash || '',
           note: input.note,
           accountHolderName: input.accountHolderName || profile.displayName,
@@ -1853,7 +2043,13 @@ export function useSocialData(
   );
 
   const startLiveStream = useCallback(
-    async (input: { title: string; topic: LiveTopic }): Promise<string> => {
+    async (input: {
+      title: string;
+      topic: LiveTopic;
+      layoutMode?: LiveLayoutMode;
+      broadcastSource?: LiveBroadcastSource;
+      gameTitle?: string;
+    }): Promise<string> => {
       if (!uid || !profile) throw new Error('Complete your profile first.');
       const eligibility = getLiveEligibility(
         profile.followersCount,
@@ -1871,6 +2067,10 @@ export function useSocialData(
         throw new Error(`Enter a live title (${VALIDATION.LIVE_TITLE_MIN}–${VALIDATION.LIVE_TITLE_MAX} characters).`);
       }
 
+      const layoutMode: LiveLayoutMode = input.layoutMode || 'solo';
+      const broadcastSource: LiveBroadcastSource = input.broadcastSource || 'camera';
+      const gameTitle = (input.gameTitle || '').trim().slice(0, VALIDATION.LIVE_GAME_TITLE_MAX);
+
       const streamRef = doc(collection(db, 'liveStreams'));
       const now = serverTimestamp();
       const { safeName, safeHandle, safeAvatar } = normalizeProfileFields(profile);
@@ -1887,6 +2087,9 @@ export function useSocialData(
         status: 'live',
         viewerCount: 0,
         likesCount: 0,
+        layoutMode,
+        broadcastSource,
+        gameTitle,
         startedAt: now,
         updatedAt: now,
       });
@@ -1899,6 +2102,30 @@ export function useSocialData(
       }
     },
     [uid, profile]
+  );
+
+  const updateLiveLayout = useCallback(
+    async (
+      streamId: string,
+      patch: {
+        layoutMode: LiveLayoutMode;
+        broadcastSource: LiveBroadcastSource;
+        gameTitle?: string;
+      }
+    ) => {
+      if (!uid) return;
+      try {
+        await updateDoc(doc(db, 'liveStreams', streamId), {
+          layoutMode: patch.layoutMode,
+          broadcastSource: patch.broadcastSource,
+          gameTitle: (patch.gameTitle || '').trim().slice(0, VALIDATION.LIVE_GAME_TITLE_MAX),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        console.warn('Unable to update live layout:', error);
+      }
+    },
+    [uid]
   );
 
   const endLiveStream = useCallback(
@@ -2458,6 +2685,10 @@ export function useSocialData(
     unblockUser,
     submitSupportTicket,
     sendDirectMessage,
+    markConversationRead,
+    toggleMessageReaction,
+    editDirectMessage,
+    unsendDirectMessage,
     lookupPaymentRecipient,
     initializePaystackDeposit,
     verifyPaystackDeposit,
@@ -2469,6 +2700,7 @@ export function useSocialData(
     executeWalletTransaction,
     verifyWalletPin,
     startLiveStream,
+    updateLiveLayout,
     endLiveStream,
     joinLiveViewer,
     leaveLiveViewer,
@@ -2542,7 +2774,7 @@ export function useConversationMessages(conversationId: string | null, currentUi
       query(
         collection(db, 'conversations', conversationId, 'messages'),
         where('participantUids', 'array-contains', currentUid),
-        limit(50)
+        limit(100)
       ),
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as DirectMessage);

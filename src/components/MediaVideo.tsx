@@ -1,9 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ExternalLink,
+  Gauge,
   Loader2,
+  Maximize2,
+  Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
+  RotateCw,
   Trash2,
   Volume2,
   VolumeX,
@@ -29,6 +34,16 @@ interface MediaVideoProps {
 
 type VideoErrorKind = 'missing' | 'codec' | null;
 
+const SPEED_OPTIONS = [1, 1.25, 1.5, 2] as const;
+
+function formatVideoTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const total = Math.floor(sec);
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
 export function MediaVideo({
   postId,
   src,
@@ -50,9 +65,24 @@ export function MediaVideo({
   const [errorKind, setErrorKind] = useState<VideoErrorKind>(null);
   const [deleting, setDeleting] = useState(false);
   const [hydratedUrl, setHydratedUrl] = useState<string | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [speedIndex, setSpeedIndex] = useState(0);
+  const [skipFeedback, setSkipFeedback] = useState<string | null>(null);
 
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const hydratedBlobRef = useRef<string | null>(null);
   const attemptedHydrationRef = useRef(false);
+  const skipTimerRef = useRef<number | null>(null);
+
+  const attachVideoRef = useCallback(
+    (el: HTMLVideoElement | null) => {
+      localVideoRef.current = el;
+      videoRefCallback(el);
+    },
+    [videoRefCallback]
+  );
 
   useEffect(() => {
     attemptedHydrationRef.current = false;
@@ -63,16 +93,29 @@ export function MediaVideo({
     setHydratedUrl(null);
     setIsLoading(true);
     setErrorKind(null);
+    setCurrentTime(0);
+    setDuration(0);
+    setSkipFeedback(null);
   }, [src, retryCount]);
 
   useEffect(() => {
     return () => {
+      if (skipTimerRef.current) {
+        window.clearTimeout(skipTimerRef.current);
+      }
       if (hydratedBlobRef.current) {
         URL.revokeObjectURL(hydratedBlobRef.current);
         hydratedBlobRef.current = null;
       }
     };
   }, []);
+
+  const playbackRate = SPEED_OPTIONS[speedIndex];
+  useEffect(() => {
+    if (localVideoRef.current) {
+      localVideoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate]);
 
   const rawEffectiveSrc =
     retryCount > 0
@@ -123,6 +166,70 @@ export function MediaVideo({
       await onDeletePost();
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const toggleLocalPlay = () => {
+    if (onTogglePlay) {
+      onTogglePlay();
+      return;
+    }
+    const vid = localVideoRef.current;
+    if (!vid) return;
+    if (vid.paused) {
+      void vid.play().catch(() => undefined);
+    } else {
+      vid.pause();
+    }
+  };
+
+  const cycleSpeed = () => {
+    setSpeedIndex((prev) => (prev + 1) % SPEED_OPTIONS.length);
+  };
+
+  const handleSeek = (val: number) => {
+    const vid = localVideoRef.current;
+    if (!vid || !Number.isFinite(val)) return;
+    vid.currentTime = val;
+    setCurrentTime(val);
+  };
+
+  const seekBySeconds = (deltaSeconds: number) => {
+    const vid = localVideoRef.current;
+    if (!vid) return;
+    const totalDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : duration;
+    const maxTime = totalDur > 0 ? totalDur : Infinity;
+    const nextTime = Math.max(0, Math.min(maxTime, (vid.currentTime || 0) + deltaSeconds));
+    vid.currentTime = nextTime;
+    setCurrentTime(nextTime);
+    setSkipFeedback(deltaSeconds < 0 ? '-10s' : '+10s');
+    if (skipTimerRef.current) {
+      window.clearTimeout(skipTimerRef.current);
+    }
+    skipTimerRef.current = window.setTimeout(() => {
+      setSkipFeedback(null);
+    }, 650);
+  };
+
+  const handlePiP = async () => {
+    const vid = localVideoRef.current;
+    if (!vid || !('pictureInPictureEnabled' in document) || !document.pictureInPictureEnabled) return;
+    try {
+      if (document.pictureInPictureElement === vid) {
+        await document.exitPictureInPicture();
+      } else {
+        await vid.requestPictureInPicture();
+      }
+    } catch {
+      // ignore PiP restriction
+    }
+  };
+
+  const handleFullscreen = () => {
+    const vid = localVideoRef.current;
+    if (!vid) return;
+    if (vid.requestFullscreen) {
+      void vid.requestFullscreen().catch(() => undefined);
     }
   };
 
@@ -196,34 +303,55 @@ export function MediaVideo({
 
   const cleanSrc = effectiveSrc.split('?')[0].split('#')[0].toLowerCase();
   const isQuickTimeMov = cleanSrc.endsWith('.mov');
+  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const supportsPiP = typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
 
   return (
-    <div className={`relative bg-black flex items-center justify-center overflow-hidden ${containerSizeClass}`}>
+    <div className={`group relative bg-black flex items-center justify-center overflow-hidden ${containerSizeClass}`}>
       <video
         key={`${postId}_vid_${retryCount}_${hydratedUrl ? 'b' : 's'}`}
-        ref={videoRefCallback}
+        ref={attachVideoRef}
         src={isQuickTimeMov ? undefined : effectiveSrc}
-        controls={controls}
+        controls={false}
         playsInline
         loop
         preload="metadata"
         muted={muted}
         onLoadStart={() => setIsLoading(true)}
-        onLoadedMetadata={() => setIsLoading(false)}
+        onLoadedMetadata={(e) => {
+          setIsLoading(false);
+          const vid = e.currentTarget;
+          vid.playbackRate = playbackRate;
+          if (Number.isFinite(vid.duration)) setDuration(vid.duration);
+        }}
         onLoadedData={() => setIsLoading(false)}
         onCanPlay={() => setIsLoading(false)}
         onCanPlayThrough={() => setIsLoading(false)}
         onWaiting={() => setIsLoading(true)}
-        onPlaying={() => setIsLoading(false)}
-        onEnded={() => setIsLoading(false)}
-        onTimeUpdate={() => {
-          if (isLoading) setIsLoading(false);
+        onPlaying={() => {
+          setIsLoading(false);
+          setPlaying(true);
         }}
-        onPlay={onPlay}
-        onPause={onPause}
+        onEnded={() => setIsLoading(false)}
+        onTimeUpdate={(e) => {
+          if (isLoading) setIsLoading(false);
+          const vid = e.currentTarget;
+          setCurrentTime(vid.currentTime || 0);
+          if (Number.isFinite(vid.duration) && vid.duration > 0) {
+            setDuration(vid.duration);
+          }
+        }}
+        onPlay={() => {
+          setPlaying(true);
+          onPlay();
+        }}
+        onPause={() => {
+          setPlaying(false);
+          onPause();
+        }}
         onVolumeChange={onVolumeChange}
         onError={() => void diagnosePlaybackError()}
-        onClick={isReels ? onTogglePlay : undefined}
+        onClick={toggleLocalPlay}
         className={videoSizeClass}
       >
         {isQuickTimeMov && (
@@ -244,28 +372,216 @@ export function MediaVideo({
         </div>
       )}
 
+      {skipFeedback && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
+          <div className="px-4 py-2 rounded-full bg-black/75 border border-white/15 backdrop-blur-md text-white text-sm font-bold font-mono-num shadow-lg">
+            {skipFeedback}
+          </div>
+        </div>
+      )}
+
       {isReels && isPaused && !isLoading && (
         <button
           type="button"
-          onClick={onTogglePlay}
+          onClick={toggleLocalPlay}
           aria-label="Play video"
           className="absolute inset-0 flex items-center justify-center bg-black/25 cursor-pointer"
         >
-          <div className="w-16 h-16 rounded-full bg-black/60 backdrop-blur-md text-white flex items-center justify-center">
+          <div className="w-16 h-16 rounded-full bg-black/65 border border-white/20 backdrop-blur-md text-white flex items-center justify-center shadow-lg">
             <Play className="w-7 h-7 ml-0.5 fill-current" />
           </div>
         </button>
       )}
 
-      {!isReels && (
-        <button
-          type="button"
-          onClick={onToggleMute}
-          aria-label={muted ? 'Unmute video' : 'Mute video'}
-          className="absolute top-3 right-3 z-10 min-h-[38px] min-w-[38px] rounded-xl bg-black/60 hover:bg-black/80 backdrop-blur-sm text-white flex items-center justify-center cursor-pointer"
+      {/* Reels Scrubber + Previous 10s / Play-Pause / Next 10s Transport Bar */}
+      {isReels && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-x-0 bottom-0 z-20 px-3 pt-4 pb-2.5 bg-gradient-to-t from-black/90 via-black/65 to-transparent space-y-2"
         >
-          {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-        </button>
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 h-1.5 rounded-full bg-white/25 overflow-hidden">
+              <div
+                className="h-full bg-emerald-400 transition-all duration-150"
+                style={{ width: `${progressPct}%` }}
+              />
+              {duration > 0 && (
+                <input
+                  type="range"
+                  min={0}
+                  max={duration}
+                  step={0.1}
+                  value={currentTime}
+                  onChange={(e) => handleSeek(Number(e.target.value))}
+                  aria-label="Seek reel"
+                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                />
+              )}
+            </div>
+            <span className="text-[10px] font-mono-num text-white/85 shrink-0">
+              {formatVideoTime(currentTime)}/{formatVideoTime(duration)}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  seekBySeconds(-10);
+                }}
+                aria-label="Previous 10 seconds"
+                title="Previous 10 seconds"
+                className="min-h-[36px] px-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>10s</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleLocalPlay();
+                }}
+                aria-label={isPaused || !playing ? 'Play reel' : 'Pause reel'}
+                title={isPaused || !playing ? 'Play' : 'Pause'}
+                className="w-9 h-9 rounded-full bg-emerald-500 hover:bg-emerald-400 text-white flex items-center justify-center shadow cursor-pointer shrink-0"
+              >
+                {isPaused || !playing ? (
+                  <Play className="w-4 h-4 ml-0.5 fill-current" />
+                ) : (
+                  <Pause className="w-4 h-4 fill-current" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  seekBySeconds(10);
+                }}
+                aria-label="Next 10 seconds"
+                title="Next 10 seconds"
+                className="min-h-[36px] px-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>10s</span>
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                cycleSpeed();
+              }}
+              aria-label="Playback speed"
+              className="min-h-[32px] px-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-[11px] font-mono-num font-bold cursor-pointer"
+            >
+              {playbackRate}x
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Feed & Profile Enhanced Video Controls */}
+      {!isReels && (
+        <>
+          <div className="absolute top-3 right-3 z-10 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={cycleSpeed}
+              aria-label="Playback speed"
+              className="min-h-[36px] px-2.5 rounded-xl bg-black/65 hover:bg-black/85 backdrop-blur-sm text-white text-[11px] font-mono-num font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Gauge className="w-3.5 h-3.5" />
+              <span>{playbackRate}x</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={muted ? 'Unmute video' : 'Mute video'}
+              className="min-h-[36px] min-w-[36px] rounded-xl bg-black/65 hover:bg-black/85 backdrop-blur-sm text-white flex items-center justify-center cursor-pointer"
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+          </div>
+
+          {controls && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute inset-x-0 bottom-0 z-10 px-3 py-2 bg-gradient-to-t from-black/85 via-black/55 to-transparent flex items-center gap-1.5"
+            >
+              <button
+                type="button"
+                onClick={() => seekBySeconds(-10)}
+                aria-label="Previous 10 seconds"
+                title="-10s"
+                className="min-h-[34px] px-2 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">10s</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleLocalPlay}
+                aria-label={playing ? 'Pause video' : 'Play video'}
+                className="min-h-[34px] min-w-[34px] rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white flex items-center justify-center cursor-pointer shrink-0"
+              >
+                {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => seekBySeconds(10)}
+                aria-label="Next 10 seconds"
+                title="+10s"
+                className="min-h-[34px] px-2 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <span className="hidden sm:inline">10s</span>
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+
+              <input
+                type="range"
+                min={0}
+                max={duration > 0 ? duration : 1}
+                step={0.1}
+                value={duration > 0 ? currentTime : 0}
+                onChange={(e) => handleSeek(Number(e.target.value))}
+                aria-label="Seek video timeline"
+                className="flex-1 accent-emerald-500 h-1.5 cursor-pointer"
+              />
+
+              <span className="text-[11px] font-mono-num text-white/90 shrink-0">
+                {formatVideoTime(currentTime)} / {formatVideoTime(duration)}
+              </span>
+
+              {supportsPiP && (
+                <button
+                  type="button"
+                  onClick={() => void handlePiP()}
+                  aria-label="Picture in picture"
+                  className="min-h-[34px] min-w-[34px] rounded-lg bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  <PictureInPicture2 className="w-4 h-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleFullscreen}
+                aria-label="Fullscreen video"
+                className="min-h-[34px] min-w-[34px] rounded-lg bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <Maximize2 className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

@@ -1,5 +1,7 @@
 package com.jnconnect.app.ui.screens
 
+import android.app.Activity
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,13 +25,19 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Pin
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,6 +49,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -57,7 +67,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.firebase.auth.FirebaseUser
+import com.jnconnect.app.BuildConfig
 import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.data.ServerConfig
 import com.jnconnect.app.model.BlockedUser
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.model.UserAccount
@@ -75,6 +87,8 @@ import com.jnconnect.app.ui.theme.Slate700
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.ui.theme.SurfaceBg
 import com.jnconnect.app.util.Validation
+import com.jnconnect.app.util.WalletBiometricHelper
+import com.jnconnect.app.util.WalletBiometricHelper.findFragmentActivity
 import kotlinx.coroutines.launch
 
 enum class SettingsSection(val title: String) {
@@ -101,15 +115,33 @@ fun SettingsScreen(
     initialSection: SettingsSection = SettingsSection.MENU,
     onBackToProfile: () -> Unit,
     onOpenEditProfile: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onEnrollBiometric: suspend (FragmentActivity, String?) -> String,
+    onVerifyBiometric: suspend (FragmentActivity, String, String) -> String,
+    onRemoveBiometric: suspend () -> Unit
 ) {
+    val context = LocalContext.current
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
+    val bioAvailability = remember(context) { WalletBiometricHelper.getAvailability(context) }
     val scope = rememberCoroutineScope()
+    DisposableEffect(context) {
+        val window = (context as? Activity)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
     var section by remember(initialSection) { mutableStateOf(initialSection) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
     var phoneInput by remember(account) { mutableStateOf(account?.phone ?: "") }
+    var emailVerifiedState by remember(firebaseUser.uid, firebaseUser.isEmailVerified) {
+        mutableStateOf(firebaseUser.isEmailVerified)
+    }
+    var serverUrlInput by remember { mutableStateOf(ServerConfig.getApiBaseUrl()) }
+    var downloadingZip by remember { mutableStateOf(false) }
     var currentPw by remember { mutableStateOf("") }
     var newPw by remember { mutableStateOf("") }
     var confirmPw by remember { mutableStateOf("") }
@@ -122,6 +154,7 @@ fun SettingsScreen(
     var supportCat by remember { mutableStateOf("Wallet & Payments") }
     var supportSub by remember { mutableStateOf("") }
     var supportMsg by remember { mutableStateOf("") }
+    var bioVerifyPin by remember { mutableStateOf("") }
 
     val acctNum = profile.accountNumber.ifBlank { Validation.deriveAccountNumber(profile.uid) }
 
@@ -184,7 +217,11 @@ fun SettingsScreen(
                             HorizontalDivider(color = Slate200)
                             SettingsNavRow(Icons.Default.Notifications, "Notification Settings", "Likes, comments, chat & payment alerts") { section = SettingsSection.NOTIFICATIONS }
                             HorizontalDivider(color = Slate200)
-                            SettingsNavRow(Icons.Default.Security, "Security Settings", "Verification, login alerts & confirmation") { section = SettingsSection.SECURITY }
+                            SettingsNavRow(
+                                Icons.Default.Security,
+                                "Security Settings",
+                                "Fingerprint, Face ID, login alerts & confirmation"
+                            ) { section = SettingsSection.SECURITY }
                             HorizontalDivider(color = Slate200)
                             SettingsNavRow(
                                 Icons.Default.Pin,
@@ -222,7 +259,7 @@ fun SettingsScreen(
                             if (displayEmail.isNotBlank()) {
                                 InfoLine(
                                     "Email Status",
-                                    if (firebaseUser.isEmailVerified) "Verified" else "Pending verification"
+                                    if (emailVerifiedState) "Verified" else "Pending verification"
                                 )
                             }
                             if (verifiedPhone.isNotBlank()) {
@@ -230,7 +267,7 @@ fun SettingsScreen(
                             }
                             InfoLine("Username", "@${profile.handle}")
                             InfoLine("Wallet Account No.", acctNum)
-                            if (displayEmail.isNotBlank() && !firebaseUser.isEmailVerified) {
+                            if (displayEmail.isNotBlank() && !emailVerifiedState) {
                                 Spacer(modifier = Modifier.height(8.dp))
                                 OutlinedButton(
                                     onClick = {
@@ -247,6 +284,32 @@ fun SettingsScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text("Send Email Verification Link", fontSize = 12.sp)
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true; errorMsg = null; statusMsg = null
+                                            runCatching { repository.reloadCurrentUser() }
+                                                .onSuccess { verifiedNow ->
+                                                    emailVerifiedState = verifiedNow
+                                                    statusMsg = if (verifiedNow) {
+                                                        "Email verified successfully!"
+                                                    } else {
+                                                        "Still pending verification. Open the link in your email inbox, then tap Refresh again."
+                                                    }
+                                                }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    enabled = !busy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Refresh Verification Status", fontSize = 12.sp)
                                 }
                             }
                             Spacer(modifier = Modifier.height(10.dp))
@@ -410,16 +473,136 @@ fun SettingsScreen(
                 SettingsSection.SECURITY -> {
                     item {
                         JnCard {
-                            InfoLine("Email Verified", if (firebaseUser.isEmailVerified) "Verified" else "Pending")
+                            InfoLine("Email Verified", if (emailVerifiedState) "Verified" else "Pending")
                             InfoLine("Wallet PIN", if (settings.pinSet) "Enabled (scrypt)" else "Not Set")
+                            InfoLine(
+                                "Fingerprint / Face ID",
+                                when {
+                                    settings.biometricCredentialId.isBlank() -> "Not Set"
+                                    settings.biometricType == "android_ecdsa" -> settings.biometricLabel.ifBlank { "Android Biometric Ready" }
+                                    else -> "${settings.biometricLabel.ifBlank { "Web Passkey" }} (Web only)"
+                                }
+                            )
                             ToggleSettingRow("Two-Step Payment Review", settings.twoFactorPrompt) { v ->
                                 scope.launch { repository.saveSettings(profile.uid, mapOf("twoFactorPrompt" to v)); statusMsg = "Saved." }
                             }
                             ToggleSettingRow("Sign-In Alerts", settings.loginAlerts) { v ->
                                 scope.launch { repository.saveSettings(profile.uid, mapOf("loginAlerts" to v)); statusMsg = "Saved." }
                             }
-                            ToggleSettingRow("Quick-Lock Prompt", settings.biometricLock) { v ->
+                            ToggleSettingRow("Biometric Wallet Unlock", settings.biometricLock) { v ->
                                 scope.launch { repository.saveSettings(profile.uid, mapOf("biometricLock" to v)); statusMsg = "Saved." }
+                            }
+                        }
+                    }
+
+                    item {
+                        JnCard {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Fingerprint & Face ID Wallet Lock", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Slate900)
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Use your device Fingerprint or Face Unlock (hardware Android Keystore ECDSA) to unlock your Naira Wallet and authorize payments instead of typing your PIN.",
+                                fontSize = 12.sp,
+                                color = Slate500
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (bioAvailability.available) Emerald50 else Rose50,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = bioAvailability.reason,
+                                    fontSize = 11.sp,
+                                    color = if (bioAvailability.available) Emerald700 else Rose600,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                            if (settings.pinSet && settings.biometricType != "android_ecdsa") {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                OutlinedTextField(
+                                    value = bioVerifyPin,
+                                    onValueChange = { bioVerifyPin = it.filter(Char::isDigit).take(4) },
+                                    label = { Text("4-Digit Wallet PIN (required if not recently signed in)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            JnPrimaryButton(
+                                text = when {
+                                    busy -> "Verifying Biometric..."
+                                    settings.biometricType == "android_ecdsa" && settings.biometricCredentialId.isNotBlank() ->
+                                        "Re-enroll Fingerprint / Face Unlock"
+                                    else -> "Enable Fingerprint / Face Unlock"
+                                },
+                                enabled = !busy && bioAvailability.available && fragmentActivity != null,
+                                onClick = {
+                                    val act = fragmentActivity ?: return@JnPrimaryButton
+                                    scope.launch {
+                                        busy = true; errorMsg = null; statusMsg = null
+                                        runCatching {
+                                            onEnrollBiometric(act, bioVerifyPin.ifBlank { null })
+                                        }.onSuccess { msg ->
+                                            bioVerifyPin = ""
+                                            statusMsg = msg
+                                        }.onFailure { err ->
+                                            errorMsg = err.message ?: "Unable to enable biometric wallet lock."
+                                        }
+                                        busy = false
+                                    }
+                                }
+                            )
+                            if (settings.biometricType == "android_ecdsa" && settings.biometricCredentialId.isNotBlank() && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true; errorMsg = null; statusMsg = null
+                                            runCatching {
+                                                onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Test Wallet Biometrics",
+                                                    "Verify Fingerprint or Face Unlock"
+                                                )
+                                            }.onSuccess {
+                                                statusMsg = "Biometric cryptographic signature verified cleanly!"
+                                            }.onFailure { err ->
+                                                errorMsg = err.message ?: "Biometric test failed."
+                                            }
+                                            busy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Test Fingerprint / Face Unlock", fontSize = 12.sp)
+                                }
+                            }
+                            if (settings.biometricCredentialId.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true; errorMsg = null; statusMsg = null
+                                            runCatching { onRemoveBiometric() }
+                                                .onSuccess { statusMsg = "Fingerprint / Face Unlock removed from wallet." }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Remove Biometric Wallet Lock", color = Rose600, fontSize = 12.sp)
+                                }
                             }
                         }
                     }
@@ -652,13 +835,109 @@ fun SettingsScreen(
                     item {
                         JnCard {
                             Text("JN CONNECT", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = Slate900)
-                            Text("Social, Reels & Nigerian Naira Mobile Wallet", fontSize = 12.sp, color = Slate500)
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Text("Social, Reels, Multi-Window Live & Nigerian Naira Mobile Wallet", fontSize = 12.sp, color = Slate500)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            InfoLine("App Version", "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                "Every wallet starts at ₦0.00. Paystack deposits and VTpass bill payments are verified securely through the backend server.",
+                                "Every wallet starts at ₦0.00. Paystack deposits, VTpass bills, HD media uploads, and Live Studio run securely through your live server.",
                                 fontSize = 13.sp,
                                 color = Slate700
                             )
+                        }
+                    }
+
+                    item {
+                        JnCard {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Dns, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Live Server Connection", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Slate900)
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                "Used for video/music uploads, built-in music streaming, Live Studio WebSockets, and Paystack verification.",
+                                fontSize = 12.sp,
+                                color = Slate500
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = serverUrlInput,
+                                onValueChange = { serverUrlInput = it.trim().take(240) },
+                                label = { Text("Server Base URL") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            JnPrimaryButton(
+                                text = if (busy) "Testing Server..." else "Save & Test Connection",
+                                enabled = !busy && serverUrlInput.isNotBlank(),
+                                onClick = {
+                                    scope.launch {
+                                        busy = true; errorMsg = null; statusMsg = null
+                                        runCatching { ServerConfig.setCustomBaseUrl(serverUrlInput) }
+                                            .onSuccess { savedUrl ->
+                                                serverUrlInput = savedUrl
+                                                val (ok, msg) = repository.testServerHealth(savedUrl)
+                                                if (ok) statusMsg = msg else errorMsg = msg
+                                            }
+                                            .onFailure { err ->
+                                                errorMsg = err.message ?: "Enter a valid HTTPS server URL."
+                                            }
+                                        busy = false
+                                    }
+                                }
+                            )
+                            if (ServerConfig.hasCustomBaseUrl() || serverUrlInput != ServerConfig.defaultBaseUrl()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        val def = ServerConfig.resetToDefault()
+                                        serverUrlInput = def
+                                        statusMsg = "Reset server URL to default: $def"
+                                        errorMsg = null
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Reset Default Server URL", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    val isOwner = firebaseUser.email?.trim()?.equals(Validation.OWNER_LIVE_EMAIL, ignoreCase = true) == true
+                    if (isOwner) {
+                        item {
+                            JnCard {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.CloudDone, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Owner Project Source ZIP", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Slate900)
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    "Owner tools for ${Validation.OWNER_LIVE_EMAIL}: download a clean Android-extractable source ZIP directly into your Downloads folder.",
+                                    fontSize = 12.sp,
+                                    color = Slate500
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                JnPrimaryButton(
+                                    text = if (downloadingZip) "Preparing & Saving ZIP..." else "Download Clean Project ZIP",
+                                    enabled = !downloadingZip && !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            downloadingZip = true; errorMsg = null; statusMsg = null
+                                            runCatching { repository.downloadProjectZip(context) }
+                                                .onSuccess { (_, msg) -> statusMsg = msg }
+                                                .onFailure { errorMsg = it.message ?: "Unable to download ZIP." }
+                                            downloadingZip = false
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 }

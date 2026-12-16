@@ -76,8 +76,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.jnconnect.app.BuildConfig
 import com.jnconnect.app.data.MediaCacheHydrator
+import com.jnconnect.app.data.ServerConfig
 import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.ui.theme.CardWhite
 import com.jnconnect.app.ui.theme.Emerald50
@@ -174,7 +174,7 @@ fun rememberImageModel(rawUrl: String?): Any? {
                 runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
             }
             !hydratedUri.isNullOrBlank() -> hydratedUri
-            else -> Validation.resolveMediaUrl(clean, BuildConfig.API_BASE_URL)
+            else -> Validation.resolveMediaUrl(clean, ServerConfig.getApiBaseUrl())
         }
     }
 }
@@ -377,7 +377,7 @@ fun MusicPickerPanel(
 
     val previewUrl = remember(previewTrackId, musicCatalog) {
         val track = musicCatalog.firstOrNull { it.id == previewTrackId }
-        track?.let { Validation.resolveMediaUrl(it.streamUrl, BuildConfig.API_BASE_URL) }
+        track?.let { Validation.resolveMediaUrl(it.streamUrl, ServerConfig.getApiBaseUrl()) }
     }
 
     val previewPlayer = remember(previewUrl) {
@@ -724,7 +724,7 @@ fun MusicAudioPlayerBanner(
     var userPlaying by remember(cleanUrl) { mutableStateOf(autoPlayWhenActive) }
 
     val baseResolved = remember(cleanUrl) {
-        Validation.resolveMediaUrl(cleanUrl, BuildConfig.API_BASE_URL)
+        Validation.resolveMediaUrl(cleanUrl, ServerConfig.getApiBaseUrl())
     }
     val isMediaApi = remember(cleanUrl) { MediaCacheHydrator.isMediaApiUrl(cleanUrl) }
     var activeUri by remember(cleanUrl) {

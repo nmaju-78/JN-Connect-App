@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Fingerprint,
   Loader2,
   Lock,
   Plus,
@@ -147,6 +148,7 @@ interface WalletViewProps {
   onGetBankReceiveAccount: () => Promise<BankReceiveAccountResult>;
   onCheckBankReceiveDeposits: () => Promise<BankTransferCheckRef[]>;
   onExecuteTransaction: (input: WalletProcessInput) => Promise<WalletReceiptResult>;
+  onVerifyBiometric?: () => Promise<string>;
 }
 
 function makeIdempotencyKey(): string {
@@ -190,6 +192,7 @@ export function WalletView({
   onGetBankReceiveAccount,
   onCheckBankReceiveDeposits,
   onExecuteTransaction,
+  onVerifyBiometric,
 }: WalletViewProps) {
   const [walletUnlocked, setWalletUnlocked] = useState(false);
   const [gatePin, setGatePin] = useState('');
@@ -200,6 +203,7 @@ export function WalletView({
   const [sendingReset, setSendingReset] = useState(false);
   const [gateSubmitting, setGateSubmitting] = useState(false);
   const [gateError, setGateError] = useState<string | null>(null);
+  const [biometricBusy, setBiometricBusy] = useState(false);
 
   const [hideBalance, setHideBalance] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -608,6 +612,165 @@ export function WalletView({
     }
   };
 
+  const hasBiometricEnrolled = Boolean(settings.biometricCredentialId && onVerifyBiometric);
+
+  const validateOutgoingBeforeAuth = (): number | null => {
+    const expectedAmount =
+      activeModal === 'data'
+        ? DATA_PLANS.find((p) => p.id === selectedPlanId)?.price || 0
+        : activeModal === 'cable_tv'
+        ? CABLE_PACKAGES.find((p) => p.id === selectedCableId)?.price || 0
+        : Number(amountInput);
+
+    if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
+      setActionError('Enter a valid amount.');
+      return null;
+    }
+
+    if (expectedAmount > wallet.balance) {
+      setActionError(
+        `Insufficient wallet balance (${formatCurrency(wallet.balance)} available). Fund your wallet via Paystack first.`
+      );
+      return null;
+    }
+
+    if (activeModal === 'airtime' && !airtimeConfirmStep) {
+      const normalized = normalizeNigerianPhone(phoneTarget);
+      if (!normalized) {
+        setActionError('Enter a valid 11-digit Nigerian mobile number (e.g. 08031234567).');
+        return null;
+      }
+      if (expectedAmount < 50 || expectedAmount > 50000) {
+        setActionError('Airtime amount must be between ₦50 and ₦50,000.');
+        return null;
+      }
+      setPhoneTarget(normalized);
+      setAirtimeConfirmStep(true);
+      return null;
+    }
+
+    return expectedAmount;
+  };
+
+  const executeAuthorizedTransaction = async (
+    expectedAmount: number,
+    auth: { pin?: string; biometricToken?: string }
+  ) => {
+    setSubmitting(true);
+    try {
+      let receipt: WalletReceiptResult;
+
+      if (activeModal === 'transfer') {
+        if (!confirmedRecipient) {
+          throw new Error('Find and confirm a recipient before sending money.');
+        }
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'transfer',
+          amount: expectedAmount,
+          pin: auth.pin,
+          biometricToken: auth.biometricToken,
+          recipient: confirmedRecipient,
+          note: noteInput,
+          notifyInChat,
+        });
+      } else if (activeModal === 'withdrawal') {
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'withdrawal',
+          amount: expectedAmount,
+          pin: auth.pin,
+          biometricToken: auth.biometricToken,
+          bankName: withdrawBank,
+          bankCode: withdrawBankCode,
+          accountNumber: withdrawAccount,
+          accountHolderName: verifiedBankHolder?.accountName || currentUser.displayName,
+          note: noteInput,
+        });
+      } else if (activeModal === 'airtime') {
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'airtime',
+          amount: expectedAmount,
+          pin: auth.pin,
+          biometricToken: auth.biometricToken,
+          network,
+          phoneNumber: phoneTarget,
+          note: noteInput,
+        });
+      } else if (activeModal === 'data') {
+        const plan = DATA_PLANS.find((p) => p.id === selectedPlanId);
+        if (!plan) throw new Error('Select a data plan.');
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'data',
+          amount: plan.price,
+          pin: auth.pin,
+          biometricToken: auth.biometricToken,
+          network,
+          phoneNumber: phoneTarget,
+          planId: plan.id,
+          note: noteInput,
+        });
+      } else if (activeModal === 'electricity') {
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'electricity',
+          amount: expectedAmount,
+          pin: auth.pin,
+          biometricToken: auth.biometricToken,
+          disco,
+          meterNumber,
+          meterType,
+          note: noteInput,
+        });
+      } else if (activeModal === 'cable_tv') {
+        const pkg = CABLE_PACKAGES.find((p) => p.id === selectedCableId);
+        if (!pkg) throw new Error('Select a Cable TV package.');
+        receipt = await onExecuteTransaction({
+          idempotencyKey,
+          type: 'cable_tv',
+          amount: pkg.price,
+          pin: auth.pin,
+          biometricToken: auth.biometricToken,
+          cableProvider,
+          smartcardNumber,
+          packageId: pkg.id,
+          note: noteInput,
+        });
+      } else {
+        return;
+      }
+
+      closeModal();
+      setCompletedReceipt(receipt);
+    } catch (err) {
+      setIdempotencyKey(makeIdempotencyKey());
+      setActionError(err instanceof Error ? err.message : 'Transaction failed. Balance unchanged.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleBiometricActionConfirm = async () => {
+    setActionError(null);
+    if (!hasBiometricEnrolled || !onVerifyBiometric) {
+      setActionError('Fingerprint / Face ID is not enabled on this wallet.');
+      return;
+    }
+    const expectedAmount = validateOutgoingBeforeAuth();
+    if (expectedAmount === null) return;
+    setBiometricBusy(true);
+    try {
+      const biometricToken = await onVerifyBiometric();
+      await executeAuthorizedTransaction(expectedAmount, { biometricToken });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Fingerprint / Face ID verification failed.');
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
   const handleActionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionError(null);
@@ -631,132 +794,38 @@ export function WalletView({
       return;
     }
 
-    if (!settings.pinSet) {
-      setActionError('Please set up your 4-digit Wallet PIN before making payments.');
+    if (!settings.pinSet && !hasBiometricEnrolled) {
+      setActionError('Please set up your 4-digit Wallet PIN or Fingerprint / Face ID before making payments.');
       return;
     }
 
-    const expectedAmount =
-      activeModal === 'data'
-        ? DATA_PLANS.find((p) => p.id === selectedPlanId)?.price || 0
-        : activeModal === 'cable_tv'
-        ? CABLE_PACKAGES.find((p) => p.id === selectedCableId)?.price || 0
-        : Number(amountInput);
+    const expectedAmount = validateOutgoingBeforeAuth();
+    if (expectedAmount === null) return;
 
-    if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
-      setActionError('Enter a valid amount.');
-      return;
-    }
-
-    if (expectedAmount > wallet.balance) {
+    if (!/^\d{4}$/.test(pinInput)) {
       setActionError(
-        `Insufficient wallet balance (${formatCurrency(wallet.balance)} available). Fund your wallet via Paystack first.`
+        hasBiometricEnrolled
+          ? 'Enter your 4-digit Wallet PIN or tap Confirm with Fingerprint / Face ID.'
+          : 'Enter your 4-digit Wallet PIN.'
       );
       return;
     }
 
-    if (activeModal === 'airtime' && !airtimeConfirmStep) {
-      const normalized = normalizeNigerianPhone(phoneTarget);
-      if (!normalized) {
-        setActionError('Enter a valid 11-digit Nigerian mobile number (e.g. 08031234567).');
-        return;
-      }
-      if (expectedAmount < 50 || expectedAmount > 50000) {
-        setActionError('Airtime amount must be between ₦50 and ₦50,000.');
-        return;
-      }
-      setPhoneTarget(normalized);
-      setAirtimeConfirmStep(true);
-      return;
-    }
+    await executeAuthorizedTransaction(expectedAmount, { pin: pinInput });
+  };
 
-    setSubmitting(true);
+  const handleBiometricGateUnlock = async () => {
+    if (!onVerifyBiometric || !settings.biometricCredentialId) return;
+    setGateError(null);
+    setBiometricBusy(true);
     try {
-      let receipt: WalletReceiptResult;
-
-      if (activeModal === 'transfer') {
-        if (!confirmedRecipient) {
-          throw new Error('Find and confirm a recipient before sending money.');
-        }
-        receipt = await onExecuteTransaction({
-          idempotencyKey,
-          type: 'transfer',
-          amount: expectedAmount,
-          pin: pinInput,
-          recipient: confirmedRecipient,
-          note: noteInput,
-          notifyInChat,
-        });
-      } else if (activeModal === 'withdrawal') {
-        receipt = await onExecuteTransaction({
-          idempotencyKey,
-          type: 'withdrawal',
-          amount: expectedAmount,
-          pin: pinInput,
-          bankName: withdrawBank,
-          bankCode: withdrawBankCode,
-          accountNumber: withdrawAccount,
-          accountHolderName: verifiedBankHolder?.accountName || currentUser.displayName,
-          note: noteInput,
-        });
-      } else if (activeModal === 'airtime') {
-        receipt = await onExecuteTransaction({
-          idempotencyKey,
-          type: 'airtime',
-          amount: expectedAmount,
-          pin: pinInput,
-          network,
-          phoneNumber: phoneTarget,
-          note: noteInput,
-        });
-      } else if (activeModal === 'data') {
-        const plan = DATA_PLANS.find((p) => p.id === selectedPlanId);
-        if (!plan) throw new Error('Select a data plan.');
-        receipt = await onExecuteTransaction({
-          idempotencyKey,
-          type: 'data',
-          amount: plan.price,
-          pin: pinInput,
-          network,
-          phoneNumber: phoneTarget,
-          planId: plan.id,
-          note: noteInput,
-        });
-      } else if (activeModal === 'electricity') {
-        receipt = await onExecuteTransaction({
-          idempotencyKey,
-          type: 'electricity',
-          amount: expectedAmount,
-          pin: pinInput,
-          disco,
-          meterNumber,
-          meterType,
-          note: noteInput,
-        });
-      } else if (activeModal === 'cable_tv') {
-        const pkg = CABLE_PACKAGES.find((p) => p.id === selectedCableId);
-        if (!pkg) throw new Error('Select a Cable TV package.');
-        receipt = await onExecuteTransaction({
-          idempotencyKey,
-          type: 'cable_tv',
-          amount: pkg.price,
-          pin: pinInput,
-          cableProvider,
-          smartcardNumber,
-          packageId: pkg.id,
-          note: noteInput,
-        });
-      } else {
-        return;
-      }
-
-      closeModal();
-      setCompletedReceipt(receipt);
+      await onVerifyBiometric();
+      setGatePin('');
+      setWalletUnlocked(true);
     } catch (err) {
-      setIdempotencyKey(makeIdempotencyKey());
-      setActionError(err instanceof Error ? err.message : 'Transaction failed. Balance unchanged.');
+      setGateError(err instanceof Error ? err.message : 'Fingerprint / Face ID unlock failed.');
     } finally {
-      setSubmitting(false);
+      setBiometricBusy(false);
     }
   };
 
@@ -1063,6 +1132,7 @@ export function WalletView({
               type="submit"
               disabled={
                 gateSubmitting ||
+                biometricBusy ||
                 gatePin.length !== 4 ||
                 ((!settings.pinSet || gateForgotMode) && gateConfirmPin.length !== 4)
               }
@@ -1083,6 +1153,24 @@ export function WalletView({
                   : 'Save PIN & Open Wallet'}
               </span>
             </button>
+
+            {hasBiometricEnrolled && !gateForgotMode && (
+              <button
+                type="button"
+                disabled={gateSubmitting || biometricBusy}
+                onClick={() => void handleBiometricGateUnlock()}
+                className="w-full min-h-[48px] rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
+              >
+                {biometricBusy ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Fingerprint className="w-5 h-5 text-emerald-400" />
+                )}
+                <span>
+                  {biometricBusy ? 'Checking Biometrics...' : 'Unlock with Fingerprint / Face ID'}
+                </span>
+              </button>
+            )}
 
             {settings.pinSet && (
               <div className="flex flex-col items-center gap-1 pt-1">
@@ -1847,26 +1935,30 @@ export function WalletView({
                       <span>Pay Now with Paystack</span>
                     </button>
 
+                    {pendingPaystack.authorizationUrl.startsWith('https://') && (
+                      <a
+                        href={pendingPaystack.authorizationUrl}
+                        target="_top"
+                        rel="noopener noreferrer"
+                        className="w-full min-h-[44px] rounded-2xl border border-emerald-200 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <span>Open Hosted Paystack Checkout Instead</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </>
+                ) : (
+                  pendingPaystack.authorizationUrl.startsWith('https://') && (
                     <a
                       href={pendingPaystack.authorizationUrl}
                       target="_top"
                       rel="noopener noreferrer"
-                      className="w-full min-h-[44px] rounded-2xl border border-emerald-200 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
+                      className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
                     >
-                      <span>Open Hosted Paystack Checkout Instead</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Paystack Checkout</span>
+                      <ExternalLink className="w-4 h-4" />
                     </a>
-                  </>
-                ) : (
-                  <a
-                    href={pendingPaystack.authorizationUrl}
-                    target="_top"
-                    rel="noopener noreferrer"
-                    className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <span>Open Paystack Checkout</span>
-                    <ExternalLink className="w-4 h-4" />
-                  </a>
+                  )
                 )}
 
                 <button
@@ -2317,26 +2409,54 @@ export function WalletView({
                   </label>
                 )}
 
-                {/* Wallet PIN entry for all outgoing transactions */}
+                {/* Wallet PIN or Biometric confirmation for all outgoing transactions */}
                 {activeModal !== 'topup' &&
                   (activeModal !== 'airtime' || airtimeConfirmStep) && (
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Confirm with 4-Digit Wallet PIN (different from Login Password)
-                      </label>
-                      <input
-                        type="password"
-                        inputMode="numeric"
-                        pattern="\d{4}"
-                        maxLength={4}
-                        required
-                        value={pinInput}
-                        onChange={(e) =>
-                          setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
-                        }
-                        placeholder="••••"
-                        className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-xl tracking-[0.4em] text-center"
-                      />
+                    <div className="space-y-3">
+                      {hasBiometricEnrolled && (
+                        <button
+                          type="button"
+                          disabled={
+                            submitting ||
+                            biometricBusy ||
+                            (activeModal === 'transfer' && !confirmedRecipient)
+                          }
+                          onClick={() => void handleBiometricActionConfirm()}
+                          className="w-full min-h-[48px] rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
+                        >
+                          {biometricBusy ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Fingerprint className="w-5 h-5 text-emerald-400" />
+                          )}
+                          <span>
+                            {biometricBusy
+                              ? 'Confirming Fingerprint / Face ID...'
+                              : 'Confirm with Fingerprint / Face ID'}
+                          </span>
+                        </button>
+                      )}
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          {hasBiometricEnrolled
+                            ? 'Or Enter 4-Digit Wallet PIN'
+                            : 'Confirm with 4-Digit Wallet PIN (different from Login Password)'}
+                        </label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          pattern="\d{4}"
+                          maxLength={4}
+                          required={!hasBiometricEnrolled}
+                          value={pinInput}
+                          onChange={(e) =>
+                            setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
+                          }
+                          placeholder="••••"
+                          className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-xl tracking-[0.4em] text-center"
+                        />
+                      </div>
                     </div>
                   )}
 
@@ -2367,7 +2487,8 @@ export function WalletView({
                   type="submit"
                   disabled={
                     submitting ||
-                    (activeModal !== 'topup' && !settings.pinSet) ||
+                    biometricBusy ||
+                    (activeModal !== 'topup' && !settings.pinSet && !hasBiometricEnrolled) ||
                     (activeModal === 'transfer' && !confirmedRecipient)
                   }
                   className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
@@ -2383,14 +2504,14 @@ export function WalletView({
                       : activeModal === 'airtime' && !airtimeConfirmStep
                       ? 'Review Number & Continue'
                       : activeModal === 'data'
-                      ? `Pay ${formatCurrency(
+                      ? `Pay with PIN · ${formatCurrency(
                           DATA_PLANS.find((p) => p.id === selectedPlanId)?.price || 0
                         )}`
                       : activeModal === 'cable_tv'
-                      ? `Pay ${formatCurrency(
+                      ? `Pay with PIN · ${formatCurrency(
                           CABLE_PACKAGES.find((p) => p.id === selectedCableId)?.price || 0
                         )}`
-                      : `Confirm & Pay ${formatCurrency(Number(amountInput) || 0)}`}
+                      : `Confirm with PIN · ${formatCurrency(Number(amountInput) || 0)}`}
                   </span>
                 </button>
 

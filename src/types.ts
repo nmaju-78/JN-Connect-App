@@ -63,6 +63,11 @@ export interface UserSettings {
   pinHash: string;
   pinSet: boolean;
   pinUpdatedAt: string;
+  biometricCredentialId?: string;
+  biometricPublicKey?: string;
+  biometricType?: '' | 'webauthn' | 'android_ecdsa';
+  biometricLabel?: string;
+  biometricEnrolledAt?: string;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
@@ -169,6 +174,8 @@ export interface FollowRelation {
   createdAt: Timestamp;
 }
 
+export type DirectMessageType = 'text' | 'image' | 'video' | 'audio' | 'payment' | 'gif' | 'sticker' | 'call';
+
 export interface Conversation {
   id: string;
   participantUids: string[];
@@ -181,7 +188,12 @@ export interface Conversation {
   participantAAvatar: string;
   participantBAvatar: string;
   lastMessage: string;
+  lastMessageType?: DirectMessageType;
   lastSenderUid: string;
+  lastReadAtA?: Timestamp;
+  lastReadAtB?: Timestamp;
+  unreadCountA?: number;
+  unreadCountB?: number;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
@@ -192,8 +204,17 @@ export interface DirectMessage {
   participantUids: string[];
   senderUid: string;
   text: string;
-  messageType: 'text' | 'payment';
+  messageType: DirectMessageType;
   paymentAmount: number;
+  mediaUrl?: string;
+  mediaDurationSec?: number;
+  replyToId?: string;
+  replyToSenderUid?: string;
+  replyToText?: string;
+  reactions?: Record<string, string>;
+  edited?: boolean;
+  editedAt?: Timestamp;
+  deleted?: boolean;
   createdAt: Timestamp;
 }
 
@@ -254,6 +275,8 @@ export type LiveTopic =
   | 'Q&A';
 
 export type LiveStatus = 'live' | 'ended';
+export type LiveLayoutMode = 'solo' | 'split' | 'game_pip' | 'multi_grid';
+export type LiveBroadcastSource = 'camera' | 'game_screen' | 'camera_plus_game';
 
 export interface LiveStream {
   id: string;
@@ -267,6 +290,9 @@ export interface LiveStream {
   status: LiveStatus;
   viewerCount: number;
   likesCount: number;
+  layoutMode?: LiveLayoutMode;
+  broadcastSource?: LiveBroadcastSource;
+  gameTitle?: string;
   startedAt: Timestamp;
   updatedAt: Timestamp;
 }

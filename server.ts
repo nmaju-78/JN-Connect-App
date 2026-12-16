@@ -166,6 +166,9 @@ const SAFE_IDEMPOTENCY_KEY = /^[a-zA-Z0-9_-]{8,128}$/;
 const SAFE_PAYSTACK_REF = /^[a-zA-Z0-9_-]{6,100}$/;
 const PIN_REGEX = /^\d{4}$/;
 const SCRYPT_HASH_REGEX = /^scrypt\$[a-f0-9]{32}\$[a-f0-9]{128}$/;
+const BIOMETRIC_CHALLENGE_TTL_MS = 120_000;
+const BIOMETRIC_TOKEN_TTL_MS = 90_000;
+const BIOMETRIC_HMAC_SECRET = process.env.BIOMETRIC_HMAC_SECRET || crypto.randomBytes(32).toString('hex');
 
 interface UploadSessionMeta {
   uid: string;
@@ -228,6 +231,8 @@ const inFlightTransactions = new Set<string>();
 const processedTransactions = new Map<string, { createdAt: number; result: ProcessedWalletResponse }>();
 const inFlightPaystackRefs = new Set<string>();
 const verifiedPaystackRefs = new Set<string>();
+const biometricChallenges = new Map<string, { challenge: string; rpId: string; expiresAt: number }>();
+const issuedBiometricTokens = new Map<string, { uid: string; expiresAt: number }>();
 
 function getUploadPartPath(uploadId: string): string {
   return path.join(TMP_UPLOAD_DIR, `${uploadId}.part`);
@@ -389,6 +394,177 @@ function checkAndVerifyUserPin(uid: string, pin: string | undefined, storedHash:
   return { ok: true };
 }
 
+function decodeBase64Flexible(raw: string): Buffer | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096) return null;
+  const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+  try {
+    return Buffer.from(normalized + pad, 'base64');
+  } catch {
+    return null;
+  }
+}
+
+function extractEcP256SpkiPublicKey(rawBase64: string): { key: crypto.KeyObject; normalizedBase64Url: string } | null {
+  const der = decodeBase64Flexible(rawBase64);
+  if (!der || der.length < 32 || der.length > 512) return null;
+  try {
+    const key = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    if (key.asymmetricKeyType !== 'ec') return null;
+    if (key.asymmetricKeyDetails?.namedCurve !== 'prime256v1') return null;
+    const exported = key.export({ format: 'der', type: 'spki' });
+    return { key, normalizedBase64Url: Buffer.from(exported).toString('base64url') };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRequestRpId(req: Request): string {
+  const rawHost = String(req.get('x-forwarded-host') || req.get('host') || req.hostname || 'localhost')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const hostWithoutPort = rawHost.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  return hostWithoutPort || 'localhost';
+}
+
+function isOriginAllowedForRpId(origin: string, expectedRpId: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    const hostname = parsed.hostname.toLowerCase();
+    if (parsed.protocol === 'https:') {
+      return hostname === expectedRpId || hostname.endsWith(`.${expectedRpId}`);
+    }
+    if (parsed.protocol === 'http:') {
+      return (
+        (hostname === 'localhost' || hostname === '127.0.0.1') &&
+        (expectedRpId === 'localhost' || expectedRpId === '127.0.0.1')
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function verifyAndroidEcdsaSignature(pubKey: crypto.KeyObject, challengeStr: string, sigBase64: string): boolean {
+  const sigBuf = decodeBase64Flexible(sigBase64);
+  if (!sigBuf || sigBuf.length < 32 || sigBuf.length > 256) return false;
+  try {
+    return crypto.verify('sha256', Buffer.from(challengeStr, 'utf8'), pubKey, sigBuf);
+  } catch {
+    return false;
+  }
+}
+
+function verifyWebAuthnAssertion(
+  pubKey: crypto.KeyObject,
+  expectedChallenge: string,
+  expectedRpId: string,
+  authDataB64: string,
+  clientDataB64: string,
+  sigB64: string
+): { ok: true } | { ok: false; error: string } {
+  const authData = decodeBase64Flexible(authDataB64);
+  const clientData = decodeBase64Flexible(clientDataB64);
+  const sig = decodeBase64Flexible(sigB64);
+  if (!authData || authData.length < 37 || !clientData || clientData.length > 4096 || !sig || sig.length < 32) {
+    return { ok: false, error: 'Malformed WebAuthn assertion payload.' };
+  }
+
+  let parsedClient: { type?: unknown; challenge?: unknown; origin?: unknown };
+  try {
+    parsedClient = JSON.parse(clientData.toString('utf8')) as { type?: unknown; challenge?: unknown; origin?: unknown };
+  } catch {
+    return { ok: false, error: 'Invalid WebAuthn client data.' };
+  }
+
+  if (parsedClient.type !== 'webauthn.get') {
+    return { ok: false, error: 'Unexpected WebAuthn ceremony type.' };
+  }
+  if (parsedClient.challenge !== expectedChallenge) {
+    return { ok: false, error: 'Biometric challenge mismatch or expired.' };
+  }
+  if (typeof parsedClient.origin !== 'string' || !isOriginAllowedForRpId(parsedClient.origin, expectedRpId)) {
+    return { ok: false, error: 'Biometric origin did not match app domain.' };
+  }
+
+  const rpIdHash = authData.subarray(0, 32);
+  const expectedRpHash = crypto.createHash('sha256').update(expectedRpId).digest();
+  if (!crypto.timingSafeEqual(rpIdHash, expectedRpHash)) {
+    return { ok: false, error: 'Biometric relying party mismatch.' };
+  }
+
+  const flags = authData[32];
+  const userPresent = (flags & 0x01) !== 0;
+  const userVerified = (flags & 0x04) !== 0;
+  if (!userPresent || !userVerified) {
+    return { ok: false, error: 'Device did not confirm Fingerprint or Face ID verification.' };
+  }
+
+  const clientDataHash = crypto.createHash('sha256').update(clientData).digest();
+  const signedBytes = Buffer.concat([authData, clientDataHash]);
+  try {
+    const valid = crypto.verify('sha256', signedBytes, pubKey, sig);
+    if (!valid) {
+      return { ok: false, error: 'Biometric signature verification failed.' };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Unable to verify biometric cryptographic signature.' };
+  }
+}
+
+function issueBiometricToken(uid: string): { token: string; expiresAt: number } {
+  const now = Date.now();
+  for (const [k, entry] of issuedBiometricTokens.entries()) {
+    if (entry.expiresAt <= now) issuedBiometricTokens.delete(k);
+  }
+  const tokenId = crypto.randomBytes(24).toString('base64url');
+  const expiresAt = now + BIOMETRIC_TOKEN_TTL_MS;
+  const sig = crypto
+    .createHmac('sha256', BIOMETRIC_HMAC_SECRET)
+    .update(`${tokenId}.${uid}.${expiresAt}`)
+    .digest('base64url');
+  issuedBiometricTokens.set(tokenId, { uid, expiresAt });
+  return { token: `${tokenId}.${expiresAt}.${sig}`, expiresAt };
+}
+
+function verifyAndConsumeBiometricToken(
+  uid: string,
+  rawToken: string | undefined
+): { ok: true } | { ok: false; status: number; error: string } {
+  if (!rawToken || typeof rawToken !== 'string' || rawToken.length > 256) {
+    return { ok: false, status: 400, error: 'Missing or invalid biometric authorization token.' };
+  }
+  const parts = rawToken.trim().split('.');
+  if (parts.length !== 3) {
+    return { ok: false, status: 403, error: 'Invalid biometric authorization token.' };
+  }
+  const [tokenId, expStr, providedSig] = parts;
+  const exp = Number(expStr);
+  if (!tokenId || !Number.isFinite(exp) || !providedSig) {
+    return { ok: false, status: 403, error: 'Invalid biometric authorization token.' };
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', BIOMETRIC_HMAC_SECRET)
+    .update(`${tokenId}.${uid}.${exp}`)
+    .digest('base64url');
+  const a = Buffer.from(providedSig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { ok: false, status: 403, error: 'Biometric authorization signature mismatch.' };
+  }
+  const entry = issuedBiometricTokens.get(tokenId);
+  if (!entry || entry.uid !== uid || entry.expiresAt <= Date.now()) {
+    issuedBiometricTokens.delete(tokenId);
+    return { ok: false, status: 403, error: 'Biometric confirmation expired. Please verify Fingerprint / Face ID again.' };
+  }
+  issuedBiometricTokens.delete(tokenId);
+  return { ok: true };
+}
+
 function normalizeNgPhone(raw: string | undefined): string | null {
   if (!raw) return null;
   const digits = raw.replace(/\D/g, '');
@@ -396,6 +572,112 @@ function normalizeNgPhone(raw: string | undefined): string | null {
   if (digits.length === 13 && /^234[789][01]\d{8}$/.test(digits)) return `0${digits.slice(3)}`;
   if (digits.length === 10 && /^[789][01]\d{8}$/.test(digits)) return `0${digits}`;
   return null;
+}
+
+function sanitizePlainJsonValue(value: unknown, depth = 0): unknown {
+  if (depth > 12 || value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizePlainJsonValue(item, depth + 1));
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = sanitizePlainJsonValue(v, depth + 1);
+  }
+  return clean;
+}
+
+function stripPrototypePollution(req: Request, _res: Response, next: NextFunction) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    req.body = sanitizePlainJsonValue(req.body);
+  }
+  next();
+}
+
+const apiRateBuckets = new Map<string, number[]>();
+let lastRatePruneAt = 0;
+
+function checkRateLimit(bucket: string, key: string, maxRequests: number, windowMs: number): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  if (now - lastRatePruneAt > 60_000) {
+    lastRatePruneAt = now;
+    for (const [k, stamps] of apiRateBuckets.entries()) {
+      const fresh = stamps.filter((t) => now - t < 15 * 60 * 1000);
+      if (fresh.length === 0) apiRateBuckets.delete(k);
+      else apiRateBuckets.set(k, fresh);
+    }
+  }
+  const fullKey = `${bucket}:${key}`;
+  const cutoff = now - windowMs;
+  const stamps = (apiRateBuckets.get(fullKey) || []).filter((t) => t > cutoff);
+  if (stamps.length >= maxRequests) {
+    const oldest = stamps[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    apiRateBuckets.set(fullKey, stamps);
+    return { allowed: false, retryAfterSec };
+  }
+  stamps.push(now);
+  apiRateBuckets.set(fullKey, stamps);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function createRateLimiter(bucket: string, maxRequests: number, windowMs: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 80);
+    const check = checkRateLimit(bucket, ip, maxRequests, windowMs);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSec));
+      res.status(429).json({
+        ok: false,
+        error: `Too many requests. Please wait ${check.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function isAllowedWsOrigin(req: http.IncomingMessage): boolean {
+  const rawOrigin = req.headers.origin;
+  if (!rawOrigin) return true; // Native mobile OkHttp clients omit Origin header
+  try {
+    const parsedOrigin = new URL(rawOrigin);
+    if (parsedOrigin.protocol !== 'https:' && parsedOrigin.protocol !== 'http:') {
+      return false;
+    }
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (reqHost && parsedOrigin.host.toLowerCase() === reqHost) {
+      return true;
+    }
+    const appUrl = process.env.APP_URL?.trim();
+    if (appUrl) {
+      try {
+        if (parsedOrigin.host.toLowerCase() === new URL(appUrl).host.toLowerCase()) {
+          return true;
+        }
+      } catch {
+        // Ignore malformed APP_URL
+      }
+    }
+    if (
+      (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1') &&
+      (!reqHost ||
+        reqHost.startsWith('localhost:') ||
+        reqHost.startsWith('127.0.0.1:') ||
+        reqHost === 'localhost' ||
+        reqHost === '127.0.0.1')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function resolvePublicBaseUrl(req: Request): string {
@@ -409,25 +691,37 @@ function resolvePublicBaseUrl(req: Request): string {
 }
 
 function resolveCallbackUrl(rawUrl: string | undefined, req: Request, platform?: string): string {
+  const publicBase = resolvePublicBaseUrl(req);
   if (platform === 'android' || rawUrl?.startsWith('jnconnect://')) {
-    return `${resolvePublicBaseUrl(req)}/api/wallet/paystack/mobile-callback`;
+    return `${publicBase}/api/wallet/paystack/mobile-callback`;
   }
+
+  const allowedOrigins = new Set<string>();
+  try {
+    allowedOrigins.add(new URL(publicBase).origin.toLowerCase());
+  } catch {
+    // Ignore
+  }
+  const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+  const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+  if (reqHost && (reqProto === 'https' || reqProto === 'http')) {
+    allowedOrigins.add(`${reqProto}://${reqHost}`.toLowerCase());
+  }
+
   if (rawUrl) {
     try {
       const parsed = new URL(rawUrl);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      if (
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        allowedOrigins.has(parsed.origin.toLowerCase())
+      ) {
         return `${parsed.origin}${parsed.pathname}`;
       }
     } catch {
-      // Ignore invalid caller URL
+      // Ignore invalid or untrusted caller URL
     }
   }
-  const appUrl = process.env.APP_URL?.trim();
-  if (appUrl && /^https?:\/\//i.test(appUrl)) {
-    return appUrl;
-  }
-  const host = req.get('host');
-  return host ? `${req.protocol}://${host}/` : 'http://localhost:3000/';
+  return `${publicBase}/`;
 }
 
 function escapeHtml(value: string): string {
@@ -621,6 +915,16 @@ const FIRESTORE_MEDIA_CHUNK_BYTES = 512 * 1024; // 512 KB per Firestore chunk (<
 const MAX_PERSISTENT_MEDIA_BYTES = 100 * 1024 * 1024; // 100 MB max per persisted media file
 const MAX_PERSISTENT_CHUNKS = 210;
 const mediaHydrationInFlight = new Map<string, Promise<boolean>>();
+const mediaMissingUntilMs = new Map<string, number>();
+const MISSING_MEDIA_CACHE_TTL_MS = 5 * 60 * 1000;
+
+class MissingMediaChunkError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function mediaFilenameToFileId(filename: string): string {
   return filename.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
@@ -760,8 +1064,11 @@ async function persistMediaToFirestore(
       }
     }
 
+    mediaMissingUntilMs.delete(filename);
     return true;
   } catch (err) {
+    // Clean up any partial manifest if remaining chunk commits failed so client fallback can retry cleanly
+    await deletePersistedMediaFromFirestore(filename, idToken).catch(() => undefined);
     console.warn('Persistent media backup skipped:', err instanceof Error ? err.message : err);
     return false;
   } finally {
@@ -777,6 +1084,14 @@ async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
   const existingStat = await fs.promises.stat(resolved).catch(() => null);
   if (existingStat && existingStat.size > 0) return true;
 
+  const missingUntil = mediaMissingUntilMs.get(filename);
+  if (missingUntil && missingUntil > Date.now()) {
+    return false;
+  }
+  if (missingUntil) {
+    mediaMissingUntilMs.delete(filename);
+  }
+
   const active = mediaHydrationInFlight.get(filename);
   if (active) return active;
 
@@ -790,6 +1105,10 @@ async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
 
     try {
       const manifestResp = await fetch(baseDocUrl, { method: 'GET' });
+      if (manifestResp.status === 404 || manifestResp.status === 403) {
+        mediaMissingUntilMs.set(filename, Date.now() + MISSING_MEDIA_CACHE_TTL_MS);
+        return false;
+      }
       if (!manifestResp.ok) return false;
       const manifestJson = (await manifestResp.json().catch(() => ({}))) as {
         fields?: Record<string, FirestoreRestValue>;
@@ -797,6 +1116,7 @@ async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
       const chunkCount = Math.floor(readFirestoreNumber(manifestJson.fields || null, 'chunkCount') ?? 0);
       const expectedSize = Math.floor(readFirestoreNumber(manifestJson.fields || null, 'size') ?? 0);
       if (chunkCount < 1 || chunkCount > MAX_PERSISTENT_CHUNKS || expectedSize <= 0) {
+        mediaMissingUntilMs.set(filename, Date.now() + MISSING_MEDIA_CACHE_TTL_MS);
         return false;
       }
 
@@ -805,18 +1125,27 @@ async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
         for (let attempt = 0; attempt < 3; attempt += 1) {
           try {
             const chunkResp = await fetch(`${baseDocUrl}/chunks/${idx}`, { method: 'GET' });
+            if (chunkResp.status === 404 || chunkResp.status === 403) {
+              throw new MissingMediaChunkError(
+                chunkResp.status,
+                `Missing media chunk ${idx} (${chunkResp.status})`
+              );
+            }
             if (!chunkResp.ok) {
-              throw new Error(`Missing media chunk ${idx} (${chunkResp.status})`);
+              throw new Error(`Chunk ${idx} fetch failed (${chunkResp.status})`);
             }
             const chunkJson = (await chunkResp.json().catch(() => ({}))) as {
               fields?: { data?: { bytesValue?: string } };
             };
             const b64 = chunkJson.fields?.data?.bytesValue;
             if (!b64) {
-              throw new Error(`Empty media chunk ${idx}`);
+              throw new MissingMediaChunkError(404, `Empty media chunk ${idx}`);
             }
             return Buffer.from(b64, 'base64');
           } catch (err) {
+            if (err instanceof MissingMediaChunkError) {
+              throw err;
+            }
             lastErr = err instanceof Error ? err : new Error(String(err));
             if (attempt < 2) {
               await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
@@ -862,9 +1191,14 @@ async function hydrateMediaFromFirestore(filename: string): Promise<boolean> {
           throw renameErr;
         }
       }
+      mediaMissingUntilMs.delete(filename);
       return true;
     } catch (err) {
-      console.warn('Media hydration from Firestore failed:', err instanceof Error ? err.message : err);
+      if (err instanceof MissingMediaChunkError) {
+        mediaMissingUntilMs.set(filename, Date.now() + MISSING_MEDIA_CACHE_TTL_MS);
+      } else {
+        console.warn('Media hydration from Firestore failed:', err instanceof Error ? err.message : err);
+      }
       await fs.promises.unlink(tmpTarget).catch(() => undefined);
       return false;
     } finally {
@@ -886,11 +1220,12 @@ async function deletePersistedMediaFromFirestore(filename: string, idToken: stri
   const prefix = getFirestoreDocumentNamePrefix();
   const commitUrl = getFirestoreCommitUrl();
 
-  const writes: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [
+    { delete: `${prefix}/mediaFiles/${fileId}` },
+  ];
   for (let i = 0; i < Math.min(chunkCount, MAX_PERSISTENT_CHUNKS); i += 1) {
     writes.push({ delete: `${prefix}/mediaFiles/${fileId}/chunks/${i}` });
   }
-  writes.push({ delete: `${prefix}/mediaFiles/${fileId}` });
 
   for (let start = 0; start < writes.length; start += 40) {
     const slice = writes.slice(start, start + 40);
@@ -1076,6 +1411,609 @@ function getOrSynthesizeMusicWav(track: MusicCatalogItem): Buffer {
   return buffer;
 }
 
+interface ChatMediaCatalogEntry {
+  id: string;
+  kind: 'sticker' | 'gif';
+  label: string;
+  category: string;
+  tags: string[];
+  emoji: string;
+}
+
+const CHAT_STICKER_PACK: ChatMediaCatalogEntry[] = [
+  { id: 'love_heart', kind: 'sticker', label: 'Pure Love', category: 'Emotions', tags: ['love', 'heart', 'romance', 'like'], emoji: '❤️' },
+  { id: 'fire_hype', kind: 'sticker', label: 'So Lit!', category: 'Reactions', tags: ['fire', 'lit', 'hot', 'hype'], emoji: '🔥' },
+  { id: 'laugh_tears', kind: 'sticker', label: 'Haha LOL', category: 'Emotions', tags: ['laugh', 'haha', 'lol', 'funny'], emoji: '😂' },
+  { id: 'clap_cheers', kind: 'sticker', label: 'Big Cheers', category: 'Celebrate', tags: ['clap', 'cheers', 'congrats', 'party'], emoji: '👏' },
+  { id: 'crown_vip', kind: 'sticker', label: 'Royal VIP', category: 'Status', tags: ['crown', 'king', 'queen', 'vip', 'boss'], emoji: '👑' },
+  { id: 'money_naira', kind: 'sticker', label: 'Naira Alert', category: 'Money', tags: ['money', 'naira', 'cash', 'alert', 'wallet'], emoji: '💵' },
+  { id: 'thumbs_up', kind: 'sticker', label: 'Approved!', category: 'Reactions', tags: ['ok', 'yes', 'good', 'thumbs', 'like'], emoji: '👍' },
+  { id: 'rocket_boost', kind: 'sticker', label: 'To The Moon', category: 'Hype', tags: ['rocket', 'boost', 'fast', 'launch'], emoji: '🚀' },
+  { id: 'star_struck', kind: 'sticker', label: 'Superstar', category: 'Celebrate', tags: ['star', 'wow', 'shine', 'amazing'], emoji: '🤩' },
+  { id: 'peace_vibe', kind: 'sticker', label: 'Chill Vibe', category: 'Mood', tags: ['peace', 'chill', 'cool', 'vibe'], emoji: '✌️' },
+  { id: 'coffee_morning', kind: 'sticker', label: 'Good Morning', category: 'Greetings', tags: ['morning', 'coffee', 'hello', 'gm'], emoji: '☕' },
+  { id: 'trophy_win', kind: 'sticker', label: 'Champion', category: 'Celebrate', tags: ['win', 'trophy', 'gg', 'winner'], emoji: '🏆' },
+];
+
+const CHAT_GIF_PACK: ChatMediaCatalogEntry[] = [
+  { id: 'confetti_party', kind: 'gif', label: 'Party Confetti', category: 'Celebrate', tags: ['party', 'confetti', 'congrats', 'happy', 'birthday'], emoji: '🎉' },
+  { id: 'heartbeat_love', kind: 'gif', label: 'Beating Heart', category: 'Love', tags: ['love', 'heart', 'miss', 'kiss', 'romance'], emoji: '💓' },
+  { id: 'flame_fire', kind: 'gif', label: 'Blazing Fire', category: 'Hype', tags: ['fire', 'lit', 'hot', 'hype', 'wow'], emoji: '🔥' },
+  { id: 'dancing_wave', kind: 'gif', label: 'Music Groove', category: 'Vibe', tags: ['music', 'dance', 'vibe', 'afrobeat', 'party'], emoji: '🎶' },
+  { id: 'lol_bounce', kind: 'gif', label: 'LOL Laugh', category: 'Funny', tags: ['lol', 'funny', 'haha', 'joke', 'laugh'], emoji: '🤣' },
+  { id: 'money_rain', kind: 'gif', label: 'Naira Rain', category: 'Money', tags: ['money', 'cash', 'naira', 'pay', 'rich'], emoji: '💸' },
+  { id: 'clap_ovation', kind: 'gif', label: 'Standing Ovation', category: 'Celebrate', tags: ['clap', 'bravo', 'well done', 'cheers'], emoji: '👏' },
+  { id: 'mind_blown', kind: 'gif', label: 'Mind Blown', category: 'Reactions', tags: ['wow', 'shocked', 'amazing', 'crazy'], emoji: '🤯' },
+  { id: 'good_morning', kind: 'gif', label: 'Sunny Hello', category: 'Greetings', tags: ['morning', 'hello', 'hi', 'hey', 'sun'], emoji: '☀️' },
+  { id: 'gg_victory', kind: 'gif', label: 'Victory Crown', category: 'Celebrate', tags: ['win', 'gg', 'champion', 'crown', 'boss'], emoji: '🏆' },
+];
+
+const generatedChatAssetCache = new Map<string, { mimeType: string; data: Buffer }>();
+
+const PNG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Bytes(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = PNG_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32Bytes(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function encodeRgbaToPng(width: number, height: number, rgba: Buffer): Buffer {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const dstStart = y * (stride + 1);
+    raw[dstStart] = 0;
+    rgba.copy(raw, dstStart + 1, y * stride, y * stride + stride);
+  }
+  const compressed = zlib.deflateSync(raw, { level: 6 });
+  return Buffer.concat([
+    signature,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', compressed),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function blendPixelRgba(buf: Buffer, width: number, height: number, x: number, y: number, r: number, g: number, b: number, a: number) {
+  if (x < 0 || y < 0 || x >= width || y >= height || a <= 0) return;
+  const idx = (y * width + x) * 4;
+  const alpha = Math.min(255, Math.max(0, a)) / 255;
+  const inv = 1 - alpha;
+  const curA = buf[idx + 3] / 255;
+  const outA = alpha + curA * inv;
+  if (outA <= 0) return;
+  buf[idx] = Math.round((r * alpha + buf[idx] * curA * inv) / outA);
+  buf[idx + 1] = Math.round((g * alpha + buf[idx + 1] * curA * inv) / outA);
+  buf[idx + 2] = Math.round((b * alpha + buf[idx + 2] * curA * inv) / outA);
+  buf[idx + 3] = Math.round(outA * 255);
+}
+
+function drawDisc(buf: Buffer, w: number, h: number, cx: number, cy: number, radius: number, r: number, g: number, b: number, a = 255) {
+  const minX = Math.max(0, Math.floor(cx - radius - 1));
+  const maxX = Math.min(w - 1, Math.ceil(cx + radius + 1));
+  const minY = Math.max(0, Math.floor(cy - radius - 1));
+  const maxY = Math.min(h - 1, Math.ceil(cy + radius + 1));
+  for (let y = minY; y <= maxY; y += 1) {
+    for (let x = minX; x <= maxX; x += 1) {
+      const dist = Math.hypot(x - cx, y - cy);
+      if (dist <= radius + 0.75) {
+        const aa = dist <= radius - 0.5 ? 1 : Math.max(0, (radius + 0.75 - dist) / 1.25);
+        blendPixelRgba(buf, w, h, x, y, r, g, b, Math.round(a * aa));
+      }
+    }
+  }
+}
+
+function drawRingRgba(buf: Buffer, w: number, h: number, cx: number, cy: number, radius: number, thickness: number, r: number, g: number, b: number, a = 255) {
+  const minX = Math.max(0, Math.floor(cx - radius - thickness - 1));
+  const maxX = Math.min(w - 1, Math.ceil(cx + radius + thickness + 1));
+  const minY = Math.max(0, Math.floor(cy - radius - thickness - 1));
+  const maxY = Math.min(h - 1, Math.ceil(cy + radius + thickness + 1));
+  const half = thickness / 2;
+  for (let y = minY; y <= maxY; y += 1) {
+    for (let x = minX; x <= maxX; x += 1) {
+      const dist = Math.abs(Math.hypot(x - cx, y - cy) - radius);
+      if (dist <= half + 0.8) {
+        const aa = dist <= half - 0.3 ? 1 : Math.max(0, (half + 0.8 - dist) / 1.1);
+        blendPixelRgba(buf, w, h, x, y, r, g, b, Math.round(a * aa));
+      }
+    }
+  }
+}
+
+function drawSegment(buf: Buffer, w: number, h: number, x0: number, y0: number, x1: number, y1: number, thickness: number, r: number, g: number, b: number, a = 255) {
+  const steps = Math.max(2, Math.ceil(Math.hypot(x1 - x0, y1 - y0) * 1.5));
+  const rad = thickness / 2;
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps;
+    drawDisc(buf, w, h, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, rad, r, g, b, a);
+  }
+}
+
+function drawStar(buf: Buffer, w: number, h: number, cx: number, cy: number, outerR: number, innerR: number, r: number, g: number, b: number, a = 255) {
+  const minX = Math.max(0, Math.floor(cx - outerR - 1));
+  const maxX = Math.min(w - 1, Math.ceil(cx + outerR + 1));
+  const minY = Math.max(0, Math.floor(cy - outerR - 1));
+  const maxY = Math.min(h - 1, Math.ceil(cy + outerR + 1));
+  for (let y = minY; y <= maxY; y += 1) {
+    for (let x = minX; x <= maxX; x += 1) {
+      const dx = Math.abs(x - cx);
+      const dy = Math.abs(y - cy);
+      const diamond = dx / outerR + dy / outerR;
+      const cross = Math.min(dx, dy) / innerR + Math.max(dx, dy) / outerR;
+      if (cross <= 1.05 || diamond <= 0.65) {
+        blendPixelRgba(buf, w, h, x, y, r, g, b, a);
+      }
+    }
+  }
+}
+
+function drawHeart(buf: Buffer, w: number, h: number, cx: number, cy: number, scale: number, r: number, g: number, b: number, a = 255) {
+  const minX = Math.max(0, Math.floor(cx - scale * 1.4));
+  const maxX = Math.min(w - 1, Math.ceil(cx + scale * 1.4));
+  const minY = Math.max(0, Math.floor(cy - scale * 1.3));
+  const maxY = Math.min(h - 1, Math.ceil(cy + scale * 1.3));
+  for (let py = minY; py <= maxY; py += 1) {
+    for (let px = minX; px <= maxX; px += 1) {
+      const x = (px - cx) / scale;
+      const y = -(py - cy) / scale + 0.12;
+      const v = Math.pow(x * x + y * y - 1, 3) - x * x * y * y * y;
+      if (v <= 0.04) {
+        const edge = v <= -0.02 ? 1 : Math.max(0, (0.04 - v) / 0.06);
+        blendPixelRgba(buf, w, h, px, py, r, g, b, Math.round(a * edge));
+      }
+    }
+  }
+}
+
+function renderStickerPng(id: string): Buffer {
+  const w = 160;
+  const h = 160;
+  const buf = Buffer.alloc(w * h * 4);
+  const bgThemes: Record<string, [[number, number, number], [number, number, number]]> = {
+    love_heart: [[255, 228, 236], [244, 63, 94]],
+    fire_hype: [[255, 237, 213], [249, 115, 22]],
+    laugh_tears: [[254, 249, 195], [234, 179, 8]],
+    clap_cheers: [[209, 250, 229], [16, 185, 129]],
+    crown_vip: [[30, 41, 59], [15, 23, 42]],
+    money_naira: [[6, 78, 59], [5, 150, 105]],
+    thumbs_up: [[224, 242, 254], [2, 132, 199]],
+    rocket_boost: [[30, 27, 75], [99, 102, 241]],
+    star_struck: [[254, 243, 199], [245, 158, 11]],
+    peace_vibe: [[237, 233, 254], [124, 58, 237]],
+    coffee_morning: [[255, 247, 237], [194, 65, 12]],
+    trophy_win: [[254, 249, 195], [202, 138, 4]],
+  };
+  const [c1, c2] = bgThemes[id] || [[209, 250, 229], [16, 185, 129]];
+
+  // Crisp sticker circular badge with gradient & white sticker border
+  drawDisc(buf, w, h, 80, 80, 74, 255, 255, 255, 245);
+  for (let y = 8; y < h - 8; y += 1) {
+    for (let x = 8; x < w - 8; x += 1) {
+      const d = Math.hypot(x - 80, y - 80);
+      if (d <= 68) {
+        const t = y / h;
+        const rr = Math.round(c1[0] * (1 - t) + c2[0] * t);
+        const gg = Math.round(c1[1] * (1 - t) + c2[1] * t);
+        const bb = Math.round(c1[2] * (1 - t) + c2[2] * t);
+        const aa = d <= 66.8 ? 255 : Math.round(((68 - d) / 1.2) * 255);
+        blendPixelRgba(buf, w, h, x, y, rr, gg, bb, aa);
+      }
+    }
+  }
+  // Gloss highlight arc at top
+  drawDisc(buf, w, h, 62, 42, 26, 255, 255, 255, 36);
+
+  if (id === 'love_heart') {
+    drawHeart(buf, w, h, 80, 84, 34, 225, 29, 72, 255);
+    drawHeart(buf, w, h, 80, 81, 29, 251, 113, 133, 255);
+    drawDisc(buf, w, h, 66, 70, 6, 255, 255, 255, 180);
+    drawStar(buf, w, h, 118, 44, 11, 3, 255, 255, 255, 240);
+  } else if (id === 'fire_hype') {
+    drawDisc(buf, w, h, 80, 96, 34, 234, 88, 12, 255);
+    drawSegment(buf, w, h, 80, 40, 62, 92, 24, 249, 115, 22, 255);
+    drawSegment(buf, w, h, 80, 40, 98, 92, 24, 249, 115, 22, 255);
+    drawDisc(buf, w, h, 80, 98, 21, 250, 204, 21, 255);
+    drawSegment(buf, w, h, 80, 62, 80, 96, 18, 254, 240, 138, 255);
+    drawStar(buf, w, h, 46, 52, 9, 2.5, 254, 240, 138, 230);
+    drawStar(buf, w, h, 116, 48, 8, 2.2, 255, 255, 255, 230);
+  } else if (id === 'laugh_tears') {
+    drawDisc(buf, w, h, 80, 80, 42, 250, 204, 21, 255);
+    drawRingRgba(buf, w, h, 80, 80, 42, 3, 202, 138, 4, 255);
+    drawSegment(buf, w, h, 56, 68, 68, 63, 4.5, 120, 53, 15, 255);
+    drawSegment(buf, w, h, 104, 68, 92, 63, 4.5, 120, 53, 15, 255);
+    drawDisc(buf, w, h, 80, 92, 20, 127, 29, 29, 255);
+    drawDisc(buf, w, h, 80, 76, 22, 250, 204, 21, 255);
+    drawDisc(buf, w, h, 45, 86, 8, 56, 189, 248, 255);
+    drawDisc(buf, w, h, 115, 86, 8, 56, 189, 248, 255);
+  } else if (id === 'clap_cheers') {
+    drawRingRgba(buf, w, h, 80, 80, 48, 4, 255, 255, 255, 180);
+    for (let i = 0; i < 8; i += 1) {
+      const ang = (i * Math.PI) / 4;
+      drawSegment(buf, w, h, 80 + Math.cos(ang) * 32, 80 + Math.sin(ang) * 32, 80 + Math.cos(ang) * 46, 80 + Math.sin(ang) * 46, 4, 254, 240, 138, 240);
+    }
+    drawDisc(buf, w, h, 72, 86, 17, 251, 191, 36, 255);
+    drawDisc(buf, w, h, 88, 82, 17, 245, 158, 11, 255);
+    drawStar(buf, w, h, 80, 45, 11, 3, 255, 255, 255, 255);
+  } else if (id === 'crown_vip') {
+    drawSegment(buf, w, h, 42, 102, 118, 102, 12, 250, 204, 21, 255);
+    drawSegment(buf, w, h, 42, 102, 46, 58, 10, 250, 204, 21, 255);
+    drawSegment(buf, w, h, 46, 58, 66, 82, 10, 245, 158, 11, 255);
+    drawSegment(buf, w, h, 66, 82, 80, 48, 11, 250, 204, 21, 255);
+    drawSegment(buf, w, h, 80, 48, 94, 82, 11, 245, 158, 11, 255);
+    drawSegment(buf, w, h, 94, 82, 114, 58, 10, 250, 204, 21, 255);
+    drawSegment(buf, w, h, 114, 58, 118, 102, 10, 250, 204, 21, 255);
+    drawDisc(buf, w, h, 80, 48, 6, 16, 185, 129, 255);
+    drawDisc(buf, w, h, 46, 58, 5, 244, 63, 94, 255);
+    drawDisc(buf, w, h, 114, 58, 5, 56, 189, 248, 255);
+  } else if (id === 'money_naira') {
+    drawDisc(buf, w, h, 80, 80, 42, 250, 204, 21, 255);
+    drawRingRgba(buf, w, h, 80, 80, 35, 3, 254, 249, 195, 230);
+    // Bold Naira symbol (₦)
+    drawSegment(buf, w, h, 64, 56, 64, 104, 7, 6, 78, 59, 255);
+    drawSegment(buf, w, h, 96, 56, 96, 104, 7, 6, 78, 59, 255);
+    drawSegment(buf, w, h, 64, 58, 96, 102, 7, 6, 78, 59, 255);
+    drawSegment(buf, w, h, 54, 73, 106, 73, 5, 6, 78, 59, 255);
+    drawSegment(buf, w, h, 54, 87, 106, 87, 5, 6, 78, 59, 255);
+    drawStar(buf, w, h, 118, 44, 10, 2.5, 255, 255, 255, 240);
+  } else if (id === 'thumbs_up') {
+    drawSegment(buf, w, h, 48, 76, 48, 106, 18, 255, 255, 255, 240);
+    drawDisc(buf, w, h, 84, 88, 24, 250, 204, 21, 255);
+    drawSegment(buf, w, h, 82, 46, 80, 76, 15, 250, 204, 21, 255);
+    drawStar(buf, w, h, 114, 48, 10, 2.8, 255, 255, 255, 240);
+  } else if (id === 'rocket_boost') {
+    drawSegment(buf, w, h, 80, 38, 80, 96, 26, 248, 250, 252, 255);
+    drawDisc(buf, w, h, 80, 62, 9, 56, 189, 248, 255);
+    drawSegment(buf, w, h, 64, 86, 52, 106, 10, 244, 63, 94, 255);
+    drawSegment(buf, w, h, 96, 86, 108, 106, 10, 244, 63, 94, 255);
+    drawSegment(buf, w, h, 80, 104, 80, 128, 14, 251, 146, 60, 255);
+    drawDisc(buf, w, h, 80, 112, 7, 254, 240, 138, 255);
+    drawStar(buf, w, h, 46, 46, 7, 2, 255, 255, 255, 220);
+    drawStar(buf, w, h, 116, 60, 8, 2, 250, 204, 21, 220);
+  } else if (id === 'star_struck') {
+    drawStar(buf, w, h, 80, 80, 46, 17, 255, 255, 255, 250);
+    drawStar(buf, w, h, 80, 80, 36, 13, 250, 204, 21, 255);
+    drawStar(buf, w, h, 46, 48, 9, 2.5, 255, 255, 255, 230);
+    drawStar(buf, w, h, 114, 110, 9, 2.5, 255, 255, 255, 230);
+  } else if (id === 'peace_vibe') {
+    drawRingRgba(buf, w, h, 80, 80, 36, 6, 255, 255, 255, 245);
+    drawSegment(buf, w, h, 80, 44, 80, 116, 6, 255, 255, 255, 245);
+    drawSegment(buf, w, h, 80, 82, 54, 106, 6, 255, 255, 255, 245);
+    drawSegment(buf, w, h, 80, 82, 106, 106, 6, 255, 255, 255, 245);
+    drawStar(buf, w, h, 44, 48, 8, 2.5, 167, 243, 208, 240);
+  } else if (id === 'coffee_morning') {
+    drawDisc(buf, w, h, 78, 94, 24, 255, 255, 255, 250);
+    drawRingRgba(buf, w, h, 104, 92, 10, 5, 255, 255, 255, 250);
+    drawSegment(buf, w, h, 64, 84, 92, 84, 14, 120, 53, 15, 255);
+    drawSegment(buf, w, h, 66, 62, 68, 44, 4.5, 255, 255, 255, 210);
+    drawSegment(buf, w, h, 80, 58, 82, 40, 4.5, 255, 255, 255, 210);
+    drawSegment(buf, w, h, 94, 62, 96, 46, 4.5, 255, 255, 255, 210);
+  } else {
+    // trophy_win
+    drawDisc(buf, w, h, 80, 68, 24, 255, 255, 255, 245);
+    drawRingRgba(buf, w, h, 54, 68, 10, 4, 255, 255, 255, 240);
+    drawRingRgba(buf, w, h, 106, 68, 10, 4, 255, 255, 255, 240);
+    drawSegment(buf, w, h, 80, 88, 80, 108, 10, 255, 255, 255, 245);
+    drawSegment(buf, w, h, 62, 112, 98, 112, 10, 16, 185, 129, 255);
+    drawStar(buf, w, h, 80, 66, 11, 3.2, 245, 158, 11, 255);
+  }
+
+  return encodeRgbaToPng(w, h, buf);
+}
+
+// GIF89a animated encoder using fixed 64-color palette & safe 7-bit dictionary-reset LZW (no code-width boundary bugs)
+function encodeFramesToAnimatedGif(width: number, height: number, palette64: Array<[number, number, number]>, framesIndexed: Uint8Array[], delayCs = 9): Buffer {
+  const chunks: Buffer[] = [];
+  chunks.push(Buffer.from('GIF89a', 'ascii'));
+
+  // Logical Screen Descriptor (64 colors = 2^(5+1), packed = 0xF5 -> GCT flag=1, colorRes=7, sort=0, size=5)
+  const lsd = Buffer.alloc(7);
+  lsd.writeUInt16LE(width, 0);
+  lsd.writeUInt16LE(height, 2);
+  lsd[4] = 0xf5;
+  lsd[5] = 0;
+  lsd[6] = 0;
+  chunks.push(lsd);
+
+  // Global Color Table (64 * 3 = 192 bytes)
+  const gct = Buffer.alloc(64 * 3);
+  for (let i = 0; i < 64; i += 1) {
+    const rgb = palette64[i] || [0, 0, 0];
+    gct[i * 3] = rgb[0];
+    gct[i * 3 + 1] = rgb[1];
+    gct[i * 3 + 2] = rgb[2];
+  }
+  chunks.push(gct);
+
+  // NETSCAPE2.0 looping Application Extension (loop forever = 0)
+  chunks.push(
+    Buffer.from([
+      0x21, 0xff, 0x0b,
+      0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30,
+      0x03, 0x01, 0x00, 0x00, 0x00,
+    ])
+  );
+
+  for (const pixels of framesIndexed) {
+    // Graphic Control Extension
+    const gce = Buffer.alloc(8);
+    gce[0] = 0x21;
+    gce[1] = 0xf9;
+    gce[2] = 0x04;
+    gce[3] = 0x04; // disposal 1 (do not dispose)
+    gce.writeUInt16LE(delayCs, 4);
+    gce[6] = 0;
+    gce[7] = 0;
+    chunks.push(gce);
+
+    // Image Descriptor
+    const desc = Buffer.alloc(10);
+    desc[0] = 0x2c;
+    desc.writeUInt16LE(0, 1);
+    desc.writeUInt16LE(0, 3);
+    desc.writeUInt16LE(width, 5);
+    desc.writeUInt16LE(height, 7);
+    desc[9] = 0;
+    chunks.push(desc);
+
+    // LZW Image Data (minCodeSize = 6 -> clear = 64, eoi = 65, fixed 7-bit stream resetting before 127)
+    chunks.push(Buffer.from([6]));
+    const outBytes: number[] = [];
+    let bitAcc = 0;
+    let bitCount = 0;
+    const emit7 = (code: number) => {
+      bitAcc |= (code & 0x7f) << bitCount;
+      bitCount += 7;
+      while (bitCount >= 8) {
+        outBytes.push(bitAcc & 0xff);
+        bitAcc >>>= 8;
+        bitCount -= 8;
+      }
+    };
+
+    const dict = new Map<number, number>();
+    let nextCode = 66;
+    emit7(64); // CLEAR
+    let prefix = pixels[0] & 0x3f;
+    for (let i = 1; i < pixels.length; i += 1) {
+      const c = pixels[i] & 0x3f;
+      const key = (prefix << 7) | c;
+      const existing = dict.get(key);
+      if (existing !== undefined) {
+        prefix = existing;
+      } else {
+        emit7(prefix);
+        if (nextCode < 126) {
+          dict.set(key, nextCode);
+          nextCode += 1;
+        } else {
+          emit7(64);
+          dict.clear();
+          nextCode = 66;
+        }
+        prefix = c;
+      }
+    }
+    emit7(prefix);
+    emit7(65); // EOI
+    if (bitCount > 0) {
+      outBytes.push(bitAcc & 0xff);
+    }
+
+    for (let pos = 0; pos < outBytes.length; pos += 255) {
+      const slice = outBytes.slice(pos, pos + 255);
+      chunks.push(Buffer.from([slice.length, ...slice]));
+    }
+    chunks.push(Buffer.from([0x00]));
+  }
+
+  chunks.push(Buffer.from([0x3b]));
+  return Buffer.concat(chunks);
+}
+
+function renderAnimatedGif(id: string): Buffer {
+  const w = 140;
+  const h = 140;
+  const frameCount = 12;
+
+  // Build 64-color RGB cube (4x4x4 = 64 balanced web-safe palette!)
+  const palette64: Array<[number, number, number]> = [];
+  for (let r = 0; r < 4; r += 1) {
+    for (let g = 0; g < 4; g += 1) {
+      for (let b = 0; b < 4; b += 1) {
+        palette64.push([r * 85, g * 85, b * 85]);
+      }
+    }
+  }
+  const quantizeRgb = (r: number, g: number, b: number): number => {
+    const rq = Math.min(3, Math.max(0, Math.round(r / 85)));
+    const gq = Math.min(3, Math.max(0, Math.round(g / 85)));
+    const bq = Math.min(3, Math.max(0, Math.round(b / 85)));
+    return rq * 16 + gq * 4 + bq;
+  };
+
+  const frames: Uint8Array[] = [];
+  const bgMap: Record<string, [number, number, number]> = {
+    confetti_party: [20, 26, 64],
+    heartbeat_love: [58, 12, 34],
+    flame_fire: [42, 16, 12],
+    dancing_wave: [15, 23, 42],
+    lol_bounce: [38, 28, 14],
+    money_rain: [6, 52, 38],
+    clap_ovation: [18, 42, 56],
+    mind_blown: [28, 14, 58],
+    good_morning: [30, 80, 140],
+    gg_victory: [24, 24, 36],
+  };
+  const bg = bgMap[id] || [15, 23, 42];
+
+  for (let f = 0; f < frameCount; f += 1) {
+    const rgba = Buffer.alloc(w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      rgba[i * 4] = bg[0];
+      rgba[i * 4 + 1] = bg[1];
+      rgba[i * 4 + 2] = bg[2];
+      rgba[i * 4 + 3] = 255;
+    }
+
+    const phase = (f / frameCount) * Math.PI * 2;
+    const pulse = Math.sin(phase);
+
+    if (id === 'confetti_party') {
+      drawRingRgba(rgba, w, h, 70, 70, 32 + pulse * 10, 4, 250, 204, 21, 230);
+      drawStar(rgba, w, h, 70, 70, 24 + pulse * 6, 8, 255, 255, 255, 255);
+      const colors: Array<[number, number, number]> = [
+        [244, 63, 94], [16, 185, 129], [56, 189, 248], [250, 204, 21], [168, 85, 247],
+      ];
+      for (let k = 0; k < 14; k += 1) {
+        const px = (k * 29 + 18) % 120 + 10;
+        const py = ((k * 23 + f * 12) % 130) + 5;
+        const col = colors[k % colors.length];
+        drawDisc(rgba, w, h, px, py, 4.5, col[0], col[1], col[2], 255);
+      }
+    } else if (id === 'heartbeat_love') {
+      const s = 26 + pulse * 5;
+      drawRingRgba(rgba, w, h, 70, 72, 42 + ((f * 3) % 24), 3, 251, 113, 133, 180);
+      drawHeart(rgba, w, h, 70, 72, s, 244, 63, 94, 255);
+      drawHeart(rgba, w, h, 70, 70, s * 0.78, 251, 113, 133, 255);
+      drawStar(rgba, w, h, 30, 34 + pulse * 4, 8, 2.5, 255, 255, 255, 230);
+      drawStar(rgba, w, h, 110, 38 - pulse * 4, 8, 2.5, 255, 255, 255, 230);
+    } else if (id === 'flame_fire') {
+      const sway = Math.sin(phase) * 7;
+      drawDisc(rgba, w, h, 70, 88, 32, 234, 88, 12, 255);
+      drawSegment(rgba, w, h, 70 + sway, 26, 52, 86, 22, 249, 115, 22, 255);
+      drawSegment(rgba, w, h, 70 + sway, 26, 88, 86, 22, 249, 115, 22, 255);
+      drawDisc(rgba, w, h, 70, 90, 20, 250, 204, 21, 255);
+      drawSegment(rgba, w, h, 70 - sway * 0.6, 52, 70, 90, 14, 254, 240, 138, 255);
+      for (let s = 0; s < 6; s += 1) {
+        const sy = 100 - ((f * 10 + s * 19) % 85);
+        const sx = 42 + ((s * 23) % 58) + Math.sin(phase + s) * 4;
+        drawDisc(rgba, w, h, sx, sy, 3, 254, 240, 138, 240);
+      }
+    } else if (id === 'dancing_wave') {
+      const barColors: Array<[number, number, number]> = [
+        [16, 185, 129], [56, 189, 248], [168, 85, 247], [244, 63, 94], [250, 204, 21],
+      ];
+      for (let b = 0; b < 5; b += 1) {
+        const barH = 26 + Math.abs(Math.sin(phase + b * 0.9)) * 52;
+        const bx = 30 + b * 20;
+        const col = barColors[b];
+        drawSegment(rgba, w, h, bx, 108, bx, 108 - barH, 12, col[0], col[1], col[2], 255);
+      }
+      drawStar(rgba, w, h, 70, 26 + pulse * 4, 9, 3, 255, 255, 255, 240);
+    } else if (id === 'lol_bounce') {
+      const cy = 72 + Math.abs(pulse) * -12;
+      drawDisc(rgba, w, h, 70, cy, 36, 250, 204, 21, 255);
+      drawSegment(rgba, w, h, 50, cy - 10, 60, cy - 15, 4, 120, 53, 15, 255);
+      drawSegment(rgba, w, h, 90, cy - 10, 80, cy - 15, 4, 120, 53, 15, 255);
+      drawDisc(rgba, w, h, 70, cy + 12, 16, 153, 27, 27, 255);
+      drawDisc(rgba, w, h, 70, cy - 2, 18, 250, 204, 21, 255);
+      drawDisc(rgba, w, h, 34, cy + 4, 6, 56, 189, 248, 255);
+      drawDisc(rgba, w, h, 106, cy + 4, 6, 56, 189, 248, 255);
+    } else if (id === 'money_rain') {
+      drawDisc(rgba, w, h, 70, 74, 30 + pulse * 3, 250, 204, 21, 255);
+      drawSegment(rgba, w, h, 58, 56, 58, 92, 5, 6, 78, 59, 255);
+      drawSegment(rgba, w, h, 82, 56, 82, 92, 5, 6, 78, 59, 255);
+      drawSegment(rgba, w, h, 58, 56, 82, 92, 5, 6, 78, 59, 255);
+      drawSegment(rgba, w, h, 50, 74, 90, 74, 4, 6, 78, 59, 255);
+      for (let c = 0; c < 6; c += 1) {
+        const cx = 22 + ((c * 22) % 98);
+        const cy = ((c * 24 + f * 12) % 130) + 5;
+        drawDisc(rgba, w, h, cx, cy, 5, 250, 204, 21, 255);
+      }
+    } else if (id === 'clap_ovation') {
+      const r1 = 22 + ((f * 4) % 44);
+      const r2 = 22 + (((f + 6) * 4) % 44);
+      drawRingRgba(rgba, w, h, 70, 70, r1, 4, 16, 185, 129, 255);
+      drawRingRgba(rgba, w, h, 70, 70, r2, 4, 250, 204, 21, 255);
+      drawDisc(rgba, w, h, 62 - pulse * 5, 72, 14, 251, 191, 36, 255);
+      drawDisc(rgba, w, h, 78 + pulse * 5, 72, 14, 245, 158, 11, 255);
+    } else if (id === 'mind_blown') {
+      drawRingRgba(rgba, w, h, 70, 70, 26 + pulse * 8, 5, 168, 85, 247, 255);
+      drawRingRgba(rgba, w, h, 70, 70, 44 - pulse * 6, 4, 56, 189, 248, 255);
+      drawStar(rgba, w, h, 70, 70, 28 + Math.abs(pulse) * 12, 8, 250, 204, 21, 255);
+      drawStar(rgba, w, h, 70, 70, 16, 5, 255, 255, 255, 255);
+    } else if (id === 'good_morning') {
+      const sunY = 78 - Math.sin((f / frameCount) * Math.PI) * 28;
+      drawDisc(rgba, w, h, 70, sunY, 26, 250, 204, 21, 255);
+      for (let r = 0; r < 8; r += 1) {
+        const a = (r * Math.PI) / 4 + phase * 0.25;
+        drawSegment(rgba, w, h, 70 + Math.cos(a) * 32, sunY + Math.sin(a) * 32, 70 + Math.cos(a) * 42, sunY + Math.sin(a) * 42, 3.5, 254, 240, 138, 240);
+      }
+      drawSegment(rgba, w, h, 0, 118, 140, 118, 44, 16, 185, 129, 255);
+    } else {
+      // gg_victory
+      drawDisc(rgba, w, h, 70, 62, 22 + pulse * 2, 250, 204, 21, 255);
+      drawRingRgba(rgba, w, h, 46, 62, 9, 3.5, 250, 204, 21, 255);
+      drawRingRgba(rgba, w, h, 94, 62, 9, 3.5, 250, 204, 21, 255);
+      drawSegment(rgba, w, h, 70, 82, 70, 102, 8, 250, 204, 21, 255);
+      drawSegment(rgba, w, h, 52, 104, 88, 104, 9, 16, 185, 129, 255);
+      drawStar(rgba, w, h, 34, 34 + pulse * 4, 10, 3, 255, 255, 255, 255);
+      drawStar(rgba, w, h, 108, 34 - pulse * 4, 10, 3, 255, 255, 255, 255);
+    }
+
+    const indexed = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i += 1) {
+      indexed[i] = quantizeRgb(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]);
+    }
+    frames.push(indexed);
+  }
+
+  return encodeFramesToAnimatedGif(w, h, palette64, frames, 9);
+}
+
+function getOrGenerateChatAsset(kind: string, id: string): { mimeType: string; data: Buffer } | null {
+  const safeKind = kind === 'gif' ? 'gif' : kind === 'sticker' ? 'sticker' : null;
+  if (!safeKind || !/^[a-z0-9_-]{2,40}$/.test(id)) return null;
+  const cacheKey = `${safeKind}:${id}`;
+  const cached = generatedChatAssetCache.get(cacheKey);
+  if (cached) return cached;
+
+  if (safeKind === 'sticker') {
+    if (!CHAT_STICKER_PACK.some((s) => s.id === id)) return null;
+    const result = { mimeType: 'image/png', data: renderStickerPng(id) };
+    generatedChatAssetCache.set(cacheKey, result);
+    return result;
+  }
+
+  if (!CHAT_GIF_PACK.some((g) => g.id === id)) return null;
+  const result = { mimeType: 'image/gif', data: renderAnimatedGif(id) };
+  generatedChatAssetCache.set(cacheKey, result);
+  return result;
+}
+
 interface PaystackBankEntry {
   name: string;
   code: string;
@@ -1240,11 +2178,40 @@ async function callVtpassPay(input: {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
   const port = Number(process.env.PORT) || 3000;
   const httpServer = http.createServer(app);
   httpServer.requestTimeout = 300000;
   httpServer.headersTimeout = 65000;
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader(
+      'Permissions-Policy',
+      'geolocation=(), payment=(self "https://checkout.paystack.com" "https://js.paystack.co"), usb=()'
+    );
+    const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || '').split(',')[0].trim().toLowerCase();
+    if (forwardedProto === 'https' || req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  app.use('/api/wallet/pin', createRateLimiter('wallet_pin', 20, 60_000));
+  app.use('/api/wallet/biometric', createRateLimiter('wallet_biometric', 30, 60_000));
+  app.use('/api/wallet/process', createRateLimiter('wallet_process', 30, 60_000));
+  app.use('/api/wallet/paystack', createRateLimiter('wallet_paystack', 30, 60_000));
+  app.use('/api/wallet/bank', createRateLimiter('wallet_bank', 30, 60_000));
+  app.use('/api/wallet/bank-receive', createRateLimiter('wallet_bank_recv', 30, 60_000));
+  app.use('/api/upload/chunk', createRateLimiter('upload_chunk', 320, 60_000));
+  app.use('/api/upload/init', createRateLimiter('upload_init', 40, 60_000));
+  app.use('/api/upload/complete', createRateLimiter('upload_complete', 40, 60_000));
+  app.use('/api/upload', createRateLimiter('upload_single', 60, 60_000));
+  app.use('/api/export', createRateLimiter('export_zip', 15, 60_000));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -1336,6 +2303,52 @@ async function startServer() {
   app.head('/api/music/stream/:trackId', serveMusicTrack);
   app.get('/api/music/stream/:trackId', serveMusicTrack);
 
+  // Built-in Messenger Stickers & Animated GIFs (zero external API keys required)
+  app.get('/api/chat/stickers', (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const list = CHAT_STICKER_PACK.filter(
+      (item) =>
+        !q ||
+        item.label.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q) ||
+        item.tags.some((t) => t.includes(q))
+    ).map((item) => ({
+      ...item,
+      url: `/api/chat/asset/sticker/${item.id}`,
+    }));
+    res.json({ ok: true, items: list });
+  });
+
+  app.get('/api/chat/gifs', (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const list = CHAT_GIF_PACK.filter(
+      (item) =>
+        !q ||
+        item.label.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q) ||
+        item.tags.some((t) => t.includes(q))
+    ).map((item) => ({
+      ...item,
+      url: `/api/chat/asset/gif/${item.id}`,
+    }));
+    res.json({ ok: true, items: list });
+  });
+
+  app.get('/api/chat/asset/:kind/:id', (req: Request, res: Response) => {
+    const kind = (req.params.kind || '').trim().toLowerCase();
+    const id = (req.params.id || '').replace(/\.(png|gif)$/i, '').trim().toLowerCase();
+    const asset = getOrGenerateChatAsset(kind, id);
+    if (!asset) {
+      res.status(404).json({ error: 'Chat media asset not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', asset.mimeType);
+    res.setHeader('Content-Length', String(asset.data.length));
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.status(200).end(asset.data);
+  });
+
   // Payment provider configuration status (never falls back to fake/simulated credits)
   app.get('/api/wallet/provider-status', (_req, res) => {
     const ps = getPaystackConfig();
@@ -1378,7 +2391,7 @@ async function startServer() {
   });
 
   // Resolve Nigerian NUBAN account holder name before sending from JN CONNECT to another bank
-  app.post('/api/wallet/bank/resolve', express.json({ limit: '16kb' }), async (req, res) => {
+  app.post('/api/wallet/bank/resolve', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
@@ -1489,7 +2502,7 @@ async function startServer() {
   });
 
   // Provision or retrieve Paystack Dedicated Virtual Account (or fallback bank-transfer instructions) for receiving from other Nigerian banks
-  app.post('/api/wallet/bank-receive/account', express.json({ limit: '16kb' }), async (req, res) => {
+  app.post('/api/wallet/bank-receive/account', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
@@ -1723,6 +2736,11 @@ async function startServer() {
       : 'intent://paystack-callback#Intent;scheme=jnconnect;package=com.jnconnect.app;end';
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    );
+    res.setHeader('Cache-Control', 'no-store');
     res.status(200).send(`<!doctype html>
 <html lang="en">
   <head>
@@ -1759,7 +2777,7 @@ async function startServer() {
   });
 
   // Create or update 4-digit Wallet PIN using salted scrypt hash (never stored plaintext)
-  app.post('/api/wallet/pin/set', express.json({ limit: '16kb' }), async (req, res) => {
+  app.post('/api/wallet/pin/set', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ error: 'Authentication required to manage Wallet PIN.' });
@@ -1808,7 +2826,7 @@ async function startServer() {
   });
 
   // Verify 4-digit Wallet PIN against stored scrypt hash
-  app.post('/api/wallet/pin/verify', express.json({ limit: '16kb' }), async (req, res) => {
+  app.post('/api/wallet/pin/verify', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ error: 'Authentication required.' });
@@ -1837,7 +2855,7 @@ async function startServer() {
   });
 
   // Reset/recover a forgotten 4-digit Wallet PIN after fresh Firebase Auth verification (auth_time <= 5 min)
-  app.post('/api/wallet/pin/recover', express.json({ limit: '16kb' }), async (req, res) => {
+  app.post('/api/wallet/pin/recover', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ error: 'Authentication required to recover Wallet PIN.' });
@@ -1869,8 +2887,181 @@ async function startServer() {
     });
   });
 
+  // Issue single-use challenge for WebAuthn (Touch ID / Face ID / Windows Hello) or Android Keystore ECDSA
+  app.post('/api/wallet/biometric/challenge', express.json({ limit: '8kb' }), stripPrototypePollution, async (req, res) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required for biometric challenge.' });
+      return;
+    }
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const rpId = normalizeRequestRpId(req);
+    const expiresAt = Date.now() + BIOMETRIC_CHALLENGE_TTL_MS;
+    biometricChallenges.set(authUser.uid, { challenge, rpId, expiresAt });
+    res.status(200).json({
+      ok: true,
+      challenge,
+      rpId,
+      expiresAt,
+    });
+  });
+
+  // Validate & authorize registering an EC P-256 biometric public key (WebAuthn or Android BiometricPrompt)
+  app.post('/api/wallet/biometric/register', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required to enroll Fingerprint or Face ID.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      credentialId?: string;
+      publicKey?: string;
+      biometricType?: string;
+      biometricLabel?: string;
+      pin?: string;
+    };
+
+    const credentialId = typeof body.credentialId === 'string' ? body.credentialId.trim() : '';
+    const biometricType = body.biometricType === 'android_ecdsa' ? 'android_ecdsa' : body.biometricType === 'webauthn' ? 'webauthn' : '';
+    const biometricLabel = typeof body.biometricLabel === 'string' && body.biometricLabel.trim()
+      ? body.biometricLabel.trim().slice(0, 60)
+      : biometricType === 'android_ecdsa'
+      ? 'Device Fingerprint / Face Unlock'
+      : 'Passkey Touch ID / Face ID';
+
+    if (!credentialId || credentialId.length > 512) {
+      res.status(400).json({ error: 'Invalid biometric credential identifier.' });
+      return;
+    }
+    if (!biometricType) {
+      res.status(400).json({ error: 'Unsupported biometric authenticator type.' });
+      return;
+    }
+
+    const parsedKey = extractEcP256SpkiPublicKey(body.publicKey || '');
+    if (!parsedKey) {
+      res.status(400).json({ error: 'Biometric public key must be a valid EC P-256 SPKI key.' });
+      return;
+    }
+
+    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
+    if (settingsDoc.status === 'error' || settingsDoc.status === 'forbidden') {
+      res.status(503).json({ error: 'Unable to verify Wallet security settings. Try again.' });
+      return;
+    }
+
+    const storedPinHash = settingsDoc.status === 'found' ? readFirestoreString(settingsDoc.fields, 'pinHash') : '';
+    const authTimeSec = getIdTokenAuthTimeSec(authUser.idToken);
+    const isFreshLogin = authTimeSec !== null && Math.floor(Date.now() / 1000) - authTimeSec <= 300;
+
+    if (storedPinHash && !body.pin && !isFreshLogin) {
+      res.status(403).json({ error: 'Enter your 4-digit Wallet PIN or re-authenticate to enable Fingerprint / Face ID.' });
+      return;
+    }
+    if (storedPinHash && body.pin) {
+      const pinCheck = checkAndVerifyUserPin(authUser.uid, body.pin, storedPinHash);
+      if (!pinCheck.ok) {
+        res.status(pinCheck.status).json({ error: pinCheck.error });
+        return;
+      }
+    } else if (!storedPinHash && !isFreshLogin) {
+      res.status(403).json({ error: 'Set your 4-digit Wallet PIN or sign in freshly before enabling Fingerprint / Face ID.' });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      biometricCredentialId: credentialId,
+      biometricPublicKey: parsedKey.normalizedBase64Url,
+      biometricType,
+      biometricLabel,
+      biometricEnrolledAt: new Date().toISOString(),
+    });
+  });
+
+  // Verify cryptographic signature from Fingerprint / Face ID and issue single-use 90s HMAC biometricToken
+  app.post('/api/wallet/biometric/verify', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const challengeEntry = biometricChallenges.get(authUser.uid);
+    biometricChallenges.delete(authUser.uid);
+    if (!challengeEntry || challengeEntry.expiresAt <= Date.now()) {
+      res.status(400).json({ error: 'Biometric challenge expired. Please try Fingerprint / Face ID again.' });
+      return;
+    }
+
+    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
+    if (settingsDoc.status !== 'found' || !settingsDoc.fields) {
+      res.status(400).json({ error: 'Fingerprint / Face ID is not enrolled for this wallet yet.' });
+      return;
+    }
+
+    const storedPubKeyB64 = readFirestoreString(settingsDoc.fields, 'biometricPublicKey');
+    const storedType = readFirestoreString(settingsDoc.fields, 'biometricType');
+    const storedCredId = readFirestoreString(settingsDoc.fields, 'biometricCredentialId');
+    if (!storedPubKeyB64 || !storedType || !storedCredId) {
+      res.status(400).json({ error: 'Fingerprint / Face ID is not configured. Enable it in Wallet Security Settings first.' });
+      return;
+    }
+
+    const parsedKey = extractEcP256SpkiPublicKey(storedPubKeyB64);
+    if (!parsedKey) {
+      res.status(400).json({ error: 'Stored biometric key is invalid. Re-enroll Fingerprint / Face ID in Settings.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      credentialId?: string;
+      signature?: string;
+      authenticatorData?: string;
+      clientDataJSON?: string;
+    };
+
+    if (body.credentialId && body.credentialId.trim() !== storedCredId) {
+      res.status(403).json({ error: 'Biometric credential does not match this wallet.' });
+      return;
+    }
+
+    if (storedType === 'android_ecdsa') {
+      const ok = verifyAndroidEcdsaSignature(parsedKey.key, challengeEntry.challenge, body.signature || '');
+      if (!ok) {
+        res.status(403).json({ error: 'Biometric signature verification failed.' });
+        return;
+      }
+    } else if (storedType === 'webauthn') {
+      const check = verifyWebAuthnAssertion(
+        parsedKey.key,
+        challengeEntry.challenge,
+        challengeEntry.rpId,
+        body.authenticatorData || '',
+        body.clientDataJSON || '',
+        body.signature || ''
+      );
+      if (!check.ok) {
+        res.status(403).json({ error: check.error });
+        return;
+      }
+    } else {
+      res.status(400).json({ error: 'Unsupported stored biometric authenticator type.' });
+      return;
+    }
+
+    const issued = issueBiometricToken(authUser.uid);
+    res.status(200).json({
+      ok: true,
+      valid: true,
+      biometricToken: issued.token,
+      expiresAt: issued.expiresAt,
+    });
+  });
+
   // Step 1 for Wallet Funding: Initialize real Paystack NGN checkout (does NOT modify balance)
-  app.post('/api/wallet/paystack/initialize', express.json({ limit: '16kb' }), async (req, res) => {
+  app.post('/api/wallet/paystack/initialize', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ ok: false, error: 'Please sign in again before funding your wallet.' });
@@ -1971,7 +3162,7 @@ async function startServer() {
   });
 
   // Step 2 for Wallet Funding: Verify Paystack payment server-side before crediting wallet
-  app.post('/api/wallet/paystack/verify', express.json({ limit: '16kb' }), async (req, res) => {
+  app.post('/api/wallet/paystack/verify', express.json({ limit: '16kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ ok: false, verified: false, gatewayStatus: 'failed', error: 'Authentication required.' });
@@ -2071,6 +3262,9 @@ async function startServer() {
           channel?: string;
           paid_at?: string;
           gateway_response?: string;
+          customer?: {
+            email?: string;
+          };
           metadata?: {
             uid?: string;
           };
@@ -2098,6 +3292,24 @@ async function startServer() {
           error: 'This Paystack payment reference belongs to another account.',
         });
         return;
+      }
+      if (!data.metadata?.uid) {
+        const paystackEmail = (data.customer?.email || '').trim().toLowerCase();
+        const expectedAuthEmail = (authUser.email || '').trim().toLowerCase();
+        const expectedSyntheticEmail = `${authUser.uid}@jnconnect.app`.toLowerCase();
+        if (
+          !paystackEmail ||
+          (paystackEmail !== expectedAuthEmail && paystackEmail !== expectedSyntheticEmail)
+        ) {
+          res.status(403).json({
+            ok: false,
+            verified: false,
+            gatewayStatus: 'failed',
+            reference,
+            error: 'This Paystack payment reference does not match your verified account.',
+          });
+          return;
+        }
       }
 
       if ((data.currency || '').toUpperCase() !== 'NGN') {
@@ -2214,7 +3426,7 @@ async function startServer() {
   });
 
   // Secure Nigerian Naira (NGN) Outgoing Transaction Processor (Zero simulated deductions)
-  app.post('/api/wallet/process', express.json({ limit: '32kb' }), async (req, res) => {
+  app.post('/api/wallet/process', express.json({ limit: '32kb' }), stripPrototypePollution, async (req, res) => {
     const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
     if (!authUser) {
       res.status(401).json({ error: 'Please sign in again before completing a transaction.' });
@@ -2228,6 +3440,7 @@ async function startServer() {
       amount?: number;
       availableBalance?: number;
       pin?: string;
+      biometricToken?: string;
       pinHash?: string;
       note?: string;
       recipientUid?: string;
@@ -2323,17 +3536,25 @@ async function startServer() {
     if (settingsDoc.status !== 'found') {
       res.status(settingsDoc.status === 'not_found' ? 400 : 503).json({
         gatewayStatus: 'failed',
-        error: 'Wallet PIN is not configured yet. Set up your 4-digit PIN in Wallet PIN Settings first.',
+        error: 'Wallet security is not configured yet. Set up your 4-digit PIN or Fingerprint / Face ID in Settings first.',
       });
       return;
     }
 
     const authoritativePinHash = readFirestoreString(settingsDoc.fields, 'pinHash');
-    // All outgoing payments require Wallet PIN verification against Firestore-stored hash
-    const pinCheck = checkAndVerifyUserPin(uid, body.pin, authoritativePinHash);
-    if (!pinCheck.ok) {
-      res.status(pinCheck.status).json({ gatewayStatus: 'failed', error: pinCheck.error });
-      return;
+    // Outgoing payments require EITHER a verified single-use cryptographic biometricToken OR Wallet PIN check
+    if (body.biometricToken) {
+      const bioCheck = verifyAndConsumeBiometricToken(uid, body.biometricToken);
+      if (!bioCheck.ok) {
+        res.status(bioCheck.status).json({ gatewayStatus: 'failed', error: bioCheck.error });
+        return;
+      }
+    } else {
+      const pinCheck = checkAndVerifyUserPin(uid, body.pin, authoritativePinHash);
+      if (!pinCheck.ok) {
+        res.status(pinCheck.status).json({ gatewayStatus: 'failed', error: pinCheck.error });
+        return;
+      }
     }
 
     inFlightTransactions.add(dedupeKey);
@@ -2712,7 +3933,7 @@ async function startServer() {
   });
 
   // Chunked upload: Step 1 — Initialize session
-  app.post('/api/upload/init', express.json({ limit: '64kb' }), async (req, res) => {
+  app.post('/api/upload/init', express.json({ limit: '64kb' }), stripPrototypePollution, async (req, res) => {
     const uid = await verifyFirebaseUser(extractFirebaseAuthHeader(req));
     if (!uid) {
       res.status(401).json({ error: 'Please sign in again before uploading media.' });
@@ -3321,6 +4542,8 @@ async function startServer() {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Encoding', 'identity');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; media-src 'self'; img-src 'self'; sandbox");
     res.setHeader('Cache-Control', 'public, max-age=86400');
 
     const rangeHeader = req.headers.range;
@@ -3441,6 +4664,8 @@ async function startServer() {
     'local.properties',
     'google-services.json',
     '.DS_Store',
+    'Thumbs.db',
+    'desktop.ini',
   ]);
 
   function shouldSkipZipEntry(fullPath: string, name: string, isDir: boolean): boolean {
@@ -3452,7 +4677,7 @@ async function startServer() {
     }
     if (ZIP_EXCLUDED_FILES.has(name)) return true;
     if (name.startsWith('.env') && name !== '.env.example') return true;
-    if (/\.(jks|keystore|p12|log)$/i.test(name)) return true;
+    if (/\.(jks|keystore|p12|log|zip|apk|aab)$/i.test(name)) return true;
     return false;
   }
 
@@ -3505,6 +4730,8 @@ async function startServer() {
 
     for (const entry of entries) {
       const nameBuf = Buffer.from(entry.name, 'utf8');
+      const hasNonAscii = /[^\x20-\x7e]/.test(entry.name);
+      const flags = hasNonAscii ? 0x0800 : 0;
       const crc = zlib.crc32(entry.data) >>> 0;
       const compressed = zlib.deflateRawSync(entry.data, { level: 6 });
       const useDeflate = compressed.length < entry.data.length;
@@ -3513,8 +4740,8 @@ async function startServer() {
 
       const localHeader = Buffer.alloc(30);
       localHeader.writeUInt32LE(0x04034b50, 0);
-      localHeader.writeUInt16LE(20, 4); // version needed
-      localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+      localHeader.writeUInt16LE(20, 4); // version needed (PKZIP 2.0)
+      localHeader.writeUInt16LE(flags, 6);
       localHeader.writeUInt16LE(method, 8);
       localHeader.writeUInt16LE(dosTime, 10);
       localHeader.writeUInt16LE(dosDate, 12);
@@ -3528,9 +4755,9 @@ async function startServer() {
 
       const centralHeader = Buffer.alloc(46);
       centralHeader.writeUInt32LE(0x02014b50, 0);
-      centralHeader.writeUInt16LE((3 << 8) | 20, 4); // UNIX + version 2.0
+      centralHeader.writeUInt16LE(20, 4); // MS-DOS + PKZIP 2.0 for universal Android/Windows/Linux extractor support
       centralHeader.writeUInt16LE(20, 6);
-      centralHeader.writeUInt16LE(0x0800, 8);
+      centralHeader.writeUInt16LE(flags, 8);
       centralHeader.writeUInt16LE(method, 10);
       centralHeader.writeUInt16LE(dosTime, 12);
       centralHeader.writeUInt16LE(dosDate, 14);
@@ -3542,7 +4769,7 @@ async function startServer() {
       centralHeader.writeUInt16LE(0, 32);
       centralHeader.writeUInt16LE(0, 34);
       centralHeader.writeUInt16LE(0, 36);
-      centralHeader.writeUInt32LE((entry.mode << 16) >>> 0, 38);
+      centralHeader.writeUInt32LE(0x20, 38); // DOS archive bit
       centralHeader.writeUInt32LE(offset, 42);
 
       centralParts.push(centralHeader, nameBuf);
@@ -3577,7 +4804,9 @@ async function startServer() {
     }
   }
 
-  app.post('/api/export/project-zip-ticket', express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
+  const SAFE_EXPORT_TICKET = /^[0-9a-f]{64}$/;
+
+  app.post('/api/export/project-zip-ticket', express.json({ limit: '16kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
     const bodyToken = (req.body as { idToken?: unknown } | undefined)?.idToken;
     const auth = await verifyFirebaseAuth(extractFirebaseAuthHeader(req, bodyToken));
     if (!auth) {
@@ -3597,8 +4826,8 @@ async function startServer() {
     cleanupExpiredExportTickets();
     const ticket = crypto.randomBytes(32).toString('hex');
     exportZipTickets.set(ticket, {
-      expiresAt: Date.now() + 10 * 60 * 1000,
-      usesLeft: 10,
+      expiresAt: Date.now() + 3 * 60 * 1000,
+      usesLeft: 2,
     });
 
     res.status(200).json({
@@ -3612,6 +4841,10 @@ async function startServer() {
     const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
 
     if (rawTicket) {
+      if (!SAFE_EXPORT_TICKET.test(rawTicket)) {
+        res.status(401).json({ error: 'Invalid or expired download ticket.' });
+        return;
+      }
       const entry = exportZipTickets.get(rawTicket);
       if (!entry || entry.expiresAt <= Date.now() || entry.usesLeft <= 0) {
         exportZipTickets.delete(rawTicket);
@@ -3683,13 +4916,15 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Always return JSON errors for /api routes
+  // Always return JSON errors for /api routes without leaking internal 5xx details
   app.use('/api', (err: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
     if (err.type === 'entity.too.large' || err.status === 413) {
-      res.status(413).json({ error: 'Upload chunk exceeded server size limit.' });
+      res.status(413).json({ error: 'Request payload exceeded server size limit.' });
       return;
     }
-    res.status(err.status || 500).json({ error: err.message || 'Server upload error.' });
+    const status = typeof err.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    const message = status >= 500 ? 'Internal server error.' : (err.message || 'Invalid request.');
+    res.status(status).json({ error: message });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -3732,12 +4967,28 @@ async function startServer() {
     });
   }
 
+  type WsLiveLayoutMode = 'solo' | 'split' | 'game_pip' | 'multi_grid';
+  type WsLiveBroadcastSource = 'camera' | 'game_screen' | 'camera_plus_game';
+
+  const normalizeWsLayoutMode = (raw: unknown): WsLiveLayoutMode => {
+    const val = typeof raw === 'string' ? raw : '';
+    return val === 'split' || val === 'game_pip' || val === 'multi_grid' ? val : 'solo';
+  };
+
+  const normalizeWsBroadcastSource = (raw: unknown): WsLiveBroadcastSource => {
+    const val = typeof raw === 'string' ? raw : '';
+    return val === 'game_screen' || val === 'camera_plus_game' ? val : 'camera';
+  };
+
   interface LiveHostPeer {
     clientId: string;
     uid: string;
     ws: WebSocket;
     videoEnabled: boolean;
     audioEnabled: boolean;
+    layoutMode: WsLiveLayoutMode;
+    broadcastSource: WsLiveBroadcastSource;
+    gameTitle: string;
   }
 
   interface LiveViewerPeer {
@@ -3753,7 +5004,8 @@ async function startServer() {
   }
 
   const liveRooms = new Map<string, LiveRoomState>();
-  const liveWss = new WebSocketServer({ noServer: true });
+  const liveWss = new WebSocketServer({ noServer: true, maxPayload: 350 * 1024 });
+  const SAFE_WS_FRAME_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i;
 
   const safeWsSend = (ws: WebSocket, payload: Record<string, unknown>) => {
     if (ws.readyState === ws.OPEN) {
@@ -3771,6 +5023,9 @@ async function startServer() {
       hostOnline: Boolean(room.host),
       videoEnabled: room.host?.videoEnabled ?? true,
       audioEnabled: room.host?.audioEnabled ?? true,
+      layoutMode: room.host?.layoutMode ?? 'solo',
+      broadcastSource: room.host?.broadcastSource ?? 'camera',
+      gameTitle: room.host?.gameTitle ?? '',
     };
     if (room.host) safeWsSend(room.host.ws, payload);
     for (const viewer of room.viewers.values()) {
@@ -3778,8 +5033,26 @@ async function startServer() {
     }
   };
 
+  const chatWss = new WebSocketServer({ noServer: true, maxPayload: 300 * 1024 });
+  const chatOnlineSockets = new Map<string, Set<WebSocket>>();
+
+  const broadcastChatPresence = () => {
+    const onlineUids = Array.from(chatOnlineSockets.keys());
+    const payload = { type: 'presence', onlineUids };
+    for (const sockets of chatOnlineSockets.values()) {
+      for (const client of sockets) {
+        safeWsSend(client, payload);
+      }
+    }
+  };
+
   const pingInterval = setInterval(() => {
     for (const client of liveWss.clients) {
+      if (client.readyState === client.OPEN) {
+        client.ping();
+      }
+    }
+    for (const client of chatWss.clients) {
       if (client.readyState === client.OPEN) {
         client.ping();
       }
@@ -3792,8 +5065,20 @@ async function startServer() {
     let joinedStreamId = '';
     let joinedRole: 'host' | 'viewer' | null = null;
     let joinedUid = '';
+    let msgWindowStart = Date.now();
+    let msgCountInWindow = 0;
 
     ws.on('message', async (raw) => {
+      const now = Date.now();
+      if (now - msgWindowStart > 2000) {
+        msgWindowStart = now;
+        msgCountInWindow = 0;
+      }
+      msgCountInWindow += 1;
+      if (msgCountInWindow > 40) {
+        return;
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>;
@@ -3821,7 +5106,29 @@ async function startServer() {
           return;
         }
 
+        const streamDoc = await getFirestoreDoc(`liveStreams/${streamId}`, authUser.idToken);
+        if (streamDoc.status !== 'found' || !streamDoc.fields) {
+          safeWsSend(ws, { type: 'error', message: 'Live broadcast session not found or unavailable.' });
+          ws.close();
+          return;
+        }
+        const streamStatus = readFirestoreString(streamDoc.fields, 'status');
+        const streamHostUid = readFirestoreString(streamDoc.fields, 'hostUid');
+        if (streamStatus !== 'live') {
+          safeWsSend(ws, { type: 'error', message: 'This live broadcast has already ended.' });
+          ws.close();
+          return;
+        }
+
         if (role === 'host') {
+          if (streamHostUid !== authUser.uid) {
+            safeWsSend(ws, {
+              type: 'error',
+              message: 'Only the creator of this live room can broadcast as host.',
+            });
+            ws.close();
+            return;
+          }
           const ownerBypass = isOwnerLiveBypass(authUser.email, authUser.emailVerified);
           const profDoc = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
           const followersCount = readFirestoreNumber(profDoc.fields, 'followersCount') ?? 0;
@@ -3853,13 +5160,36 @@ async function startServer() {
           }
           const videoEnabled = msg.videoEnabled !== false;
           const audioEnabled = msg.audioEnabled !== false;
-          room.host = { clientId, uid: authUser.uid, ws, videoEnabled, audioEnabled };
-          safeWsSend(ws, { type: 'joined', clientId, role: 'host', streamId });
+          const layoutMode = normalizeWsLayoutMode(msg.layoutMode);
+          const broadcastSource = normalizeWsBroadcastSource(msg.broadcastSource);
+          const gameTitle = typeof msg.gameTitle === 'string' ? msg.gameTitle.trim().slice(0, 60) : '';
+          room.host = {
+            clientId,
+            uid: authUser.uid,
+            ws,
+            videoEnabled,
+            audioEnabled,
+            layoutMode,
+            broadcastSource,
+            gameTitle,
+          };
+          safeWsSend(ws, {
+            type: 'joined',
+            clientId,
+            role: 'host',
+            streamId,
+            layoutMode,
+            broadcastSource,
+            gameTitle,
+          });
           for (const viewer of room.viewers.values()) {
             safeWsSend(viewer.ws, {
               type: 'host-online',
               videoEnabled,
               audioEnabled,
+              layoutMode,
+              broadcastSource,
+              gameTitle,
             });
             safeWsSend(ws, {
               type: 'viewer-joined',
@@ -3878,6 +5208,9 @@ async function startServer() {
             hostOnline: Boolean(room.host),
             videoEnabled: room.host?.videoEnabled ?? true,
             audioEnabled: room.host?.audioEnabled ?? true,
+            layoutMode: room.host?.layoutMode ?? 'solo',
+            broadcastSource: room.host?.broadcastSource ?? 'camera',
+            gameTitle: room.host?.gameTitle ?? '',
           });
           if (room.host) {
             safeWsSend(room.host.ws, {
@@ -3942,6 +5275,43 @@ async function startServer() {
             audioEnabled: room.host.audioEnabled,
           });
         }
+      } else if (type === 'host-layout' && joinedRole === 'host' && room.host) {
+        room.host.layoutMode = normalizeWsLayoutMode(msg.layoutMode);
+        room.host.broadcastSource = normalizeWsBroadcastSource(msg.broadcastSource);
+        room.host.gameTitle = typeof msg.gameTitle === 'string' ? msg.gameTitle.trim().slice(0, 60) : '';
+        for (const viewer of room.viewers.values()) {
+          safeWsSend(viewer.ws, {
+            type: 'host-layout',
+            layoutMode: room.host.layoutMode,
+            broadcastSource: room.host.broadcastSource,
+            gameTitle: room.host.gameTitle,
+          });
+        }
+        broadcastLiveRoomState(joinedStreamId);
+      } else if (type === 'live-frame') {
+        const slot = msg.slot === 'game' ? 'game' : msg.slot === 'guest' ? 'guest' : 'cam';
+        if ((slot === 'cam' || slot === 'game') && joinedRole !== 'host') {
+          return;
+        }
+        const frameData = typeof msg.data === 'string' ? msg.data : '';
+        if (!frameData || frameData.length > 240_000 || !SAFE_WS_FRAME_REGEX.test(frameData)) return;
+        const senderName = typeof msg.senderName === 'string' ? msg.senderName.trim().slice(0, 60) : '';
+        const payload = {
+          type: 'live-frame',
+          senderUid: joinedUid,
+          senderClientId: clientId,
+          senderName,
+          slot,
+          data: frameData,
+        };
+        if (room.host && room.host.ws !== ws) {
+          safeWsSend(room.host.ws, payload);
+        }
+        for (const viewer of room.viewers.values()) {
+          if (viewer.ws !== ws) {
+            safeWsSend(viewer.ws, payload);
+          }
+        }
       } else if (type === 'reaction') {
         const emoji = typeof msg.emoji === 'string' ? msg.emoji.slice(0, 8) : '❤️';
         const senderName = typeof msg.senderName === 'string' ? msg.senderName.slice(0, 40) : '';
@@ -3980,14 +5350,240 @@ async function startServer() {
     });
   });
 
+  chatWss.on('connection', (ws: WebSocket) => {
+    let authedUid = '';
+    let msgWindowStart = Date.now();
+    let msgCountInWindow = 0;
+
+    ws.on('message', async (raw) => {
+      const now = Date.now();
+      if (now - msgWindowStart > 2000) {
+        msgWindowStart = now;
+        msgCountInWindow = 0;
+      }
+      msgCountInWindow += 1;
+      if (msgCountInWindow > 90) {
+        return;
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = typeof msg.type === 'string' ? msg.type : '';
+      if (type === 'auth') {
+        const idToken = typeof msg.idToken === 'string' ? msg.idToken.trim() : '';
+        if (!idToken) {
+          safeWsSend(ws, { type: 'error', message: 'Missing auth token.' });
+          ws.close();
+          return;
+        }
+        const authUser = await verifyFirebaseAuth(idToken);
+        if (!authUser) {
+          safeWsSend(ws, { type: 'error', message: 'Authentication expired.' });
+          ws.close();
+          return;
+        }
+        if (authedUid && authedUid !== authUser.uid) {
+          const prevSet = chatOnlineSockets.get(authedUid);
+          prevSet?.delete(ws);
+          if (prevSet && prevSet.size === 0) chatOnlineSockets.delete(authedUid);
+        }
+        authedUid = authUser.uid;
+        let userSockets = chatOnlineSockets.get(authedUid);
+        const wasOffline = !userSockets || userSockets.size === 0;
+        if (!userSockets) {
+          userSockets = new Set<WebSocket>();
+          chatOnlineSockets.set(authedUid, userSockets);
+        }
+        userSockets.add(ws);
+        safeWsSend(ws, {
+          type: 'auth-ok',
+          uid: authedUid,
+          onlineUids: Array.from(chatOnlineSockets.keys()),
+        });
+        if (wasOffline) {
+          broadcastChatPresence();
+        }
+        return;
+      }
+
+      if (!authedUid) return;
+
+      if (type === 'typing' || type === 'read') {
+        const targetUid = typeof msg.targetUid === 'string' ? msg.targetUid.trim() : '';
+        const conversationId = typeof msg.conversationId === 'string' ? msg.conversationId.trim() : '';
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid) || !/^[a-zA-Z0-9_-]{3,260}$/.test(conversationId)) return;
+        const targetSockets = chatOnlineSockets.get(targetUid);
+        if (!targetSockets || targetSockets.size === 0) return;
+
+        const outbound =
+          type === 'typing'
+            ? {
+                type: 'typing',
+                conversationId,
+                uid: authedUid,
+                isTyping: Boolean(msg.isTyping),
+              }
+            : {
+                type: 'read',
+                conversationId,
+                uid: authedUid,
+                readAtMs: Date.now(),
+              };
+
+        for (const peerWs of targetSockets) {
+          safeWsSend(peerWs, outbound);
+        }
+        return;
+      }
+
+      // 1:1 Messenger Audio & Video Call signaling + adaptive media fallback relay
+      const callTypes = new Set([
+        'call-invite',
+        'call-accept',
+        'call-decline',
+        'call-busy',
+        'call-end',
+        'call-offer',
+        'call-answer',
+        'call-ice',
+        'call-media-state',
+        'call-frame',
+        'call-audio',
+      ]);
+      if (callTypes.has(type)) {
+        const targetUid = typeof msg.targetUid === 'string' ? msg.targetUid.trim() : '';
+        const callId = typeof msg.callId === 'string' ? msg.callId.trim() : '';
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid) || !/^[a-zA-Z0-9_-]{6,80}$/.test(callId)) return;
+        if (targetUid === authedUid) return;
+
+        const targetSockets = chatOnlineSockets.get(targetUid);
+        if (!targetSockets || targetSockets.size === 0) {
+          if (type === 'call-invite') {
+            safeWsSend(ws, {
+              type: 'call-unavailable',
+              callId,
+              targetUid,
+              reason: 'offline',
+            });
+          }
+          return;
+        }
+
+        let outbound: Record<string, unknown> | null = null;
+        if (type === 'call-invite') {
+          const conversationId = typeof msg.conversationId === 'string' ? msg.conversationId.trim().slice(0, 260) : '';
+          outbound = {
+            type: 'call-invite',
+            callId,
+            fromUid: authedUid,
+            callMode: msg.callMode === 'video' ? 'video' : 'audio',
+            conversationId,
+            callerName: typeof msg.callerName === 'string' ? msg.callerName.trim().slice(0, 60) : 'JN Member',
+            callerHandle: typeof msg.callerHandle === 'string' ? msg.callerHandle.trim().slice(0, 30) : '',
+            callerAvatar: typeof msg.callerAvatar === 'string' ? msg.callerAvatar.trim().slice(0, 500) : '',
+          };
+        } else if (type === 'call-accept') {
+          outbound = {
+            type: 'call-accept',
+            callId,
+            fromUid: authedUid,
+            callMode: msg.callMode === 'video' ? 'video' : 'audio',
+          };
+        } else if (type === 'call-decline' || type === 'call-busy' || type === 'call-end') {
+          outbound = {
+            type,
+            callId,
+            fromUid: authedUid,
+            reason: typeof msg.reason === 'string' ? msg.reason.trim().slice(0, 40) : '',
+          };
+        } else if (type === 'call-offer' || type === 'call-answer') {
+          outbound = {
+            type,
+            callId,
+            fromUid: authedUid,
+            sdp: msg.sdp,
+          };
+        } else if (type === 'call-ice') {
+          outbound = {
+            type: 'call-ice',
+            callId,
+            fromUid: authedUid,
+            candidate: msg.candidate,
+          };
+        } else if (type === 'call-media-state') {
+          outbound = {
+            type: 'call-media-state',
+            callId,
+            fromUid: authedUid,
+            audioEnabled: msg.audioEnabled !== false,
+            videoEnabled: Boolean(msg.videoEnabled),
+          };
+        } else if (type === 'call-frame') {
+          const frameData = typeof msg.data === 'string' ? msg.data : '';
+          if (!frameData || frameData.length > 240_000 || !SAFE_WS_FRAME_REGEX.test(frameData)) return;
+          outbound = {
+            type: 'call-frame',
+            callId,
+            fromUid: authedUid,
+            data: frameData,
+          };
+        } else if (type === 'call-audio') {
+          const pcmB64 = typeof msg.data === 'string' ? msg.data : '';
+          const sampleRate = msg.sampleRate === 16000 ? 16000 : 8000;
+          if (!pcmB64 || pcmB64.length > 48_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(pcmB64)) return;
+          outbound = {
+            type: 'call-audio',
+            callId,
+            fromUid: authedUid,
+            data: pcmB64,
+            sampleRate,
+          };
+        }
+
+        if (outbound) {
+          for (const peerWs of targetSockets) {
+            safeWsSend(peerWs, outbound);
+          }
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (!authedUid) return;
+      const userSockets = chatOnlineSockets.get(authedUid);
+      if (!userSockets) return;
+      userSockets.delete(ws);
+      if (userSockets.size === 0) {
+        chatOnlineSockets.delete(authedUid);
+        broadcastChatPresence();
+      }
+    });
+  });
+
   httpServer.on('upgrade', (req, socket, head) => {
     const reqPath = (req.url || '').split('?')[0];
+    if (reqPath !== '/ws/live' && reqPath !== '/ws/chat') {
+      socket.destroy();
+      return;
+    }
+    if (!isAllowedWsOrigin(req)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (reqPath === '/ws/live') {
       liveWss.handleUpgrade(req, socket, head, (ws) => {
         liveWss.emit('connection', ws, req);
       });
     } else {
-      socket.destroy();
+      chatWss.handleUpgrade(req, socket, head, (ws) => {
+        chatWss.emit('connection', ws, req);
+      });
     }
   });
 

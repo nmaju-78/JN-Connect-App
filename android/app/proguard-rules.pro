@@ -23,3 +23,13 @@
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
 -dontwarn kotlinx.coroutines.**
 
+# Media3 ExoPlayer & TextureView PlayerView
+-keep class androidx.media3.** { *; }
+-dontwarn androidx.media3.**
+
+# CameraX 1.7.0
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
+
+# Live Streaming & MediaProjection
+-keep class com.jnconnect.app.live.** { *; }

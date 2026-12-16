@@ -7,16 +7,21 @@ import {
   Check,
   Eye,
   Film,
+  Gamepad2,
   Heart,
+  LayoutGrid,
   Loader2,
   Lock,
   MessageCircle,
   Mic,
   MicOff,
+  Monitor,
+  MonitorOff,
   Radio,
   RefreshCw,
   Send,
   Share2,
+  ShieldCheck,
   Users,
   Video,
   Volume2,
@@ -24,8 +29,21 @@ import {
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { useLiveComments } from '../hooks/useSocialData';
-import { formatRelativeTime, getLiveEligibility, LIVE_TOPICS, VALIDATION } from '../lib/validation';
-import type { LiveStream, LiveTopic, MediaType, PublicProfile } from '../types';
+import {
+  formatRelativeTime,
+  getLiveEligibility,
+  LIVE_LAYOUT_MODES,
+  LIVE_TOPICS,
+  VALIDATION,
+} from '../lib/validation';
+import type {
+  LiveBroadcastSource,
+  LiveLayoutMode,
+  LiveStream,
+  LiveTopic,
+  MediaType,
+  PublicProfile,
+} from '../types';
 import { Avatar } from './Avatar';
 
 interface LiveViewProps {
@@ -33,7 +51,21 @@ interface LiveViewProps {
   profiles: PublicProfile[];
   liveStreams: LiveStream[];
   followingIds: Set<string>;
-  onStartLive: (input: { title: string; topic: LiveTopic }) => Promise<string>;
+  onStartLive: (input: {
+    title: string;
+    topic: LiveTopic;
+    layoutMode?: LiveLayoutMode;
+    broadcastSource?: LiveBroadcastSource;
+    gameTitle?: string;
+  }) => Promise<string>;
+  onUpdateLiveLayout?: (
+    streamId: string,
+    patch: {
+      layoutMode: LiveLayoutMode;
+      broadcastSource: LiveBroadcastSource;
+      gameTitle?: string;
+    }
+  ) => Promise<void>;
   onEndLive: (streamId: string) => Promise<void>;
   onJoinViewer: (streamId: string) => Promise<void>;
   onLeaveViewer: (streamId: string) => Promise<void>;
@@ -50,6 +82,8 @@ interface LiveViewProps {
   onOpenCompose: (defaultType: MediaType) => void;
 }
 
+type PermissionStateStatus = 'prompt' | 'granted' | 'denied' | 'unsupported';
+
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -62,12 +96,31 @@ interface FloatingBurst {
   emoji: string;
 }
 
+function captureVideoFrameJpeg(video: HTMLVideoElement | null): string | null {
+  if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    return null;
+  }
+  const maxWidth = 540;
+  const scale = Math.min(1, maxWidth / video.videoWidth);
+  const w = Math.max(160, Math.round(video.videoWidth * scale));
+  const h = Math.max(90, Math.round(video.videoHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, w, h);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.56);
+  return dataUrl.length <= 230_000 ? dataUrl : null;
+}
+
 export function LiveView({
   currentUser,
   profiles,
   liveStreams,
   followingIds,
   onStartLive,
+  onUpdateLiveLayout,
   onEndLive,
   onJoinViewer,
   onLeaveViewer,
@@ -103,30 +156,50 @@ export function LiveView({
   const [activeStreamId, setActiveStreamId] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
   const [topicDraft, setTopicDraft] = useState<LiveTopic>('General');
+  const [layoutDraft, setLayoutDraft] = useState<LiveLayoutMode>('solo');
+  const [gameTitleDraft, setGameTitleDraft] = useState('');
   const [startingLive, setStartingLive] = useState(false);
   const [endingLive, setEndingLive] = useState(false);
   const [studioError, setStudioError] = useState<string | null>(null);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
 
-  // Real WebRTC + WebSocket Room State
+  // Device Permissions State (Camera, Mic, Video Game Screen)
+  const [camPerm, setCamPerm] = useState<PermissionStateStatus>('prompt');
+  const [micPerm, setMicPerm] = useState<PermissionStateStatus>('prompt');
+  const [gamePerm, setGamePerm] = useState<PermissionStateStatus>(() =>
+    typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+      ? 'prompt'
+      : 'unsupported'
+  );
+  const [requestingPerm, setRequestingPerm] = useState<string | null>(null);
+
+  // Real WebRTC + WebSocket Multi-Window Room State
   const [wsConnected, setWsConnected] = useState(false);
   const [roomViewerCount, setRoomViewerCount] = useState(0);
   const [hostOnline, setHostOnline] = useState(false);
   const [hostVideoEnabled, setHostVideoEnabled] = useState(true);
   const [hostAudioEnabled, setHostAudioEnabled] = useState(true);
+  const [hostLayoutMode, setHostLayoutMode] = useState<LiveLayoutMode>('solo');
+  const [hostBroadcastSource, setHostBroadcastSource] = useState<LiveBroadcastSource>('camera');
+  const [hostGameTitle, setHostGameTitle] = useState('');
   const [localVideoEnabled, setLocalVideoEnabled] = useState(true);
   const [localAudioEnabled, setLocalAudioEnabled] = useState(true);
+  const [localGameEnabled, setLocalGameEnabled] = useState(false);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [viewerMuted, setViewerMuted] = useState(false);
   const [remoteHasStream, setRemoteHasStream] = useState(false);
+  const [remoteCamFrame, setRemoteCamFrame] = useState<string | null>(null);
+  const [remoteGameFrame, setRemoteGameFrame] = useState<string | null>(null);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState('');
   const [sendingChat, setSendingChat] = useState(false);
   const [bursts, setBursts] = useState<FloatingBurst[]>([]);
 
   const hostVideoRef = useRef<HTMLVideoElement | null>(null);
+  const hostGameVideoRef = useRef<HTMLVideoElement | null>(null);
   const viewerVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const localGameStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const hostPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
@@ -163,12 +236,57 @@ export function LiveView({
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [liveComments.length]);
 
+  // Query initial browser camera/microphone permission status cleanly
+  useEffect(() => {
+    let mounted = true;
+    const probe = async () => {
+      if (typeof navigator === 'undefined') return;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        if (mounted) {
+          setCamPerm('unsupported');
+          setMicPerm('unsupported');
+        }
+        return;
+      }
+      if (!navigator.permissions?.query) return;
+      try {
+        const cam = await navigator.permissions.query({ name: 'camera' as PermissionName });
+        if (mounted) setCamPerm(cam.state as PermissionStateStatus);
+        cam.onchange = () => mounted && setCamPerm(cam.state as PermissionStateStatus);
+      } catch {
+        // unsupported permission query
+      }
+      try {
+        const mic = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+        if (mounted) setMicPerm(mic.state as PermissionStateStatus);
+        mic.onchange = () => mounted && setMicPerm(mic.state as PermissionStateStatus);
+      } catch {
+        // unsupported permission query
+      }
+    };
+    void probe();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const spawnBurst = useCallback((emoji: string) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     setBursts((prev) => [...prev.slice(-10), { id, emoji }]);
     window.setTimeout(() => {
       setBursts((prev) => prev.filter((item) => item.id !== id));
     }, 1600);
+  }, []);
+
+  const stopGameStream = useCallback(() => {
+    if (localGameStreamRef.current) {
+      localGameStreamRef.current.getTracks().forEach((t) => t.stop());
+      localGameStreamRef.current = null;
+    }
+    if (hostGameVideoRef.current) {
+      hostGameVideoRef.current.srcObject = null;
+    }
+    setLocalGameEnabled(false);
   }, []);
 
   const cleanupMediaAndRtc = useCallback(() => {
@@ -204,6 +322,8 @@ export function LiveView({
       localStreamRef.current = null;
     }
 
+    stopGameStream();
+
     if (remoteStreamRef.current) {
       remoteStreamRef.current.getTracks().forEach((track) => track.stop());
       remoteStreamRef.current = null;
@@ -218,15 +338,170 @@ export function LiveView({
 
     setWsConnected(false);
     setRemoteHasStream(false);
+    setRemoteCamFrame(null);
+    setRemoteGameFrame(null);
     setHostOnline(false);
     setRoomViewerCount(0);
-  }, []);
+  }, [stopGameStream]);
 
   useEffect(() => {
     return () => {
       cleanupMediaAndRtc();
     };
   }, [cleanupMediaAndRtc]);
+
+  const computeBroadcastSource = useCallback(
+    (camOn: boolean, gameOn: boolean): LiveBroadcastSource => {
+      if (gameOn && camOn) return 'camera_plus_game';
+      if (gameOn) return 'game_screen';
+      return 'camera';
+    },
+    []
+  );
+
+  // Interactive permission requests for Camera, Mic, and Video Game Screen Broadcast
+  const requestCameraAndMicPermission = useCallback(async (mode: 'camera' | 'mic' | 'both') => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setStudioError('Camera & microphone capture is unavailable in this browser.');
+      return false;
+    }
+    setRequestingPerm(mode);
+    setStudioError(null);
+    try {
+      const constraints: MediaStreamConstraints =
+        mode === 'camera'
+          ? { video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } }
+          : mode === 'mic'
+          ? { audio: true }
+          : {
+              video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: true,
+            };
+      const testStream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (mode !== 'mic') setCamPerm('granted');
+      if (mode !== 'camera') setMicPerm('granted');
+      testStream.getTracks().forEach((t) => t.stop());
+      return true;
+    } catch {
+      if (mode !== 'mic') setCamPerm('denied');
+      if (mode !== 'camera') setMicPerm('denied');
+      setStudioError(
+        `Permission was denied for ${
+          mode === 'camera' ? 'camera' : mode === 'mic' ? 'microphone' : 'camera & microphone'
+        }. Enable it in your browser site permissions.`
+      );
+      return false;
+    } finally {
+      setRequestingPerm(null);
+    }
+  }, []);
+
+  const syncLayoutToRoom = useCallback(
+    (nextLayout: LiveLayoutMode, camOn: boolean, gameOn: boolean, gameTitle: string) => {
+      const nextSource = computeBroadcastSource(camOn, gameOn);
+      setHostLayoutMode(nextLayout);
+      setHostBroadcastSource(nextSource);
+      setHostGameTitle(gameTitle);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'host-layout',
+            layoutMode: nextLayout,
+            broadcastSource: nextSource,
+            gameTitle,
+          })
+        );
+      }
+      if (activeStreamId && isHostingActive && onUpdateLiveLayout) {
+        void onUpdateLiveLayout(activeStreamId, {
+          layoutMode: nextLayout,
+          broadcastSource: nextSource,
+          gameTitle,
+        });
+      }
+    },
+    [activeStreamId, computeBroadcastSource, isHostingActive, onUpdateLiveLayout]
+  );
+
+  const renegotiateHostPeers = useCallback(async () => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    for (const [viewerId, pc] of hostPeersRef.current.entries()) {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        ws.send(JSON.stringify({ type: 'offer', targetId: viewerId, sdp: pc.localDescription }));
+      } catch {
+        // ignore closed peer
+      }
+    }
+  }, []);
+
+  const requestGameScreenCapture = useCallback(
+    async (activateLiveStage = false) => {
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        setGamePerm('unsupported');
+        setStudioError('Screen / video game capture requires Chrome/Edge/Desktop or the JN CONNECT Android APK.');
+        return false;
+      }
+      setRequestingPerm('game');
+      setStudioError(null);
+      try {
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30 } },
+          audio: true,
+        });
+        stopGameStream();
+        localGameStreamRef.current = displayStream;
+        setGamePerm('granted');
+        setLocalGameEnabled(true);
+
+        if (layoutDraft === 'solo' && !activateLiveStage) {
+          setLayoutDraft('game_pip');
+        }
+
+        const videoTrack = displayStream.getVideoTracks()[0];
+        if (videoTrack) {
+          videoTrack.onended = () => {
+            stopGameStream();
+            if (isHostingActive) {
+              syncLayoutToRoom(hostLayoutMode, localVideoEnabled, false, hostGameTitle);
+            }
+          };
+        }
+
+        if (activateLiveStage && hostGameVideoRef.current) {
+          hostGameVideoRef.current.srcObject = displayStream;
+          const nextLayout = hostLayoutMode === 'solo' ? 'game_pip' : hostLayoutMode;
+          hostPeersRef.current.forEach((pc) => {
+            if (videoTrack) {
+              pc.addTrack(videoTrack, displayStream);
+            }
+          });
+          await renegotiateHostPeers();
+          syncLayoutToRoom(nextLayout, localVideoEnabled, true, hostGameTitle || gameTitleDraft);
+        }
+        return true;
+      } catch {
+        setGamePerm((prev) => (prev === 'granted' ? 'granted' : 'prompt'));
+        setMediaNotice('Video game screen share was cancelled or blocked.');
+        return false;
+      } finally {
+        setRequestingPerm(null);
+      }
+    },
+    [
+      gameTitleDraft,
+      hostGameTitle,
+      hostLayoutMode,
+      isHostingActive,
+      layoutDraft,
+      localVideoEnabled,
+      renegotiateHostPeers,
+      stopGameStream,
+      syncLayoutToRoom,
+    ]
+  );
 
   // Acquire local camera/mic when hosting
   const acquireHostStream = useCallback(async (mode: 'user' | 'environment') => {
@@ -246,6 +521,8 @@ export function LiveView({
       if (hostVideoRef.current) {
         hostVideoRef.current.srcObject = stream;
       }
+      setCamPerm('granted');
+      setMicPerm('granted');
       setMediaNotice(null);
       setLocalVideoEnabled(true);
       setLocalAudioEnabled(true);
@@ -257,6 +534,7 @@ export function LiveView({
           localStreamRef.current.getTracks().forEach((t) => t.stop());
         }
         localStreamRef.current = audioOnly;
+        setMicPerm('granted');
         setLocalVideoEnabled(false);
         setLocalAudioEnabled(true);
         setMediaNotice('Camera access was blocked; broadcasting live audio + room chat.');
@@ -277,6 +555,14 @@ export function LiveView({
 
     let cancelled = false;
     const role: 'host' | 'viewer' = activeStream.hostUid === currentUser.uid ? 'host' : 'viewer';
+    const initialLayout: LiveLayoutMode = activeStream.layoutMode || layoutDraft || 'solo';
+    const initialSource: LiveBroadcastSource =
+      activeStream.broadcastSource || computeBroadcastSource(localVideoEnabled, localGameEnabled);
+    const initialGameTitle = activeStream.gameTitle || gameTitleDraft || '';
+
+    setHostLayoutMode(initialLayout);
+    setHostBroadcastSource(initialSource);
+    setHostGameTitle(initialGameTitle);
 
     if (role === 'viewer') {
       void onJoinViewer(activeStreamId);
@@ -310,6 +596,12 @@ export function LiveView({
         if (stream) {
           stream.getTracks().forEach((track) => {
             pc.addTrack(track, stream);
+          });
+        }
+        const gameStream = localGameStreamRef.current;
+        if (gameStream) {
+          gameStream.getVideoTracks().forEach((track) => {
+            pc.addTrack(track, gameStream);
           });
         }
 
@@ -397,6 +689,9 @@ export function LiveView({
             displayName: currentUser.displayName,
             videoEnabled: localVideoEnabled,
             audioEnabled: localAudioEnabled,
+            layoutMode: initialLayout,
+            broadcastSource: initialSource,
+            gameTitle: initialGameTitle,
           })
         );
       };
@@ -416,29 +711,74 @@ export function LiveView({
         } else if (msgType === 'joined') {
           if (role === 'viewer') {
             setHostOnline(Boolean(msg.hostOnline));
-            setHostVideoEnabled(msg.videoEnabled !== false);
+            const vidOn = msg.videoEnabled !== false;
+            setHostVideoEnabled(vidOn);
+            if (!vidOn) setRemoteCamFrame(null);
             setHostAudioEnabled(msg.audioEnabled !== false);
+            if (typeof msg.layoutMode === 'string') setHostLayoutMode(msg.layoutMode as LiveLayoutMode);
+            if (typeof msg.broadcastSource === 'string') {
+              setHostBroadcastSource(msg.broadcastSource as LiveBroadcastSource);
+            }
+            if (typeof msg.gameTitle === 'string') setHostGameTitle(msg.gameTitle);
           } else {
             setHostOnline(true);
           }
         } else if (msgType === 'room-state') {
           setRoomViewerCount(Number(msg.viewerCount) || 0);
           setHostOnline(Boolean(msg.hostOnline));
-          if (typeof msg.videoEnabled === 'boolean') setHostVideoEnabled(msg.videoEnabled);
+          if (typeof msg.videoEnabled === 'boolean') {
+            setHostVideoEnabled(msg.videoEnabled);
+            if (!msg.videoEnabled) setRemoteCamFrame(null);
+          }
           if (typeof msg.audioEnabled === 'boolean') setHostAudioEnabled(msg.audioEnabled);
+          if (typeof msg.layoutMode === 'string') setHostLayoutMode(msg.layoutMode as LiveLayoutMode);
+          if (typeof msg.broadcastSource === 'string') {
+            setHostBroadcastSource(msg.broadcastSource as LiveBroadcastSource);
+          }
+          if (typeof msg.gameTitle === 'string') setHostGameTitle(msg.gameTitle);
         } else if (msgType === 'host-online') {
           setHostOnline(true);
-          setHostVideoEnabled(msg.videoEnabled !== false);
+          const vidOn = msg.videoEnabled !== false;
+          setHostVideoEnabled(vidOn);
+          if (!vidOn) setRemoteCamFrame(null);
           setHostAudioEnabled(msg.audioEnabled !== false);
+          if (typeof msg.layoutMode === 'string') setHostLayoutMode(msg.layoutMode as LiveLayoutMode);
+          if (typeof msg.broadcastSource === 'string') {
+            setHostBroadcastSource(msg.broadcastSource as LiveBroadcastSource);
+          }
+          if (typeof msg.gameTitle === 'string') setHostGameTitle(msg.gameTitle);
         } else if (msgType === 'host-offline') {
           setHostOnline(false);
           setRemoteHasStream(false);
+          setRemoteCamFrame(null);
+          setRemoteGameFrame(null);
         } else if (msgType === 'host-media-state') {
-          setHostVideoEnabled(msg.videoEnabled !== false);
+          const vidOn = msg.videoEnabled !== false;
+          setHostVideoEnabled(vidOn);
+          if (!vidOn) setRemoteCamFrame(null);
           setHostAudioEnabled(msg.audioEnabled !== false);
+        } else if (msgType === 'host-layout') {
+          if (typeof msg.layoutMode === 'string') setHostLayoutMode(msg.layoutMode as LiveLayoutMode);
+          if (typeof msg.broadcastSource === 'string') {
+            setHostBroadcastSource(msg.broadcastSource as LiveBroadcastSource);
+          }
+          if (typeof msg.gameTitle === 'string') setHostGameTitle(msg.gameTitle);
+        } else if (msgType === 'live-frame' && role === 'viewer') {
+          const data = typeof msg.data === 'string' ? msg.data : '';
+          const slot = msg.slot === 'game' ? 'game' : 'cam';
+          if (/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(data)) {
+            setHostOnline(true);
+            if (slot === 'game') {
+              setRemoteGameFrame(data);
+            } else {
+              setRemoteCamFrame(data);
+            }
+          }
         } else if (msgType === 'host-ended') {
           setHostOnline(false);
           setRemoteHasStream(false);
+          setRemoteCamFrame(null);
+          setRemoteGameFrame(null);
           setMediaNotice('The creator ended this live broadcast.');
         } else if (msgType === 'viewer-joined' && role === 'host') {
           const viewerId = typeof msg.viewerId === 'string' ? msg.viewerId : '';
@@ -500,6 +840,30 @@ export function LiveView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeStreamId, activeStream?.status, activeStream?.hostUid]);
 
+  // Periodically relay host JPEG snapshots for Android APK <-> Web multi-window compatibility
+  useEffect(() => {
+    if (!isHostingActive || !wsConnected) return;
+    const timer = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (roomViewerCount <= 0) return;
+
+      if (localVideoEnabled && hostVideoRef.current) {
+        const camFrame = captureVideoFrameJpeg(hostVideoRef.current);
+        if (camFrame) {
+          ws.send(JSON.stringify({ type: 'live-frame', slot: 'cam', data: camFrame }));
+        }
+      }
+      if (localGameEnabled && hostGameVideoRef.current) {
+        const gameFrame = captureVideoFrameJpeg(hostGameVideoRef.current);
+        if (gameFrame) {
+          ws.send(JSON.stringify({ type: 'live-frame', slot: 'game', data: gameFrame }));
+        }
+      }
+    }, 240);
+    return () => window.clearInterval(timer);
+  }, [isHostingActive, wsConnected, roomViewerCount, localVideoEnabled, localGameEnabled]);
+
   // Keep video refs synced if stream already captured
   useEffect(() => {
     if (isHostingActive && hostVideoRef.current && localStreamRef.current) {
@@ -507,7 +871,12 @@ export function LiveView({
         hostVideoRef.current.srcObject = localStreamRef.current;
       }
     }
-  }, [isHostingActive, activeStreamId]);
+    if (isHostingActive && hostGameVideoRef.current && localGameStreamRef.current) {
+      if (hostGameVideoRef.current.srcObject !== localGameStreamRef.current) {
+        hostGameVideoRef.current.srcObject = localGameStreamRef.current;
+      }
+    }
+  }, [isHostingActive, activeStreamId, hostLayoutMode, localGameEnabled]);
 
   useEffect(() => {
     if (!isHostingActive && viewerVideoRef.current && remoteStreamRef.current) {
@@ -515,7 +884,7 @@ export function LiveView({
         viewerVideoRef.current.srcObject = remoteStreamRef.current;
       }
     }
-  }, [isHostingActive, remoteHasStream]);
+  }, [isHostingActive, remoteHasStream, hostLayoutMode]);
 
   const handleStartLive = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -535,7 +904,14 @@ export function LiveView({
     setStartingLive(true);
     try {
       await acquireHostStream(facingMode);
-      const newStreamId = await onStartLive({ title: cleanTitle, topic: topicDraft });
+      const source = computeBroadcastSource(true, Boolean(localGameStreamRef.current));
+      const newStreamId = await onStartLive({
+        title: cleanTitle,
+        topic: topicDraft,
+        layoutMode: layoutDraft,
+        broadcastSource: source,
+        gameTitle: gameTitleDraft.trim(),
+      });
       setTitleDraft('');
       setActiveStreamId(newStreamId);
     } catch (err) {
@@ -628,6 +1004,15 @@ export function LiveView({
     });
   };
 
+  const handleToggleHostGameScreen = async () => {
+    if (localGameEnabled) {
+      stopGameStream();
+      syncLayoutToRoom(hostLayoutMode, localVideoEnabled, false, hostGameTitle);
+    } else {
+      await requestGameScreenCapture(true);
+    }
+  };
+
   const handleSendReaction = async (emoji: string) => {
     if (!activeStream || activeStream.status !== 'live') return;
     spawnBurst(emoji);
@@ -661,7 +1046,11 @@ export function LiveView({
     const shareText = `Follow @${currentUser.handle} on JN CONNECT (${window.location.origin})`;
     if (navigator.share) {
       try {
-        await navigator.share({ title: `${currentUser.displayName} on JN CONNECT`, text: shareText, url: window.location.origin });
+        await navigator.share({
+          title: `${currentUser.displayName} on JN CONNECT`,
+          text: shareText,
+          url: window.location.origin,
+        });
         return;
       } catch {
         // fallback to clipboard
@@ -676,12 +1065,86 @@ export function LiveView({
     }
   };
 
-  // --- ACTIVE LIVE ROOM VIEW (HOST OR VIEWER) ---
+  // --- ACTIVE MULTI-WINDOW LIVE ROOM VIEW (HOST OR VIEWER) ---
   if (activeStream) {
     const isHost = activeStream.hostUid === currentUser.uid;
     const hostProfile = profileMap.get(activeStream.hostUid);
     const isFollowingHost = followingIds.has(activeStream.hostUid);
     const liveViewerTotal = Math.max(activeStream.viewerCount || 0, roomViewerCount);
+    const effectiveLayout: LiveLayoutMode = activeStream.layoutMode || hostLayoutMode || 'solo';
+    const effectiveGameTitle = activeStream.gameTitle || hostGameTitle;
+    const hasAnyHostVisual = isHost
+      ? localVideoEnabled || localGameEnabled
+      : (remoteHasStream && hostVideoEnabled) || Boolean(remoteCamFrame) || Boolean(remoteGameFrame);
+
+    const renderCameraPane = (compact = false) => (
+      <div className="relative w-full h-full bg-zinc-900 overflow-hidden flex items-center justify-center">
+        {isHost ? (
+          <video
+            ref={hostVideoRef}
+            autoPlay
+            playsInline
+            muted
+            className={`w-full h-full object-cover ${
+              facingMode === 'user' ? '-scale-x-100' : ''
+            } ${localVideoEnabled ? 'opacity-100' : 'opacity-20'}`}
+          />
+        ) : remoteHasStream ? (
+          <video
+            ref={viewerVideoRef}
+            autoPlay
+            playsInline
+            muted={viewerMuted}
+            className={`w-full h-full object-contain ${hostVideoEnabled ? 'opacity-100' : 'opacity-20'}`}
+          />
+        ) : remoteCamFrame ? (
+          <img
+            src={remoteCamFrame}
+            alt="Creator camera live feed"
+            className="w-full h-full object-cover"
+          />
+        ) : null}
+        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/65 text-white text-[10px] font-semibold backdrop-blur-xs">
+          {compact ? 'Cam' : `Camera · ${activeStream.hostName}`}
+        </span>
+      </div>
+    );
+
+    const renderGamePane = (compact = false) => (
+      <div className="relative w-full h-full bg-slate-950 overflow-hidden flex items-center justify-center">
+        {isHost && localGameEnabled ? (
+          <video
+            ref={hostGameVideoRef}
+            autoPlay
+            playsInline
+            muted
+            className="w-full h-full object-contain bg-black"
+          />
+        ) : !isHost && remoteGameFrame ? (
+          <img
+            src={remoteGameFrame}
+            alt="Video game live broadcast"
+            className="w-full h-full object-contain bg-black"
+          />
+        ) : (
+          <div className="flex flex-col items-center justify-center px-4 text-center">
+            <Gamepad2 className="w-8 h-8 text-emerald-400/80 mb-2" />
+            <p className="text-xs font-bold text-white">
+              {effectiveGameTitle || 'Game / Screen Window'}
+            </p>
+            <p className="text-[11px] text-zinc-400 mt-1 max-w-[200px]">
+              {isHost
+                ? 'Tap Share Game below to broadcast your game screen into this window.'
+                : 'Waiting for creator to share game screen feed...'}
+            </p>
+          </div>
+        )}
+        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-emerald-600/85 text-white text-[10px] font-bold inline-flex items-center gap-1">
+          <Gamepad2 className="w-3 h-3" />
+          <span>{compact ? 'Game' : effectiveGameTitle || 'Game Broadcast'}</span>
+        </span>
+      </div>
+    );
 
     return (
       <div className="space-y-3.5 pb-24 lg:pb-10">
@@ -707,8 +1170,12 @@ export function LiveView({
                 <span className="font-semibold text-slate-700 truncate">{activeStream.hostName}</span>
                 <span aria-hidden="true">·</span>
                 <span>{activeStream.topic}</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono-num">{activeStream.hostFollowersCount.toLocaleString()} followers</span>
+                {effectiveGameTitle && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-700 font-semibold truncate">{effectiveGameTitle}</span>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -731,33 +1198,93 @@ export function LiveView({
           </div>
         </div>
 
-        {/* Live Video Stage */}
-        <div className="relative rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-800 aspect-[9/14] sm:aspect-video max-h-[540px] flex items-center justify-center">
-          {isHost ? (
-            <video
-              ref={hostVideoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`w-full h-full object-cover ${
-                facingMode === 'user' ? '-scale-x-100' : ''
-              } ${localVideoEnabled ? 'opacity-100' : 'opacity-20'}`}
-            />
-          ) : (
-            <video
-              ref={viewerVideoRef}
-              autoPlay
-              playsInline
-              muted={viewerMuted}
-              className={`w-full h-full object-contain ${
-                remoteHasStream && hostVideoEnabled ? 'opacity-100' : 'opacity-20'
-              }`}
-            />
+        {/* Host Live Multi-Window Switcher */}
+        {isHost && activeStream.status === 'live' && (
+          <div className="bg-white rounded-2xl border border-slate-200/85 p-3 flex items-center justify-between gap-2 flex-wrap shadow-2xs">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+              <LayoutGrid className="w-4 h-4 text-emerald-600" />
+              <span>Multi-Window Layout:</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {LIVE_LAYOUT_MODES.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() =>
+                    syncLayoutToRoom(opt.id, localVideoEnabled, localGameEnabled, hostGameTitle)
+                  }
+                  className={`min-h-[34px] px-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                    effectiveLayout === opt.id
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Multi-Window Live Video Stage */}
+        <div className="relative rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-800 aspect-[9/14] sm:aspect-video max-h-[540px]">
+          {effectiveLayout === 'solo' && (
+            <div className="w-full h-full">
+              {isHost && localGameEnabled && !localVideoEnabled ? renderGamePane() : renderCameraPane()}
+            </div>
           )}
 
-          {/* Overlay when camera off / connecting / ended */}
-          {((isHost && !localVideoEnabled) || (!isHost && (!remoteHasStream || !hostVideoEnabled || activeStream.status === 'ended'))) && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center bg-zinc-950/75">
+          {effectiveLayout === 'split' && (
+            <div className="w-full h-full grid grid-cols-1 sm:grid-cols-2 gap-1 bg-zinc-950 p-1">
+              <div className="rounded-xl overflow-hidden">{renderCameraPane(true)}</div>
+              <div className="rounded-xl overflow-hidden">{renderGamePane(true)}</div>
+            </div>
+          )}
+
+          {effectiveLayout === 'game_pip' && (
+            <div className="relative w-full h-full">
+              {renderGamePane()}
+              <div className="absolute top-3 right-3 w-32 sm:w-44 aspect-[3/4] sm:aspect-video rounded-xl overflow-hidden border-2 border-white/80 shadow-xl z-10 bg-zinc-900">
+                {renderCameraPane(true)}
+              </div>
+            </div>
+          )}
+
+          {effectiveLayout === 'multi_grid' && (
+            <div className="w-full h-full grid grid-cols-2 grid-rows-2 gap-1 bg-zinc-950 p-1">
+              <div className="rounded-xl overflow-hidden">{renderCameraPane(true)}</div>
+              <div className="rounded-xl overflow-hidden">{renderGamePane(true)}</div>
+              <div className="rounded-xl overflow-hidden bg-slate-900 border border-slate-800 p-3 flex flex-col justify-center">
+                <div className="flex items-center gap-2">
+                  <Avatar src={activeStream.hostAvatar} name={activeStream.hostName} size="sm" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-white truncate">{activeStream.hostName}</p>
+                    <p className="text-[10px] text-emerald-400 font-semibold truncate">
+                      {activeStream.topic}
+                    </p>
+                  </div>
+                </div>
+                <p className="text-[11px] text-zinc-300 mt-2 line-clamp-2">{activeStream.title}</p>
+              </div>
+              <div className="rounded-xl overflow-hidden bg-zinc-900 border border-zinc-800 p-3 flex flex-col justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-rose-400">
+                  Live Engagement
+                </span>
+                <div>
+                  <p className="text-lg font-extrabold text-white font-mono-num">
+                    {liveViewerTotal} watching
+                  </p>
+                  <p className="text-[11px] text-zinc-400 font-mono-num">
+                    {activeStream.likesCount.toLocaleString()} reactions · {liveComments.length} chat
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Overlay when camera off / connecting / ended in solo */}
+          {effectiveLayout === 'solo' && (!hasAnyHostVisual || activeStream.status === 'ended') && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center bg-zinc-950/75 pointer-events-none">
               <Avatar src={activeStream.hostAvatar} name={activeStream.hostName} size="lg" />
               <p className="text-sm font-bold text-white mt-3">{activeStream.hostName}</p>
               <p className="text-xs text-zinc-300 mt-1 max-w-xs leading-relaxed">
@@ -777,7 +1304,7 @@ export function LiveView({
           )}
 
           {/* Floating Reactions */}
-          <div className="pointer-events-none absolute right-4 bottom-20 flex flex-col items-center gap-1">
+          <div className="pointer-events-none absolute right-4 bottom-20 flex flex-col items-center gap-1 z-20">
             {bursts.map((b) => (
               <span key={b.id} className="text-2xl animate-bounce drop-shadow">
                 {b.emoji}
@@ -786,36 +1313,48 @@ export function LiveView({
           </div>
 
           {/* Bottom Scrim Controls */}
-          <div className="absolute inset-x-0 bottom-0 p-3.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center justify-between gap-2">
+          <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/90 via-black/55 to-transparent flex items-center justify-between gap-2 z-20">
             {isHost ? (
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
                   onClick={toggleHostMic}
-                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
                     localAudioEnabled ? 'bg-white/20 text-white hover:bg-white/30' : 'bg-rose-600 text-white'
                   }`}
                 >
-                  {localAudioEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                  <span>{localAudioEnabled ? 'Mic On' : 'Muted'}</span>
+                  {localAudioEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                  <span>{localAudioEnabled ? 'Mic' : 'Muted'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={toggleHostCamera}
-                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
                     localVideoEnabled ? 'bg-white/20 text-white hover:bg-white/30' : 'bg-rose-600 text-white'
                   }`}
                 >
-                  {localVideoEnabled ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4" />}
-                  <span>{localVideoEnabled ? 'Cam On' : 'Cam Off'}</span>
+                  {localVideoEnabled ? <Camera className="w-3.5 h-3.5" /> : <CameraOff className="w-3.5 h-3.5" />}
+                  <span>{localVideoEnabled ? 'Cam' : 'Cam Off'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void flipHostCamera()}
-                  className="min-h-[40px] px-3 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[38px] px-2.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RefreshCw className="w-4 h-4" />
+                  <RefreshCw className="w-3.5 h-3.5" />
                   <span>Flip</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleHostGameScreen()}
+                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                    localGameEnabled
+                      ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      : 'bg-white/20 text-white hover:bg-white/30'
+                  }`}
+                >
+                  {localGameEnabled ? <MonitorOff className="w-3.5 h-3.5" /> : <Gamepad2 className="w-3.5 h-3.5" />}
+                  <span>{localGameEnabled ? 'Stop Game' : 'Share Game'}</span>
                 </button>
               </div>
             ) : (
@@ -823,7 +1362,7 @@ export function LiveView({
                 <button
                   type="button"
                   onClick={() => setViewerMuted((prev) => !prev)}
-                  className="min-h-[40px] px-3 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[38px] px-3 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   {viewerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                   <span>{viewerMuted ? 'Unmute' : 'Sound On'}</span>
@@ -833,7 +1372,7 @@ export function LiveView({
                     <button
                       type="button"
                       onClick={() => void onToggleFollow(hostProfile)}
-                      className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold cursor-pointer ${
+                      className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold cursor-pointer ${
                         isFollowingHost
                           ? 'bg-white/20 text-white'
                           : 'bg-emerald-600 hover:bg-emerald-500 text-white'
@@ -844,7 +1383,7 @@ export function LiveView({
                     <button
                       type="button"
                       onClick={() => onOpenSendMoney(hostProfile)}
-                      className="min-h-[40px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                      className="min-h-[38px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                     >
                       <ArrowUpRight className="w-3.5 h-3.5" />
                       <span>Send Gift</span>
@@ -859,7 +1398,7 @@ export function LiveView({
                 <button
                   type="button"
                   onClick={() => void handleSendReaction('❤️')}
-                  className="min-h-[40px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[38px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Heart className="w-4 h-4 fill-current" />
                   <span className="font-mono-num">{activeStream.likesCount}</span>
@@ -870,7 +1409,7 @@ export function LiveView({
                   type="button"
                   onClick={() => void handleEndBroadcast()}
                   disabled={endingLive}
-                  className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  className="min-h-[38px] px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                 >
                   {endingLive && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>End Live</span>
@@ -903,9 +1442,7 @@ export function LiveView({
                   <Avatar src={c.authorAvatar} name={c.authorName} size="xs" />
                   <div className="min-w-0 flex-1">
                     <p className="text-xs text-slate-800 leading-relaxed break-words">
-                      <span className="font-bold text-slate-900 mr-1.5">
-                        {c.authorName}
-                      </span>
+                      <span className="font-bold text-slate-900 mr-1.5">{c.authorName}</span>
                       {c.text}
                     </p>
                   </div>
@@ -947,7 +1484,7 @@ export function LiveView({
     );
   }
 
-  // --- LIVE LOBBY & 2,000 FOLLOWERS / FRIENDS CREATOR GATE ---
+  // --- LIVE LOBBY & MULTI-WINDOW STUDIO ---
   return (
     <div className="space-y-4 pb-24 lg:pb-10">
       {/* Header Banner */}
@@ -957,13 +1494,13 @@ export function LiveView({
             <div className="flex items-center gap-2">
               <Radio className="w-5 h-5 text-rose-600" />
               <h1 className="font-display text-lg sm:text-xl font-extrabold text-slate-900">
-                JN Live Broadcasts
+                JN Live Multi-Window Studio
               </h1>
             </div>
             <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">
-              Watch real-time creator broadcasts, join live chat, and send Naira gifts. Going Live
-              unlocks at {minFollowers.toLocaleString()} followers/friends or {minMonths} months (
-              {minDays} days) on JN CONNECT.
+              Broadcast solo, side-by-side split windows, or live video games with Camera + Screen
+              PiP. Going Live unlocks at {minFollowers.toLocaleString()} followers/friends or{' '}
+              {minMonths} months ({minDays} days) on JN CONNECT.
             </p>
           </div>
           <span className="text-xs font-mono-num font-bold text-rose-600 shrink-0">
@@ -972,11 +1509,11 @@ export function LiveView({
         </div>
       </div>
 
-      {/* Go Live Studio OR Dual Eligibility Gate (2,000 Followers OR 7 Months Account Age) */}
+      {/* Go Live Studio OR Dual Eligibility Gate */}
       {isEligible ? (
         <form
           onSubmit={handleStartLive}
-          className="bg-white rounded-2xl border border-slate-200/85 p-4 sm:p-5 space-y-3.5 shadow-2xs"
+          className="bg-white rounded-2xl border border-slate-200/85 p-4 sm:p-5 space-y-4 shadow-2xs"
         >
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
@@ -999,6 +1536,99 @@ export function LiveView({
             </span>
           </div>
 
+          {/* Pre-Flight Permissions Request Panel */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                <span>Device Permissions for Going Live</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void requestCameraAndMicPermission('both')}
+                disabled={requestingPerm !== null}
+                className="min-h-[34px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {requestingPerm === 'both' ? 'Requesting...' : 'Allow Camera & Mic'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => void requestCameraAndMicPermission('camera')}
+                className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-emerald-500 flex items-center justify-between gap-2 text-left cursor-pointer"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Camera className="w-4 h-4 text-slate-700 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-900 truncate">Camera</span>
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                    camPerm === 'granted'
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : camPerm === 'denied'
+                      ? 'bg-rose-50 text-rose-700'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {camPerm === 'granted' ? 'Ready' : camPerm === 'denied' ? 'Blocked' : 'Ask'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void requestCameraAndMicPermission('mic')}
+                className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-emerald-500 flex items-center justify-between gap-2 text-left cursor-pointer"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Mic className="w-4 h-4 text-slate-700 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-900 truncate">Microphone</span>
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                    micPerm === 'granted'
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : micPerm === 'denied'
+                      ? 'bg-rose-50 text-rose-700'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {micPerm === 'granted' ? 'Ready' : micPerm === 'denied' ? 'Blocked' : 'Ask'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  localGameEnabled ? stopGameStream() : void requestGameScreenCapture(false)
+                }
+                disabled={gamePerm === 'unsupported'}
+                className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-emerald-500 flex items-center justify-between gap-2 text-left cursor-pointer disabled:opacity-60"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Gamepad2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-900 truncate">Game Screen</span>
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                    localGameEnabled
+                      ? 'bg-emerald-600 text-white'
+                      : gamePerm === 'unsupported'
+                      ? 'bg-slate-100 text-slate-500'
+                      : 'bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  {localGameEnabled
+                    ? 'Active'
+                    : gamePerm === 'unsupported'
+                    ? 'APK / PC'
+                    : 'Share'}
+                </span>
+              </button>
+            </div>
+          </div>
+
           {studioError && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
               {studioError}
@@ -1006,10 +1636,7 @@ export function LiveView({
           )}
 
           <div>
-            <label
-              htmlFor="live-title-input"
-              className="block text-xs font-semibold text-slate-700 mb-1"
-            >
+            <label htmlFor="live-title-input" className="block text-xs font-semibold text-slate-700 mb-1">
               Broadcast Title
             </label>
             <input
@@ -1021,6 +1648,51 @@ export function LiveView({
               className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-100 focus:bg-white border border-slate-200 focus:border-emerald-600 text-sm text-slate-900 focus:outline-none"
             />
           </div>
+
+          {/* Multi-Window Layout Picker */}
+          <div>
+            <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Multi-Window Stage Layout
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {LIVE_LAYOUT_MODES.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setLayoutDraft(opt.id)}
+                  className={`min-h-[52px] px-3 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                    layoutDraft === opt.id
+                      ? 'border-emerald-600 bg-emerald-50/70'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900">{opt.label}</span>
+                    {opt.id !== 'solo' && <Monitor className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">{opt.desc}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {(layoutDraft !== 'solo' || topicDraft === 'Sports & Gaming' || localGameEnabled) && (
+            <div>
+              <label htmlFor="live-game-title" className="block text-xs font-semibold text-slate-700 mb-1">
+                Video Game / Window Title (Optional)
+              </label>
+              <input
+                id="live-game-title"
+                type="text"
+                value={gameTitleDraft}
+                onChange={(e) =>
+                  setGameTitleDraft(e.target.value.slice(0, VALIDATION.LIVE_GAME_TITLE_MAX))
+                }
+                placeholder="e.g., EA FC Mobile, CODM, Valorant, Live Q&A..."
+                className="w-full min-h-[42px] px-3.5 rounded-xl bg-slate-100 focus:bg-white border border-slate-200 focus:border-emerald-600 text-sm text-slate-900 focus:outline-none"
+              />
+            </div>
+          )}
 
           <div>
             <span className="block text-xs font-semibold text-slate-700 mb-1.5">Topic</span>
@@ -1047,12 +1719,8 @@ export function LiveView({
             disabled={startingLive || titleDraft.trim().length < VALIDATION.LIVE_TITLE_MIN}
             className="w-full min-h-[46px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
           >
-            {startingLive ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Radio className="w-4 h-4" />
-            )}
-            <span>{startingLive ? 'Starting Camera & Live Room...' : 'Start Live Broadcast'}</span>
+            {startingLive ? <Loader2 className="w-4 h-4 animate-spin" /> : <Radio className="w-4 h-4" />}
+            <span>{startingLive ? 'Starting Live Studio...' : 'Start Live Broadcast'}</span>
           </button>
         </form>
       ) : (
@@ -1114,9 +1782,7 @@ export function LiveView({
             </div>
           </div>
 
-          {shareFeedback && (
-            <p className="text-xs text-emerald-700 font-medium">{shareFeedback}</p>
-          )}
+          {shareFeedback && <p className="text-xs text-emerald-700 font-medium">{shareFeedback}</p>}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button
@@ -1143,9 +1809,7 @@ export function LiveView({
       <div className="space-y-3">
         <div className="flex items-center justify-between px-1">
           <h2 className="font-display text-sm font-bold text-slate-900">Live Now</h2>
-          <span className="text-xs text-slate-500 font-mono-num">
-            {activeLiveList.length} active
-          </span>
+          <span className="text-xs text-slate-500 font-mono-num">{activeLiveList.length} active</span>
         </div>
 
         {activeLiveList.length === 0 ? (
@@ -1176,9 +1840,7 @@ export function LiveView({
                       >
                         <Avatar src={stream.hostAvatar} name={stream.hostName} size="md" />
                         <div className="min-w-0">
-                          <p className="text-sm font-bold text-slate-900 truncate">
-                            {stream.hostName}
-                          </p>
+                          <p className="text-sm font-bold text-slate-900 truncate">{stream.hostName}</p>
                           <p className="text-xs text-slate-500 truncate">
                             @{stream.hostHandle} · {stream.hostFollowersCount.toLocaleString()} followers
                           </p>
@@ -1191,11 +1853,15 @@ export function LiveView({
                     </div>
 
                     <div>
-                      <h3 className="text-sm font-bold text-slate-900 line-clamp-2">
-                        {stream.title}
-                      </h3>
-                      <div className="flex items-center gap-2 text-xs text-slate-500 mt-1">
+                      <h3 className="text-sm font-bold text-slate-900 line-clamp-2">{stream.title}</h3>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1">
                         <span>{stream.topic}</span>
+                        {stream.layoutMode && stream.layoutMode !== 'solo' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-emerald-700 font-semibold">Multi-Window</span>
+                          </>
+                        )}
                         <span aria-hidden="true">·</span>
                         <span className="font-mono-num">{stream.viewerCount} watching</span>
                         <span aria-hidden="true">·</span>
@@ -1224,18 +1890,14 @@ export function LiveView({
       {/* Recent Ended Broadcasts */}
       {recentEndedList.length > 0 && (
         <div className="space-y-2.5 pt-1">
-          <h2 className="font-display text-sm font-bold text-slate-900 px-1">
-            Recent Broadcasts
-          </h2>
+          <h2 className="font-display text-sm font-bold text-slate-900 px-1">Recent Broadcasts</h2>
           <div className="bg-white rounded-2xl border border-slate-200/85 divide-y divide-slate-100 shadow-2xs">
             {recentEndedList.map((stream) => (
               <div key={stream.id} className="p-3.5 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
                   <Avatar src={stream.hostAvatar} name={stream.hostName} size="sm" />
                   <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                      {stream.title}
-                    </p>
+                    <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">{stream.title}</p>
                     <p className="text-xs text-slate-500 truncate">
                       {stream.hostName} · {stream.topic} · {formatRelativeTime(stream.updatedAt)} ·{' '}
                       {stream.likesCount.toLocaleString()} likes

@@ -1,15 +1,36 @@
 package com.jnconnect.app.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.util.Base64
+import android.view.ViewGroup
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,12 +48,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,21 +81,34 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.live.LiveRoomSocketManager
+import com.jnconnect.app.live.ScreenCaptureService
 import com.jnconnect.app.model.LiveComment
 import com.jnconnect.app.model.LiveStream
 import com.jnconnect.app.model.PublicProfile
@@ -84,7 +127,15 @@ import com.jnconnect.app.ui.theme.Slate700
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.ui.theme.SurfaceBg
 import com.jnconnect.app.util.Validation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 @Composable
 fun LiveScreen(
@@ -96,7 +147,19 @@ fun LiveScreen(
     followingIds: Set<String>,
     blockedUids: Set<String>,
     repository: JnRepository,
-    onStartLive: suspend (title: String, topic: String) -> String,
+    onStartLive: suspend (
+        title: String,
+        topic: String,
+        layoutMode: String,
+        broadcastSource: String,
+        gameTitle: String
+    ) -> String,
+    onUpdateLiveLayout: suspend (
+        streamId: String,
+        layoutMode: String,
+        broadcastSource: String,
+        gameTitle: String
+    ) -> Unit = { _, _, _, _ -> },
     onEndLive: suspend (streamId: String) -> Unit,
     onJoinViewer: suspend (streamId: String) -> Unit,
     onLeaveViewer: suspend (streamId: String) -> Unit,
@@ -107,6 +170,7 @@ fun LiveScreen(
     onViewProfile: (PublicProfile) -> Unit,
     onOpenComposeVideo: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var activeStreamId by remember { mutableStateOf<String?>(null) }
 
@@ -125,6 +189,7 @@ fun LiveScreen(
             followingIds = followingIds,
             repository = repository,
             onBack = { activeStreamId = null },
+            onUpdateLiveLayout = onUpdateLiveLayout,
             onEndLive = onEndLive,
             onJoinViewer = onJoinViewer,
             onLeaveViewer = onLeaveViewer,
@@ -144,8 +209,64 @@ fun LiveScreen(
 
     var titleDraft by remember { mutableStateOf("") }
     var selectedTopic by remember { mutableStateOf("General") }
+    var selectedLayout by remember { mutableStateOf("solo") }
+    var gameTitleDraft by remember { mutableStateOf("") }
     var starting by remember { mutableStateOf(false) }
     var studioError by remember { mutableStateOf<String?>(null) }
+
+    var camGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var micGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var studioUseFrontCam by remember { mutableStateOf(true) }
+    val studioLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(studioLifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                camGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        studioLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { studioLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val isScreenCapturing by ScreenCaptureService.isCapturing.collectAsState()
+    val captureError by ScreenCaptureService.errorMessage.collectAsState()
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        camGranted = results[Manifest.permission.CAMERA] ?: (
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+        micGranted = results[Manifest.permission.RECORD_AUDIO] ?: (
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+        if (!camGranted && !micGranted) {
+            studioError = "Camera and Microphone permissions are required to broadcast live."
+        } else {
+            studioError = null
+        }
+    }
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            ScreenCaptureService.start(context, result.resultCode, result.data!!)
+            if (selectedLayout == "solo") selectedLayout = "game_pip"
+            if (selectedTopic == "General") selectedTopic = "Sports & Gaming"
+            studioError = null
+        } else {
+            studioError = "Screen / Video Game broadcast permission was declined."
+        }
+    }
 
     val activeNow = remember(visibleStreams) { visibleStreams.filter { it.status == "live" } }
     val recentEnded = remember(visibleStreams) { visibleStreams.filter { it.status == "ended" }.take(8) }
@@ -176,9 +297,9 @@ fun LiveScreen(
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
-                            Text("JN Live", fontWeight = FontWeight.ExtraBold, fontSize = 17.sp, color = Slate900)
+                            Text("JN Live Studio", fontWeight = FontWeight.ExtraBold, fontSize = 17.sp, color = Slate900)
                             Text(
-                                "Requires 2,000+ followers or 7+ month account",
+                                "Multi-window camera + video game broadcasting",
                                 fontSize = 11.sp,
                                 color = Slate500
                             )
@@ -232,11 +353,25 @@ fun LiveScreen(
                             studioError = null
                         },
                         label = { Text("Live Stream Title") },
-                        placeholder = { Text("What are you sharing live today?") },
+                        placeholder = { Text("What are you streaming or playing today?") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = gameTitleDraft,
+                        onValueChange = {
+                            gameTitleDraft = it.take(Validation.LIVE_GAME_TITLE_MAX)
+                        },
+                        label = { Text("Game / Broadcast Label (optional)") },
+                        placeholder = { Text("e.g. Call of Duty Mobile, FIFA, Studio Set") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
                     )
                     Spacer(modifier = Modifier.height(10.dp))
+                    Text("Topic", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Slate700)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -251,13 +386,180 @@ fun LiveScreen(
                             )
                         }
                     }
-                    if (!studioError.isNullOrBlank()) {
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Multi-Window Layout", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Slate700)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Validation.LIVE_LAYOUT_OPTIONS.forEach { opt ->
+                            FilterChip(
+                                selected = selectedLayout == opt.id,
+                                onClick = { selectedLayout = opt.id },
+                                leadingIcon = {
+                                    val icon = when (opt.id) {
+                                        "game_pip" -> Icons.Default.PictureInPictureAlt
+                                        "multi_grid" -> Icons.Default.GridView
+                                        "split" -> Icons.Default.ScreenShare
+                                        else -> Icons.Default.Videocam
+                                    }
+                                    Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                                },
+                                label = { Text(opt.label, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Slate100,
+                        border = BorderStroke(1.dp, Slate200),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = "Device Permissions Needed to Go Live",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = Slate900
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Grant Camera, Microphone, and optional Screen / Video Game Broadcast access.",
+                                fontSize = 11.sp,
+                                color = Slate500
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val reqs = mutableListOf(
+                                            Manifest.permission.CAMERA,
+                                            Manifest.permission.RECORD_AUDIO
+                                        )
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            reqs.add(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        mediaPermissionLauncher.launch(reqs.toTypedArray())
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (camGranted && micGranted) Icons.Default.CheckCircle else Icons.Default.Videocam,
+                                        contentDescription = null,
+                                        tint = if (camGranted && micGranted) Emerald600 else Slate700,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (camGranted && micGranted) "Cam & Mic Ready" else "Allow Cam + Mic",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (camGranted && micGranted) Emerald700 else Slate900
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        if (isScreenCapturing) {
+                                            ScreenCaptureService.stop(context)
+                                        } else {
+                                            val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                            screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isScreenCapturing) Icons.Default.StopScreenShare else Icons.Default.SportsEsports,
+                                        contentDescription = null,
+                                        tint = if (isScreenCapturing) Rose600 else Slate700,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isScreenCapturing) "Stop Game Screen" else "Share Game Screen",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isScreenCapturing) Rose600 else Slate900
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                PermissionBadge("Cam", camGranted)
+                                PermissionBadge("Mic", micGranted)
+                                PermissionBadge("Game Screen", isScreenCapturing)
+                            }
+                        }
+                    }
+
+                    if (camGranted) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFF090D16))
+                        ) {
+                            CameraPreviewCaptureTile(
+                                useFrontCamera = studioUseFrontCam,
+                                enableStreamCapture = false,
+                                onFrameEncoded = {}
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color.Black.copy(alpha = 0.62f),
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(8.dp)
+                            ) {
+                                Text(
+                                    text = "Camera Preview · Ready",
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.62f),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(8.dp)
+                                    .clickable { studioUseFrontCam = !studioUseFrontCam }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Cameraswitch,
+                                    contentDescription = "Flip camera",
+                                    tint = Color.White,
+                                    modifier = Modifier
+                                        .padding(7.dp)
+                                        .size(16.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    val shownErr = studioError ?: captureError
+                    if (!shownErr.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text(studioError!!, color = Rose600, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(shownErr, color = Rose600, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     JnPrimaryButton(
-                        text = if (starting) "Starting Live..." else "Go Live Now",
+                        text = if (starting) "Starting Live Studio..." else "Go Live Now",
                         containerColor = Rose600,
                         enabled = !starting,
                         onClick = {
@@ -265,17 +567,40 @@ fun LiveScreen(
                                 studioError = "Enter a live title (at least ${Validation.LIVE_TITLE_MIN} characters)."
                                 return@JnPrimaryButton
                             }
+                            if (!camGranted && !isScreenCapturing) {
+                                val reqs = mutableListOf(
+                                    Manifest.permission.CAMERA,
+                                    Manifest.permission.RECORD_AUDIO
+                                )
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    reqs.add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                mediaPermissionLauncher.launch(reqs.toTypedArray())
+                                studioError = "Allow Camera & Microphone (or Share Game Screen) to start your broadcast."
+                                return@JnPrimaryButton
+                            }
+                            val source = when {
+                                isScreenCapturing && camGranted -> "camera_plus_game"
+                                isScreenCapturing -> "game_screen"
+                                else -> "camera"
+                            }
                             starting = true
                             studioError = null
                             scope.launch {
-                                runCatching { onStartLive(titleDraft, selectedTopic) }
-                                    .onSuccess { createdId ->
-                                        titleDraft = ""
-                                        activeStreamId = createdId
-                                    }
-                                    .onFailure { err ->
-                                        studioError = err.localizedMessage ?: "Unable to start live broadcast."
-                                    }
+                                runCatching {
+                                    onStartLive(
+                                        titleDraft,
+                                        selectedTopic,
+                                        selectedLayout,
+                                        source,
+                                        gameTitleDraft
+                                    )
+                                }.onSuccess { createdId ->
+                                    titleDraft = ""
+                                    activeStreamId = createdId
+                                }.onFailure { err ->
+                                    studioError = err.localizedMessage ?: "Unable to start live broadcast."
+                                }
                                 starting = false
                             }
                         }
@@ -404,7 +729,7 @@ fun LiveScreen(
                         Text("No broadcasts live right now", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Slate900)
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = "When creators with 2,000+ followers or 7+ month accounts go live, you can join and chat here.",
+                            text = "When creators with 2,000+ followers or 7+ month accounts go live, you can join and watch here.",
                             fontSize = 12.sp,
                             color = Slate500
                         )
@@ -453,6 +778,17 @@ fun LiveScreen(
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                     )
                                 }
+                                if (stream.layoutMode != "solo") {
+                                    Surface(shape = RoundedCornerShape(8.dp), color = Emerald600.copy(alpha = 0.35f)) {
+                                        Text(
+                                            text = layoutShortLabel(stream.layoutMode),
+                                            color = Emerald50,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Default.Visibility, contentDescription = null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(14.dp))
@@ -466,7 +802,7 @@ fun LiveScreen(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
                         Text(
                             text = stream.title,
                             color = Color.White,
@@ -475,6 +811,15 @@ fun LiveScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (stream.gameTitle.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Playing: ${stream.gameTitle}",
+                                color = Emerald50,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                         Spacer(modifier = Modifier.height(12.dp))
 
                         Row(
@@ -556,6 +901,29 @@ fun LiveScreen(
 }
 
 @Composable
+private fun PermissionBadge(label: String, granted: Boolean) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (granted) Emerald50 else Color.White
+    ) {
+        Text(
+            text = "$label: ${if (granted) "Allowed" else "Off"}",
+            color = if (granted) Emerald700 else Slate500,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+private fun layoutShortLabel(mode: String): String = when (mode) {
+    "split" -> "Split View"
+    "game_pip" -> "Game + PiP"
+    "multi_grid" -> "Multi Grid"
+    else -> "Solo"
+}
+
+@Composable
 private fun LiveRoomView(
     stream: LiveStream,
     currentUser: PublicProfile,
@@ -563,6 +931,7 @@ private fun LiveRoomView(
     followingIds: Set<String>,
     repository: JnRepository,
     onBack: () -> Unit,
+    onUpdateLiveLayout: suspend (streamId: String, layoutMode: String, broadcastSource: String, gameTitle: String) -> Unit,
     onEndLive: suspend (streamId: String) -> Unit,
     onJoinViewer: suspend (streamId: String) -> Unit,
     onLeaveViewer: suspend (streamId: String) -> Unit,
@@ -572,6 +941,7 @@ private fun LiveRoomView(
     onOpenSendMoney: (PublicProfile) -> Unit,
     onViewProfile: (PublicProfile) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isHost = stream.hostUid == currentUser.uid
     val isLive = stream.status == "live"
@@ -591,6 +961,136 @@ private fun LiveRoomView(
     var ending by remember { mutableStateOf(false) }
     val chatListState = rememberLazyListState()
 
+    val socketManager = remember(stream.id) { LiveRoomSocketManager() }
+    val wsConnected by socketManager.wsConnected.collectAsState()
+    val remoteCamBitmap by socketManager.remoteCamBitmap.collectAsState()
+    val remoteGameBitmap by socketManager.remoteGameBitmap.collectAsState()
+    val remoteGuestBitmap by socketManager.remoteGuestBitmap.collectAsState()
+    val guestName by socketManager.guestName.collectAsState()
+    val wsLayoutMode by socketManager.layoutMode.collectAsState()
+    val wsGameTitle by socketManager.gameTitle.collectAsState()
+    val wsViewerCount by socketManager.viewerCount.collectAsState()
+    val reactionBurst by socketManager.reactionBurst.collectAsState()
+
+    val isScreenCapturing by ScreenCaptureService.isCapturing.collectAsState()
+    val localGameBitmap by ScreenCaptureService.latestPreview.collectAsState()
+    val localGameDataUrl by ScreenCaptureService.latestFrameDataUrl.collectAsState()
+
+    var camGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var micGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var localVideoEnabled by remember(stream.id) { mutableStateOf(camGranted) }
+    var localAudioEnabled by remember(stream.id) { mutableStateOf(micGranted) }
+    var useFrontCamera by remember { mutableStateOf(true) }
+    var currentLayout by remember(stream.id) { mutableStateOf(stream.layoutMode.ifBlank { "solo" }) }
+    var currentGameTitle by remember(stream.id) { mutableStateOf(stream.gameTitle) }
+    var guestCamActive by remember(stream.id) { mutableStateOf(false) }
+    var stageError by remember { mutableStateOf<String?>(null) }
+
+    val roomLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(roomLifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val c = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                val m = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                if (c != camGranted) {
+                    camGranted = c
+                    if (c) localVideoEnabled = true
+                }
+                if (m != micGranted) {
+                    micGranted = m
+                    if (m) localAudioEnabled = true
+                }
+            }
+        }
+        roomLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { roomLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val c = results[Manifest.permission.CAMERA] ?: (
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+        val m = results[Manifest.permission.RECORD_AUDIO] ?: (
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+        camGranted = c
+        micGranted = m
+        localVideoEnabled = c
+        localAudioEnabled = m
+        socketManager.sendHostMediaState(localVideoEnabled, localAudioEnabled)
+    }
+
+    LaunchedEffect(stream.id, isHost, isLive) {
+        if (isHost && isLive && (!camGranted || !micGranted)) {
+            val reqs = mutableListOf(
+                Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                reqs.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            mediaPermissionLauncher.launch(reqs.toTypedArray())
+        }
+    }
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            ScreenCaptureService.start(context, result.resultCode, result.data!!)
+            val nextLayout = if (currentLayout == "solo") "game_pip" else currentLayout
+            currentLayout = nextLayout
+            val nextSrc = if (localVideoEnabled) "camera_plus_game" else "game_screen"
+            socketManager.sendHostLayout(nextLayout, nextSrc, currentGameTitle)
+            scope.launch {
+                onUpdateLiveLayout(stream.id, nextLayout, nextSrc, currentGameTitle)
+            }
+            stageError = null
+        } else {
+            stageError = "Screen / Video Game permission was declined."
+        }
+    }
+
+    // Connect LiveRoomSocketManager cleanly
+    LaunchedEffect(stream.id, isHost, isLive) {
+        if (!isLive) return@LaunchedEffect
+        val token = runCatching { repository.freshIdToken(false) }.getOrNull() ?: return@LaunchedEffect
+        val initSource = when {
+            isScreenCapturing && localVideoEnabled -> "camera_plus_game"
+            isScreenCapturing -> "game_screen"
+            else -> stream.broadcastSource.ifBlank { "camera" }
+        }
+        socketManager.connect(
+            streamId = stream.id,
+            role = if (isHost) "host" else "viewer",
+            idToken = token,
+            displayName = currentUser.displayName,
+            videoEnabled = localVideoEnabled,
+            audioEnabled = localAudioEnabled,
+            initialLayoutMode = currentLayout,
+            initialBroadcastSource = initSource,
+            initialGameTitle = currentGameTitle
+        )
+    }
+
+    // Stream game/screen snapshots to viewers via /ws/live
+    LaunchedEffect(isHost, isLive, wsConnected, localGameDataUrl) {
+        val data = localGameDataUrl
+        if (isHost && isLive && wsConnected && !data.isNullOrBlank()) {
+            socketManager.sendLiveFrame("game", data, currentUser.displayName)
+        }
+    }
+
     DisposableEffect(stream.id, isHost, isLive) {
         if (!isHost && isLive) {
             scope.launch { onJoinViewer(stream.id) }
@@ -599,6 +1099,10 @@ private fun LiveRoomView(
             if (!isHost) {
                 scope.launch { onLeaveViewer(stream.id) }
             }
+            if (isHost) {
+                ScreenCaptureService.stop(context)
+            }
+            socketManager.release()
         }
     }
 
@@ -608,18 +1112,22 @@ private fun LiveRoomView(
         }
     }
 
+    val effectiveLayout = if (isHost) currentLayout else wsLayoutMode.ifBlank { stream.layoutMode }
+    val effectiveGameTitle = if (isHost) currentGameTitle else wsGameTitle.ifBlank { stream.gameTitle }
+    val displayViewerCount = stream.viewerCount.coerceAtLeast(wsViewerCount.toLong())
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(SurfaceBg)
             .imePadding()
     ) {
-        // Live Broadcast Stage Header
+        // Multi-Window Live Broadcast Header + Stage
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Slate900)
-                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -627,30 +1135,32 @@ private fun LiveRoomView(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     UserAvatar(
                         avatarUrl = stream.hostAvatar,
                         name = stream.hostName,
-                        size = 36.dp,
+                        size = 34.dp,
                         modifier = Modifier.clickable { onViewProfile(hostProfile) }
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Column {
                         Text(
-                            text = stream.hostName,
+                            text = stream.title,
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "@${stream.hostHandle} · ${stream.topic}",
+                            text = "@${stream.hostHandle} · ${displayViewerCount} watching · ${if (wsConnected) "Synced" else "Connecting"}",
                             color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 11.sp
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -661,24 +1171,27 @@ private fun LiveRoomView(
                         onClick = {
                             ending = true
                             scope.launch {
+                                socketManager.sendHostEnded()
+                                ScreenCaptureService.stop(context)
                                 runCatching { onEndLive(stream.id) }
                                 ending = false
                                 onBack()
                             }
                         },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Rose600, contentColor = Color.White)
                     ) {
-                        Text(if (ending) "Ending..." else "End Live", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(if (ending) "Ending..." else "End Live", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 } else if (!isHost) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { onToggleFollow(hostProfile) }) {
                             Text(
                                 text = if (isFollowing) "Following" else "Follow",
                                 color = if (isFollowing) Color.White.copy(alpha = 0.7f) else Emerald50,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
+                                fontSize = 11.sp
                             )
                         }
                         Surface(
@@ -687,70 +1200,210 @@ private fun LiveRoomView(
                             modifier = Modifier.clickable { onOpenSendMoney(hostProfile) }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Gift", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Gift", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(stream.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Multi-Window Video Stage
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 10f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFF090D16))
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isLive) Rose600 else Color.White.copy(alpha = 0.2f)
-                    ) {
+                MultiWindowStage(
+                    layoutMode = effectiveLayout,
+                    isHost = isHost,
+                    camGranted = camGranted,
+                    localVideoEnabled = localVideoEnabled,
+                    useFrontCamera = useFrontCamera,
+                    guestCamActive = guestCamActive,
+                    isScreenCapturing = isScreenCapturing,
+                    localGameBitmap = localGameBitmap,
+                    remoteCamBitmap = remoteCamBitmap,
+                    remoteGameBitmap = remoteGameBitmap,
+                    remoteGuestBitmap = remoteGuestBitmap,
+                    hostName = stream.hostName,
+                    guestName = guestName,
+                    gameTitle = effectiveGameTitle,
+                    viewerCount = displayViewerCount,
+                    onCameraFrame = { dataUrl ->
+                        if (isLive && wsConnected) {
+                            val slot = if (isHost) "cam" else "guest"
+                            socketManager.sendLiveFrame(slot, dataUrl, currentUser.displayName)
+                        }
+                    }
+                )
+
+                // Top-left Live + Layout badge
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(shape = RoundedCornerShape(8.dp), color = if (isLive) Rose600 else Slate700) {
                         Text(
                             text = if (isLive) "LIVE" else "ENDED",
                             color = Color.White,
                             fontWeight = FontWeight.ExtraBold,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Visibility, contentDescription = null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("${stream.viewerCount}", color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Favorite, contentDescription = null, tint = Rose600, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("${stream.likesCount}", color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                    Surface(shape = RoundedCornerShape(8.dp), color = Color.Black.copy(alpha = 0.6f)) {
+                        Text(
+                            text = layoutShortLabel(effectiveLayout),
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
                     }
                 }
 
-                if (isLive) {
+                // Floating Reaction Burst overlay
+                reactionBurst?.let { burst ->
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color.White.copy(alpha = 0.14f),
-                        modifier = Modifier.clickable {
-                            scope.launch { onLikeLive(stream.id) }
-                        }
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Default.Favorite, contentDescription = "Send heart", tint = Rose600, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text("React", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(burst.emoji, fontSize = 22.sp, modifier = Modifier.padding(8.dp))
+                    }
+                }
+            }
+
+            if (isLive) {
+                Spacer(modifier = Modifier.height(8.dp))
+                if (isHost) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StageControlChip(
+                            label = if (localVideoEnabled) "Cam On" else "Cam Off",
+                            icon = if (localVideoEnabled) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                            active = localVideoEnabled,
+                            onClick = {
+                                if (!camGranted) {
+                                    mediaPermissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+                                } else {
+                                    localVideoEnabled = !localVideoEnabled
+                                    socketManager.sendHostMediaState(localVideoEnabled, localAudioEnabled)
+                                }
+                            }
+                        )
+                        StageControlChip(
+                            label = if (localAudioEnabled) "Mic On" else "Mic Off",
+                            icon = if (localAudioEnabled) Icons.Default.Mic else Icons.Default.MicOff,
+                            active = localAudioEnabled,
+                            onClick = {
+                                if (!micGranted) {
+                                    mediaPermissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+                                } else {
+                                    localAudioEnabled = !localAudioEnabled
+                                    socketManager.sendHostMediaState(localVideoEnabled, localAudioEnabled)
+                                }
+                            }
+                        )
+                        if (camGranted && localVideoEnabled) {
+                            StageControlChip(
+                                label = "Flip",
+                                icon = Icons.Default.Cameraswitch,
+                                active = false,
+                                onClick = { useFrontCamera = !useFrontCamera }
+                            )
+                        }
+                        StageControlChip(
+                            label = if (isScreenCapturing) "Stop Game" else "Game Screen",
+                            icon = if (isScreenCapturing) Icons.Default.StopScreenShare else Icons.Default.SportsEsports,
+                            active = isScreenCapturing,
+                            onClick = {
+                                if (isScreenCapturing) {
+                                    ScreenCaptureService.stop(context)
+                                    val nextSrc = "camera"
+                                    socketManager.sendHostLayout(currentLayout, nextSrc, currentGameTitle)
+                                    scope.launch { onUpdateLiveLayout(stream.id, currentLayout, nextSrc, currentGameTitle) }
+                                } else {
+                                    val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                    screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+                                }
+                            }
+                        )
+                        Validation.LIVE_LAYOUT_OPTIONS.forEach { opt ->
+                            StageControlChip(
+                                label = layoutShortLabel(opt.id),
+                                icon = Icons.Default.GridView,
+                                active = currentLayout == opt.id,
+                                onClick = {
+                                    currentLayout = opt.id
+                                    val nextSrc = when {
+                                        isScreenCapturing && localVideoEnabled -> "camera_plus_game"
+                                        isScreenCapturing -> "game_screen"
+                                        else -> "camera"
+                                    }
+                                    socketManager.sendHostLayout(opt.id, nextSrc, currentGameTitle)
+                                    scope.launch { onUpdateLiveLayout(stream.id, opt.id, nextSrc, currentGameTitle) }
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StageControlChip(
+                            label = if (guestCamActive) "Leave Co-Host" else "Join Multi-Window",
+                            icon = if (guestCamActive) Icons.Default.VideocamOff else Icons.Default.Videocam,
+                            active = guestCamActive,
+                            onClick = {
+                                if (!camGranted) {
+                                    mediaPermissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+                                } else {
+                                    guestCamActive = !guestCamActive
+                                }
+                            }
+                        )
+                        listOf("❤️", "🔥", "👏", "🎮").forEach { emoji ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color.White.copy(alpha = 0.14f),
+                                modifier = Modifier.clickable {
+                                    socketManager.sendReaction(emoji, currentUser.displayName)
+                                    scope.launch { onLikeLive(stream.id) }
+                                }
+                            ) {
+                                Text(emoji, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                            }
                         }
                     }
                 }
+            }
+
+            if (!stageError.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(stageError!!, color = Color(0xFFFCA5A5), fontSize = 11.sp)
             }
         }
 
@@ -820,6 +1473,417 @@ private fun LiveRoomView(
             }
         }
     }
+}
+
+@Composable
+private fun StageControlChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (active) Emerald600 else Color.White.copy(alpha = 0.14f),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(14.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun MultiWindowStage(
+    layoutMode: String,
+    isHost: Boolean,
+    camGranted: Boolean,
+    localVideoEnabled: Boolean,
+    useFrontCamera: Boolean,
+    guestCamActive: Boolean,
+    isScreenCapturing: Boolean,
+    localGameBitmap: Bitmap?,
+    remoteCamBitmap: Bitmap?,
+    remoteGameBitmap: Bitmap?,
+    remoteGuestBitmap: Bitmap?,
+    hostName: String,
+    guestName: String,
+    gameTitle: String,
+    viewerCount: Long,
+    onCameraFrame: (String) -> Unit
+) {
+    val camContent: @Composable BoxScope.() -> Unit = {
+        if (isHost) {
+            if (camGranted && localVideoEnabled) {
+                CameraPreviewCaptureTile(
+                    useFrontCamera = useFrontCamera,
+                    onFrameEncoded = onCameraFrame
+                )
+            } else {
+                StagePlaceholderTile(
+                    title = hostName,
+                    subtitle = if (camGranted) "Camera paused" else "Camera permission off"
+                )
+            }
+        } else {
+            if (remoteCamBitmap != null && !remoteCamBitmap.isRecycled) {
+                Image(
+                    bitmap = remoteCamBitmap.asImageBitmap(),
+                    contentDescription = "Host camera",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                StagePlaceholderTile(title = hostName, subtitle = "Waiting for host video...")
+            }
+        }
+    }
+
+    val gameContent: @Composable BoxScope.() -> Unit = {
+        val bmp = if (isHost) localGameBitmap else remoteGameBitmap
+        if (bmp != null && !bmp.isRecycled) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Video game broadcast",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            StagePlaceholderTile(
+                title = gameTitle.ifBlank { "Game / Screen Window" },
+                subtitle = if (isHost) {
+                    if (isScreenCapturing) "Capturing screen..." else "Tap Game Screen below"
+                } else {
+                    "No game screen shared yet"
+                }
+            )
+        }
+    }
+
+    val guestContent: @Composable BoxScope.() -> Unit = {
+        if (!isHost && guestCamActive && camGranted) {
+            CameraPreviewCaptureTile(
+                useFrontCamera = true,
+                onFrameEncoded = onCameraFrame
+            )
+        } else if (remoteGuestBitmap != null && !remoteGuestBitmap.isRecycled) {
+            Image(
+                bitmap = remoteGuestBitmap.asImageBitmap(),
+                contentDescription = "Guest camera",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            StagePlaceholderTile(
+                title = guestName.ifBlank { "Co-Host Window" },
+                subtitle = if (isHost) "$viewerCount viewers in room" else "Tap Join Multi-Window"
+            )
+        }
+    }
+
+    when (layoutMode) {
+        "split" -> {
+            Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) { camContent() }
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) { gameContent() }
+            }
+        }
+        "game_pip" -> {
+            Box(modifier = Modifier.fillMaxSize()) {
+                gameContent()
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .width(104.dp)
+                        .aspectRatio(4f / 3f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black)
+                ) {
+                    camContent()
+                }
+            }
+        }
+        "multi_grid" -> {
+            Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(modifier = Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) { camContent() }
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) { gameContent() }
+                }
+                Row(modifier = Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) { guestContent() }
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        StagePlaceholderTile(
+                            title = gameTitle.ifBlank { "Live Stage" },
+                            subtitle = "$viewerCount active viewer(s)"
+                        )
+                    }
+                }
+            }
+        }
+        else -> {
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (isHost && isScreenCapturing && !localVideoEnabled) {
+                    gameContent()
+                } else if (!isHost && remoteCamBitmap == null && remoteGameBitmap != null) {
+                    gameContent()
+                } else {
+                    camContent()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StagePlaceholderTile(title: String, subtitle: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF1E293B), Color(0xFF0F172A))
+                )
+            )
+            .padding(10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                color = Color.White.copy(alpha = 0.68f),
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun CameraPreviewCaptureTile(
+    useFrontCamera: Boolean,
+    enableStreamCapture: Boolean = true,
+    onFrameEncoded: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentOnFrame by rememberUpdatedState(onFrameEncoded)
+    val previewView = remember {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+    }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var retryNonce by remember { mutableIntStateOf(0) }
+    var activeFrontLens by remember(useFrontCamera) { mutableStateOf(useFrontCamera) }
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var lastAnalyzerEmitMs by remember { mutableLongStateOf(0L) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { cameraProviderRef?.unbindAll() }
+            analysisExecutor.shutdown()
+        }
+    }
+
+    LaunchedEffect(useFrontCamera, retryNonce, enableStreamCapture) {
+        cameraError = null
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            val cameraProvider = runCatching { future.get() }.getOrElse {
+                cameraError = "Unable to initialize camera."
+                return@addListener
+            }
+            cameraProviderRef = cameraProvider
+            val preferredSelector = if (useFrontCamera) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
+            val fallbackSelector = if (useFrontCamera) {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            } else {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            }
+            val selector = when {
+                runCatching { cameraProvider.hasCamera(preferredSelector) }.getOrDefault(false) -> {
+                    activeFrontLens = useFrontCamera
+                    preferredSelector
+                }
+                runCatching { cameraProvider.hasCamera(fallbackSelector) }.getOrDefault(false) -> {
+                    activeFrontLens = !useFrontCamera
+                    fallbackSelector
+                }
+                else -> {
+                    cameraError = "No camera hardware detected."
+                    return@addListener
+                }
+            }
+
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+
+            if (!enableStreamCapture) {
+                val bound = runCatching {
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
+                }
+                if (bound.isFailure) {
+                    cameraError = "Camera preview busy or unavailable."
+                }
+                return@addListener
+            }
+
+            val analysis = ImageAnalysis.Builder()
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+            analysis.setAnalyzer(analysisExecutor) { proxy ->
+                try {
+                    val now = System.currentTimeMillis()
+                    if (now - lastAnalyzerEmitMs < 260L) return@setAnalyzer
+                    val rawBmp = proxy.toBitmap()
+                    val rot = proxy.imageInfo.rotationDegrees
+                    val rotated = if (rot != 0) {
+                        val m = Matrix().apply { postRotate(rot.toFloat()) }
+                        Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true).also {
+                            if (it !== rawBmp) rawBmp.recycle()
+                        }
+                    } else {
+                        rawBmp
+                    }
+                    val dataUrl = encodeLiveBitmapToDataUrl(rotated, mirrorHorizontally = activeFrontLens)
+                    if (!rotated.isRecycled) rotated.recycle()
+                    if (dataUrl != null) {
+                        lastAnalyzerEmitMs = now
+                        currentOnFrame(dataUrl)
+                    }
+                } catch (_: Throwable) {
+                    // Fallback loop samples previewView.bitmap if analyzer conversion fails on this device
+                } finally {
+                    proxy.close()
+                }
+            }
+
+            val dualBind = runCatching {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+            }
+            if (dualBind.isFailure) {
+                val previewOnlyBind = runCatching {
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
+                }
+                if (previewOnlyBind.isFailure) {
+                    cameraError = "Camera is in use or unavailable."
+                }
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    // Resilient TextureView bitmap fallback ensures live broadcast frames reach viewers even on Camera2 HALs
+    // that reject concurrent ImageAnalysis binding or proxy.toBitmap().
+    LaunchedEffect(enableStreamCapture, activeFrontLens, retryNonce) {
+        if (!enableStreamCapture) return@LaunchedEffect
+        while (isActive) {
+            delay(280L)
+            val now = System.currentTimeMillis()
+            if (now - lastAnalyzerEmitMs < 550L) continue
+            val snap = runCatching { previewView.bitmap }.getOrNull() ?: continue
+            val encoded = withContext(Dispatchers.Default) {
+                val dataUrl = encodeLiveBitmapToDataUrl(snap, mirrorHorizontally = false)
+                if (!snap.isRecycled) snap.recycle()
+                dataUrl
+            }
+            if (encoded != null) {
+                currentOnFrame(encoded)
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { previewView },
+            update = { view ->
+                if (view.implementationMode != PreviewView.ImplementationMode.COMPATIBLE) {
+                    view.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+        if (!cameraError.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF0F172A).copy(alpha = 0.88f))
+                    .padding(12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = cameraError!!,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(onClick = { retryNonce += 1 }) {
+                        Text("Retry Camera", color = Emerald50, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun encodeLiveBitmapToDataUrl(source: Bitmap, mirrorHorizontally: Boolean): String? {
+    if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
+    val oriented = if (mirrorHorizontally) {
+        val m = Matrix().apply { postScale(-1f, 1f, source.width / 2f, source.height / 2f) }
+        Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
+    } else {
+        source
+    }
+    val scale = (360f / max(oriented.width, oriented.height).toFloat()).coerceAtMost(1f)
+    val scaled = if (scale < 1f) {
+        Bitmap.createScaledBitmap(
+            oriented,
+            (oriented.width * scale).roundToInt().coerceAtLeast(1),
+            (oriented.height * scale).roundToInt().coerceAtLeast(1),
+            true
+        ).also {
+            if (oriented !== source && !oriented.isRecycled) oriented.recycle()
+        }
+    } else {
+        oriented
+    }
+    val baos = ByteArrayOutputStream()
+    scaled.compress(Bitmap.CompressFormat.JPEG, 58, baos)
+    if (scaled !== source && !scaled.isRecycled) scaled.recycle()
+    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+    return if (b64.length <= 160_000) "data:image/jpeg;base64,$b64" else null
 }
 
 @Composable

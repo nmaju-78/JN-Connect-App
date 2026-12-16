@@ -35,6 +35,7 @@ object Validation {
     const val LIVE_MIN_ACCOUNT_DAYS = 210L
     const val LIVE_TITLE_MIN = 3
     const val LIVE_TITLE_MAX = 120
+    const val LIVE_GAME_TITLE_MAX = 60
     const val LIVE_COMMENT_MAX = 400
     const val PAGE_NAME_MIN = 2
     const val PAGE_NAME_MAX = 60
@@ -47,6 +48,12 @@ object Validation {
     val STORY_GRADIENTS = listOf("emerald", "slate", "sunset", "indigo", "rose")
     val STORY_REACTIONS = listOf("❤️", "🔥", "👏", "😂", "😮")
     val POST_REACTIONS = listOf("❤️", "👍", "😂", "😮", "😢", "🔥")
+    val CHAT_REACTIONS = listOf("❤️", "👍", "😂", "😮", "😢", "🙏", "🔥")
+    val CHAT_QUICK_EMOJIS = listOf(
+        "😀", "😂", "🥹", "😍", "🥳", "😎",
+        "🔥", "❤️", "💚", "👏", "🙏", "🎉",
+        "💯", "🤝", "💰", "🙌", "🤩", "😘"
+    )
 
     val PAGE_CATEGORIES = listOf(
         "Business & Brand",
@@ -64,6 +71,15 @@ object Validation {
         "Faith & Community",
         "Sports & Gaming",
         "Q&A"
+    )
+
+    data class LiveLayoutOption(val id: String, val label: String, val desc: String)
+
+    val LIVE_LAYOUT_OPTIONS = listOf(
+        LiveLayoutOption("solo", "Solo Window", "Full camera or stage"),
+        LiveLayoutOption("split", "Dual Split", "Camera + Game side by side"),
+        LiveLayoutOption("game_pip", "Game + Facecam PiP", "Game broadcast with facecam window"),
+        LiveLayoutOption("multi_grid", "4-Pane Multi", "Camera, Game, Host & Live Stage grid")
     )
 
     val RELATIONSHIP_OPTIONS = listOf(

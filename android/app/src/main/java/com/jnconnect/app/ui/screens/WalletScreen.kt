@@ -1,9 +1,11 @@
 package com.jnconnect.app.ui.screens
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.view.WindowManager
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,12 +37,14 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Wifi
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -55,6 +59,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.text.style.TextAlign
 import com.google.firebase.auth.EmailAuthProvider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -98,6 +103,8 @@ import com.jnconnect.app.ui.theme.Slate700
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.ui.theme.SurfaceBg
 import com.jnconnect.app.util.Validation
+import com.jnconnect.app.util.WalletBiometricHelper
+import com.jnconnect.app.util.WalletBiometricHelper.findFragmentActivity
 import kotlinx.coroutines.launch
 
 enum class WalletMode {
@@ -128,10 +135,24 @@ fun WalletScreen(
     onClearPendingPaystackRef: () -> Unit,
     onOpenPinSettings: () -> Unit,
     onVerifyPaystackDeposit: suspend (String) -> com.jnconnect.app.model.PaystackVerifyResult,
-    onInitializePaystackDeposit: suspend (Double, String, List<String>?) -> com.jnconnect.app.model.PaystackInitResult
+    onInitializePaystackDeposit: suspend (Double, String, List<String>?) -> com.jnconnect.app.model.PaystackInitResult,
+    onVerifyBiometric: suspend (FragmentActivity, String, String) -> String
 ) {
     val context = LocalContext.current
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
+    val androidBioReady = remember(settings.biometricCredentialId, settings.biometricType, context) {
+        settings.biometricCredentialId.isNotBlank() &&
+            settings.biometricType == "android_ecdsa" &&
+            WalletBiometricHelper.getAvailability(context).available
+    }
     val scope = rememberCoroutineScope()
+    DisposableEffect(context) {
+        val window = (context as? Activity)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
     val accountNumber = remember(currentUser.uid, currentUser.accountNumber) {
         currentUser.accountNumber.ifBlank { Validation.deriveAccountNumber(currentUser.uid) }
     }
@@ -455,6 +476,46 @@ fun WalletScreen(
                                     }
                                 }
                             )
+                            if (androidBioReady && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            gateBusy = true
+                                            gateError = null
+                                            gateInfo = null
+                                            runCatching {
+                                                onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Unlock JN Naira Wallet",
+                                                    "Confirm with Fingerprint or Face Unlock"
+                                                )
+                                            }.onSuccess {
+                                                gatePin = ""
+                                                walletUnlocked = true
+                                            }.onFailure { err ->
+                                                gateError = err.message ?: "Biometric unlock failed."
+                                            }
+                                            gateBusy = false
+                                        }
+                                    },
+                                    enabled = !gateBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Unlock with Fingerprint / Face ID", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            } else if (settings.biometricCredentialId.isNotBlank() && settings.biometricType == "webauthn") {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Passkey enrolled on Web — enable Android Biometrics in Security Settings for one-tap unlock here.",
+                                    fontSize = 11.sp,
+                                    color = Slate500,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                             Spacer(modifier = Modifier.height(6.dp))
                             TextButton(
                                 onClick = {
@@ -861,9 +922,16 @@ fun WalletScreen(
                                         runCatching {
                                             onInitializePaystackDeposit(amt, Validation.newIdempotencyKey("psinit"), null)
                                         }.onSuccess { init ->
-                                            activePaystackRef = init.reference
-                                            CustomTabsIntent.Builder().build()
-                                                .launchUrl(context, Uri.parse(init.authorizationUrl))
+                                            val parsedCheckout = runCatching { Uri.parse(init.authorizationUrl) }.getOrNull()
+                                            if (parsedCheckout?.scheme?.equals("https", ignoreCase = true) == true &&
+                                                !parsedCheckout.host.isNullOrBlank()
+                                            ) {
+                                                activePaystackRef = init.reference
+                                                CustomTabsIntent.Builder().build()
+                                                    .launchUrl(context, parsedCheckout)
+                                            } else {
+                                                errorMsg = "Blocked unsafe Paystack checkout URL."
+                                            }
                                         }.onFailure { errorMsg = it.message }
                                         busy = false
                                     }
@@ -1002,6 +1070,46 @@ fun WalletScreen(
                                     }
                                 }
                             )
+                            if (androidBioReady && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !busy && foundRecipient != null,
+                                    onClick = {
+                                        val target = foundRecipient ?: return@OutlinedButton
+                                        val amt = sendAmount.toDoubleOrNull() ?: 0.0
+                                        Validation.validateAmount(amt, wallet.balance)?.let {
+                                            errorMsg = it
+                                            return@OutlinedButton
+                                        }
+                                        scope.launch {
+                                            busy = true; errorMsg = null
+                                            runCatching {
+                                                val bioTok = onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Send ${Validation.formatCurrency(amt)}",
+                                                    "Verify Fingerprint or Face Unlock to send to ${target.displayName}"
+                                                )
+                                                repository.executeWalletTransaction(
+                                                    me = currentUser, wallet = wallet, settings = settings,
+                                                    idempotencyKey = Validation.newIdempotencyKey("trf"),
+                                                    type = "transfer", amount = amt, pin = "", biometricToken = bioTok,
+                                                    note = sendNote, recipient = target
+                                                )
+                                            }.onSuccess { receipt ->
+                                                selectedReceipt = receipt
+                                                sendAmount = ""; sendNote = ""; sendPin = ""
+                                            }.onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Authorize with Fingerprint / Face ID", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            }
                         }
 
                         WalletMode.RECEIVE -> {
@@ -1169,9 +1277,16 @@ fun WalletScreen(
                                                 listOf("bank_transfer", "bank", "ussd")
                                             )
                                         }.onSuccess { init ->
-                                            activePaystackRef = init.reference
-                                            CustomTabsIntent.Builder().build()
-                                                .launchUrl(context, Uri.parse(init.authorizationUrl))
+                                            val parsedCheckout = runCatching { Uri.parse(init.authorizationUrl) }.getOrNull()
+                                            if (parsedCheckout?.scheme?.equals("https", ignoreCase = true) == true &&
+                                                !parsedCheckout.host.isNullOrBlank()
+                                            ) {
+                                                activePaystackRef = init.reference
+                                                CustomTabsIntent.Builder().build()
+                                                    .launchUrl(context, parsedCheckout)
+                                            } else {
+                                                errorMsg = "Blocked unsafe Paystack checkout URL."
+                                            }
                                         }.onFailure { errorMsg = it.message }
                                         busy = false
                                     }
@@ -1269,6 +1384,47 @@ fun WalletScreen(
                                     }
                                 }
                             )
+                            if (androidBioReady && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        val amt = airtimeAmount.toDoubleOrNull() ?: 0.0
+                                        if (Validation.normalizeNigerianPhone(billPhone) == null) {
+                                            errorMsg = "Enter a valid 11-digit Nigerian phone number."
+                                            return@OutlinedButton
+                                        }
+                                        Validation.validateAmount(amt, wallet.balance)?.let {
+                                            errorMsg = it
+                                            return@OutlinedButton
+                                        }
+                                        scope.launch {
+                                            busy = true; errorMsg = null
+                                            runCatching {
+                                                val bioTok = onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Buy ${Validation.formatCurrency(amt)} $selectedNetwork Airtime",
+                                                    "Verify Fingerprint or Face Unlock"
+                                                )
+                                                repository.executeWalletTransaction(
+                                                    me = currentUser, wallet = wallet, settings = settings,
+                                                    idempotencyKey = Validation.newIdempotencyKey("air"),
+                                                    type = "airtime", amount = amt, pin = "", biometricToken = bioTok,
+                                                    network = selectedNetwork, phoneNumber = billPhone
+                                                )
+                                            }.onSuccess { selectedReceipt = it; billPin = "" }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Pay with Fingerprint / Face ID", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            }
                         }
 
                         WalletMode.DATA -> {
@@ -1342,6 +1498,46 @@ fun WalletScreen(
                                     }
                                 }
                             )
+                            if (androidBioReady && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        if (Validation.normalizeNigerianPhone(billPhone) == null) {
+                                            errorMsg = "Enter a valid 11-digit Nigerian phone number."
+                                            return@OutlinedButton
+                                        }
+                                        Validation.validateAmount(chosenPlan.price, wallet.balance)?.let {
+                                            errorMsg = it
+                                            return@OutlinedButton
+                                        }
+                                        scope.launch {
+                                            busy = true; errorMsg = null
+                                            runCatching {
+                                                val bioTok = onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Buy ${chosenPlan.dataAllowance} Data",
+                                                    "Verify Fingerprint or Face Unlock (${Validation.formatCurrency(chosenPlan.price)})"
+                                                )
+                                                repository.executeWalletTransaction(
+                                                    me = currentUser, wallet = wallet, settings = settings,
+                                                    idempotencyKey = Validation.newIdempotencyKey("dat"),
+                                                    type = "data", amount = chosenPlan.price, pin = "", biometricToken = bioTok,
+                                                    network = selectedNetwork, phoneNumber = billPhone, planId = chosenPlan.id
+                                                )
+                                            }.onSuccess { selectedReceipt = it; billPin = "" }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Pay with Fingerprint / Face ID", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            }
                         }
 
                         WalletMode.ELECTRICITY -> {
@@ -1411,6 +1607,47 @@ fun WalletScreen(
                                     }
                                 }
                             )
+                            if (androidBioReady && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        val amt = powerAmount.toDoubleOrNull() ?: 0.0
+                                        if (meterNumber.trim().length < 6) {
+                                            errorMsg = "Enter a valid meter number."
+                                            return@OutlinedButton
+                                        }
+                                        Validation.validateAmount(amt, wallet.balance)?.let {
+                                            errorMsg = it
+                                            return@OutlinedButton
+                                        }
+                                        scope.launch {
+                                            busy = true; errorMsg = null
+                                            runCatching {
+                                                val bioTok = onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Pay $selectedDisco (${Validation.formatCurrency(amt)})",
+                                                    "Verify Fingerprint or Face Unlock"
+                                                )
+                                                repository.executeWalletTransaction(
+                                                    me = currentUser, wallet = wallet, settings = settings,
+                                                    idempotencyKey = Validation.newIdempotencyKey("pwr"),
+                                                    type = "electricity", amount = amt, pin = "", biometricToken = bioTok,
+                                                    disco = selectedDisco, meterNumber = meterNumber, meterType = meterType
+                                                )
+                                            }.onSuccess { selectedReceipt = it; billPin = "" }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Pay with Fingerprint / Face ID", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            }
                         }
 
                         WalletMode.CABLE -> {
@@ -1483,6 +1720,46 @@ fun WalletScreen(
                                     }
                                 }
                             )
+                            if (androidBioReady && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        if (smartcardNumber.trim().length < 6) {
+                                            errorMsg = "Enter a valid smartcard or IUC number."
+                                            return@OutlinedButton
+                                        }
+                                        Validation.validateAmount(chosenPkg.price, wallet.balance)?.let {
+                                            errorMsg = it
+                                            return@OutlinedButton
+                                        }
+                                        scope.launch {
+                                            busy = true; errorMsg = null
+                                            runCatching {
+                                                val bioTok = onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Renew $cableProvider (${Validation.formatCurrency(chosenPkg.price)})",
+                                                    "Verify Fingerprint or Face Unlock"
+                                                )
+                                                repository.executeWalletTransaction(
+                                                    me = currentUser, wallet = wallet, settings = settings,
+                                                    idempotencyKey = Validation.newIdempotencyKey("tv"),
+                                                    type = "cable_tv", amount = chosenPkg.price, pin = "", biometricToken = bioTok,
+                                                    cableProvider = cableProvider, smartcardNumber = smartcardNumber, packageId = chosenPkg.id
+                                                )
+                                            }.onSuccess { selectedReceipt = it; billPin = "" }
+                                                .onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Pay with Fingerprint / Face ID", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            }
                         }
 
                         WalletMode.WITHDRAWAL -> {
@@ -1649,6 +1926,57 @@ fun WalletScreen(
                                     }
                                 }
                             )
+                            if (androidBioReady && fragmentActivity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        val amt = withdrawAmount.toDoubleOrNull() ?: 0.0
+                                        if (bankAccountNum.trim().length != 10) {
+                                            errorMsg = "Enter a valid 10-digit NUBAN account number."
+                                            return@OutlinedButton
+                                        }
+                                        Validation.validateAmount(amt, wallet.balance)?.let {
+                                            errorMsg = it
+                                            return@OutlinedButton
+                                        }
+                                        scope.launch {
+                                            busy = true; errorMsg = null
+                                            runCatching {
+                                                val bioTok = onVerifyBiometric(
+                                                    fragmentActivity,
+                                                    "Send ${Validation.formatCurrency(amt)} to Bank",
+                                                    "Verify Fingerprint or Face Unlock"
+                                                )
+                                                repository.executeWalletTransaction(
+                                                    me = currentUser,
+                                                    wallet = wallet,
+                                                    settings = settings,
+                                                    idempotencyKey = Validation.newIdempotencyKey("wdr"),
+                                                    type = "withdrawal",
+                                                    amount = amt,
+                                                    pin = "",
+                                                    biometricToken = bioTok,
+                                                    bankName = selectedBankOption.name,
+                                                    bankCode = selectedBankOption.code,
+                                                    accountNumber = bankAccountNum,
+                                                    resolvedAccountName = resolvedBankAccount?.accountName.orEmpty()
+                                                )
+                                            }.onSuccess {
+                                                selectedReceipt = it
+                                                billPin = ""; withdrawAmount = ""; resolvedBankAccount = null
+                                            }.onFailure { errorMsg = it.message }
+                                            busy = false
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Fingerprint, contentDescription = null, tint = Emerald700, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Authorize Bank Transfer with Biometrics", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            }
                         }
 
                         WalletMode.NONE -> Unit

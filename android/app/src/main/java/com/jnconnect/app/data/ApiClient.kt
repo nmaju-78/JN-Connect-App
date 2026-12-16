@@ -1,16 +1,21 @@
 package com.jnconnect.app.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
-import com.jnconnect.app.BuildConfig
 import com.jnconnect.app.model.BankOption
 import com.jnconnect.app.model.BankReceiveAccountResult
 import com.jnconnect.app.model.BankResolveResult
 import com.jnconnect.app.model.BankTransferCheckRef
+import com.jnconnect.app.model.BiometricEnrollPayload
+import com.jnconnect.app.model.ChatMediaItem
 import com.jnconnect.app.model.LiveEligibilityResponse
 import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.PaystackInitResult
@@ -31,8 +36,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
@@ -59,8 +67,10 @@ class BackendUnavailableException(
 ) : IOException(message)
 
 class ApiClient(
-    private val baseUrl: String = BuildConfig.API_BASE_URL.trimEnd('/')
+    private val overrideBaseUrl: String? = null
 ) {
+    private val baseUrl: String
+        get() = overrideBaseUrl?.trimEnd('/') ?: ServerConfig.getApiBaseUrl()
     private val client = OkHttpClient.Builder()
         .followRedirects(false)
         .followSslRedirects(false)
@@ -97,6 +107,118 @@ class ApiClient(
             client.newCall(request).execute()
         } catch (io: IOException) {
             throw BackendUnavailableException(0, "Unable to reach server ($baseUrl): ${io.message ?: "network error"}")
+        }
+    }
+
+    suspend fun testHealth(customUrl: String? = null): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val targetBase = (customUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }) ?: baseUrl
+        val req = Request.Builder()
+            .url("$targetBase/api/health")
+            .get()
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (!resp.isSuccessful || isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                    Pair(false, "Server at $targetBase returned HTTP ${resp.code}.")
+                } else if (json.optBoolean("ok", false)) {
+                    Pair(true, "Connected to $targetBase cleanly.")
+                } else {
+                    Pair(false, "Unexpected response from $targetBase.")
+                }
+            }
+        } catch (io: IOException) {
+            Pair(false, "Unable to reach $targetBase: ${io.message ?: "network error"}")
+        }
+    }
+
+    suspend fun downloadProjectZip(
+        context: Context,
+        getIdToken: suspend (Boolean) -> String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        var token = getIdToken(false)
+        val ticketBody = JSONObject().put("idToken", token).toString()
+        fun buildTicketReq(t: String) = Request.Builder()
+            .url("$baseUrl/api/export/project-zip-ticket")
+            .header("X-Firebase-Auth", t)
+            .post(ticketBody.toRequestBody(jsonMedia))
+            .build()
+
+        var ticketResp = executeCall(buildTicketReq(token))
+        if (ticketResp.code == 401) {
+            ticketResp.close()
+            token = getIdToken(true)
+            val refreshedBody = JSONObject().put("idToken", token).toString()
+            ticketResp = executeCall(
+                Request.Builder()
+                    .url("$baseUrl/api/export/project-zip-ticket")
+                    .header("X-Firebase-Auth", token)
+                    .post(refreshedBody.toRequestBody(jsonMedia))
+                    .build()
+            )
+        }
+
+        val downloadPath = ticketResp.use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to request project ZIP export." })
+            }
+            json.optString("downloadPath").takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Missing project ZIP download path.")
+        }
+
+        val zipReq = Request.Builder()
+            .url("$baseUrl$downloadPath")
+            .get()
+            .build()
+
+        executeCall(zipReq).use { resp ->
+            if (!resp.isSuccessful) {
+                val raw = resp.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                throw IllegalStateException(json.optString("error").ifBlank { "ZIP download failed (HTTP ${resp.code})." })
+            }
+            val bodyStream = resp.body?.byteStream() ?: throw IllegalStateException("Empty ZIP download stream.")
+            val fileName = "jn-connect-project.zip"
+            var totalBytes = 0L
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("Unable to create file in Downloads.")
+                try {
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        totalBytes = bodyStream.copyTo(out)
+                    } ?: throw IllegalStateException("Unable to write to Downloads.")
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(itemUri, values, null, null)
+                } catch (err: Throwable) {
+                    runCatching { resolver.delete(itemUri, null, null) }
+                    throw err
+                }
+            } else {
+                val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+                if (!dir.exists()) dir.mkdirs()
+                val destFile = File(dir, fileName)
+                FileOutputStream(destFile).use { out ->
+                    totalBytes = bodyStream.copyTo(out)
+                }
+            }
+
+            val sizeMb = String.format(Locale.US, "%.2f", totalBytes / (1024.0 * 1024.0))
+            Pair(true, "Saved $fileName ($sizeMb MB) to Downloads.")
         }
     }
 
@@ -239,6 +361,129 @@ class ApiClient(
                 )
             }
             list
+        }
+    }
+
+    suspend fun fetchChatMediaCatalog(kind: String): List<ChatMediaItem> = withContext(Dispatchers.IO) {
+        val safeKind = if (kind == "gif") "gifs" else "stickers"
+        val req = Request.Builder()
+            .url("$baseUrl/api/chat/$safeKind")
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to load $safeKind." })
+            }
+            val arr = json.optJSONArray("items") ?: return@withContext emptyList()
+            val list = mutableListOf<ChatMediaItem>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "").trim()
+                val label = item.optString("label", "").trim()
+                val rawUrl = item.optString("url", "").trim()
+                if (id.isBlank() || rawUrl.isBlank()) continue
+                list.add(
+                    ChatMediaItem(
+                        id = id,
+                        label = label.ifBlank { id },
+                        kind = if (kind == "gif") "gif" else "sticker",
+                        url = Validation.resolveMediaUrl(rawUrl, baseUrl),
+                        mimeType = item.optString("mimeType", "")
+                    )
+                )
+            }
+            list
+        }
+    }
+
+    suspend fun requestBiometricChallenge(idToken: String): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/biometric/challenge")
+            .header("X-Firebase-Auth", idToken)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to start biometric verification." })
+            }
+            json.optString("challenge").takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Missing server biometric challenge.")
+        }
+    }
+
+    suspend fun registerBiometricCredential(
+        idToken: String,
+        credentialId: String,
+        publicKeyBase64: String,
+        biometricLabel: String = "Device Fingerprint / Face Unlock",
+        pin: String? = null
+    ): BiometricEnrollPayload = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("credentialId", credentialId)
+            put("publicKey", publicKeyBase64)
+            put("biometricType", "android_ecdsa")
+            put("biometricLabel", biometricLabel)
+            if (!pin.isNullOrBlank()) put("pin", pin)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/biometric/register")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to register Fingerprint / Face Unlock." })
+            }
+            BiometricEnrollPayload(
+                biometricCredentialId = json.getString("biometricCredentialId"),
+                biometricPublicKey = json.getString("biometricPublicKey"),
+                biometricType = json.optString("biometricType", "android_ecdsa"),
+                biometricLabel = json.optString("biometricLabel", biometricLabel),
+                biometricEnrolledAt = json.optString("biometricEnrolledAt", "")
+            )
+        }
+    }
+
+    suspend fun verifyBiometricSignature(
+        idToken: String,
+        credentialId: String,
+        signatureBase64: String
+    ): String = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("credentialId", credentialId)
+            put("signature", signatureBase64)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/wallet/biometric/verify")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Biometric verification failed." })
+            }
+            json.optString("biometricToken").takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Missing server biometric token.")
         }
     }
 

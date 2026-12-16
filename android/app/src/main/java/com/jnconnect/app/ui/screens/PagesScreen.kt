@@ -609,8 +609,12 @@ private fun PageDetailContent(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.clickable {
                                     runCatching {
-                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(page.website))
-                                        context.startActivity(intent)
+                                        val parsed = Uri.parse(page.website.trim())
+                                        val scheme = parsed.scheme?.lowercase()
+                                        if ((scheme == "https" || scheme == "http") && !parsed.host.isNullOrBlank()) {
+                                            val intent = Intent(Intent.ACTION_VIEW, parsed)
+                                            context.startActivity(intent)
+                                        }
                                     }
                                 }
                             ) {

@@ -350,6 +350,11 @@ class JnRepository(
                     "pinHash" to "",
                     "pinSet" to false,
                     "pinUpdatedAt" to "",
+                    "biometricCredentialId" to "",
+                    "biometricPublicKey" to "",
+                    "biometricType" to "",
+                    "biometricLabel" to "",
+                    "biometricEnrolledAt" to "",
                     "createdAt" to now,
                     "updatedAt" to now
                 )
@@ -999,10 +1004,19 @@ class JnRepository(
             val snap = docRef.get().await()
             if (!snap.exists() || snap.getString("ownerUid") != uid) return
             val chunkCount = (snap.getLong("chunkCount") ?: 0L).toInt().coerceIn(0, 210)
-            for (idx in 0 until chunkCount) {
-                runCatching { docRef.collection("chunks").document(idx.toString()).delete().await() }
+            val deleteTargets = buildList {
+                add(docRef)
+                for (idx in 0 until chunkCount) {
+                    add(docRef.collection("chunks").document(idx.toString()))
+                }
             }
-            docRef.delete().await()
+            for (batchTargets in deleteTargets.chunked(40)) {
+                val batch = db.batch()
+                for (ref in batchTargets) {
+                    batch.delete(ref)
+                }
+                runCatching { batch.commit().await() }
+            }
         }
     }
 
@@ -1077,15 +1091,53 @@ class JnRepository(
         batch.commit().await()
     }
 
+    suspend fun uploadChatMedia(
+        context: Context,
+        uri: Uri,
+        mediaKind: String,
+        onProgress: (Float) -> Unit
+    ): String {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val tokenProvider: suspend (Boolean) -> String = { forceRefresh ->
+            user.getIdToken(forceRefresh).await().token
+                ?: throw IllegalStateException("Unable to authenticate upload. Please sign in again.")
+        }
+        if (mediaKind == "image") {
+            onProgress(0.25f)
+            val compressed = runCatching {
+                api.compressImageUriToDataUrl(context, uri, 1080, 420_000)
+            }.getOrNull()
+            if (!compressed.isNullOrBlank()) {
+                onProgress(1f)
+                return compressed
+            }
+        }
+        return uploadMediaWithFirestoreFallback(
+            context = context,
+            user = user,
+            tokenProvider = tokenProvider,
+            uri = uri,
+            isVideo = mediaKind == "video",
+            mediaKind = mediaKind,
+            onProgress = onProgress
+        )
+    }
+
     suspend fun sendDirectMessage(
         me: PublicProfile,
         target: PublicProfile,
         textRaw: String,
         messageType: String = "text",
-        paymentAmount: Double = 0.0
+        paymentAmount: Double = 0.0,
+        mediaUrlRaw: String = "",
+        mediaDurationSec: Long = 0L,
+        replyToId: String = "",
+        replyToSenderUid: String = "",
+        replyToText: String = ""
     ) {
         val text = textRaw.trim().take(Validation.MESSAGE_MAX)
-        if (text.isBlank()) return
+        val mediaUrl = mediaUrlRaw.trim().take(600_000)
+        if (text.isBlank() && mediaUrl.isBlank()) return
         if (me.uid == target.uid) return
 
         fun sanitizeParticipant(p: PublicProfile): PublicProfile {
@@ -1101,10 +1153,38 @@ class JnRepository(
 
         val participants = listOf(me.uid, target.uid).sorted()
         val convId = participants.joinToString("_")
+        val firstIsMe = participants[0] == me.uid
         val convRef = db.collection("conversations").document(convId)
         val existingConv = convRef.get().await()
         val now = FieldValue.serverTimestamp()
         val msgId = "m_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+
+        val summaryText = when {
+            text.isNotBlank() -> text.take(500)
+            messageType == "image" -> "📷 Photo"
+            messageType == "video" -> "🎥 Video"
+            messageType == "audio" -> "🎤 Voice note"
+            messageType == "gif" -> "🎞️ GIF"
+            messageType == "sticker" -> "✨ Sticker"
+            messageType == "call" -> "📞 Call"
+            else -> "Message"
+        }
+
+        val prevUnreadA = (existingConv.getLong("unreadCountA") ?: 0L).coerceAtLeast(0L)
+        val prevUnreadB = (existingConv.getLong("unreadCountB") ?: 0L).coerceAtLeast(0L)
+        val readUnreadMap = if (firstIsMe) {
+            mapOf(
+                "lastReadAtA" to now,
+                "unreadCountA" to 0L,
+                "unreadCountB" to (prevUnreadB + 1L).coerceAtMost(9999L)
+            )
+        } else {
+            mapOf(
+                "lastReadAtB" to now,
+                "unreadCountB" to 0L,
+                "unreadCountA" to (prevUnreadA + 1L).coerceAtMost(9999L)
+            )
+        }
 
         val batch = db.batch()
         if (!existingConv.exists()) {
@@ -1123,37 +1203,156 @@ class JnRepository(
                     "participantBHandle" to profileB.handle,
                     "participantAAvatar" to profileA.avatarUrl,
                     "participantBAvatar" to profileB.avatarUrl,
-                    "lastMessage" to text.take(500),
+                    "lastMessage" to summaryText,
+                    "lastMessageType" to messageType,
                     "lastSenderUid" to me.uid,
                     "createdAt" to now,
                     "updatedAt" to now
-                )
+                ) + readUnreadMap
             )
         } else {
             batch.update(
                 convRef,
                 mapOf(
-                    "lastMessage" to text.take(500),
+                    "lastMessage" to summaryText,
+                    "lastMessageType" to messageType,
                     "lastSenderUid" to me.uid,
+                    "updatedAt" to now
+                ) + readUnreadMap
+            )
+        }
+
+        val msgPayload = mutableMapOf<String, Any>(
+            "id" to msgId,
+            "conversationId" to convId,
+            "participantUids" to participants,
+            "senderUid" to me.uid,
+            "text" to text,
+            "messageType" to messageType,
+            "paymentAmount" to paymentAmount,
+            "createdAt" to now
+        )
+        if (mediaUrl.isNotBlank()) {
+            msgPayload["mediaUrl"] = mediaUrl
+        }
+        if (mediaDurationSec > 0L) {
+            msgPayload["mediaDurationSec"] = mediaDurationSec.coerceAtMost(3600L)
+        }
+        if (replyToId.isNotBlank()) {
+            msgPayload["replyToId"] = replyToId.take(128)
+            msgPayload["replyToSenderUid"] = replyToSenderUid.take(128)
+            msgPayload["replyToText"] = replyToText.trim().take(200)
+        }
+
+        batch.set(convRef.collection("messages").document(msgId), msgPayload)
+        batch.commit().await()
+    }
+
+    suspend fun markConversationRead(conv: Conversation, currentUid: String) {
+        val isA = conv.participantA == currentUid
+        if (!isA && conv.participantB != currentUid) return
+        val myUnread = if (isA) conv.unreadCountA else conv.unreadCountB
+        val myLastReadMs = (if (isA) conv.lastReadAtA?.toDate()?.time else conv.lastReadAtB?.toDate()?.time) ?: 0L
+        val updatedMs = conv.updatedAt?.toDate()?.time ?: 0L
+        if (myUnread == 0L && (conv.lastSenderUid == currentUid || myLastReadMs >= updatedMs)) return
+
+        val fields = if (isA) {
+            mapOf("lastReadAtA" to FieldValue.serverTimestamp(), "unreadCountA" to 0L)
+        } else {
+            mapOf("lastReadAtB" to FieldValue.serverTimestamp(), "unreadCountB" to 0L)
+        }
+        runCatching {
+            db.collection("conversations").document(conv.id).update(fields).await()
+        }
+    }
+
+    suspend fun toggleMessageReaction(
+        conversationId: String,
+        messageId: String,
+        currentUid: String,
+        emoji: String,
+        currentReactions: Map<String, String>
+    ) {
+        if (currentUid.isBlank() || emoji.isBlank()) return
+        val next = currentReactions.filter { it.key.isNotBlank() && it.value.isNotBlank() }.toMutableMap()
+        if (next[currentUid] == emoji) {
+            next.remove(currentUid)
+        } else {
+            next[currentUid] = emoji
+        }
+        db.collection("conversations").document(conversationId)
+            .collection("messages").document(messageId)
+            .update("reactions", next)
+            .await()
+    }
+
+    suspend fun editDirectMessage(
+        conversationId: String,
+        messageId: String,
+        currentUid: String,
+        rawText: String,
+        isLastMessage: Boolean
+    ) {
+        val text = rawText.trim().take(Validation.MESSAGE_MAX)
+        if (text.isBlank()) return
+        val now = FieldValue.serverTimestamp()
+        val batch = db.batch()
+        val convRef = db.collection("conversations").document(conversationId)
+        batch.update(
+            convRef.collection("messages").document(messageId),
+            mapOf(
+                "text" to text,
+                "edited" to true,
+                "editedAt" to now
+            )
+        )
+        if (isLastMessage) {
+            batch.update(
+                convRef,
+                mapOf(
+                    "lastMessage" to text.take(500),
+                    "lastSenderUid" to currentUid,
                     "updatedAt" to now
                 )
             )
         }
+        batch.commit().await()
+    }
 
-        batch.set(
-            convRef.collection("messages").document(msgId),
+    suspend fun unsendDirectMessage(
+        conversationId: String,
+        msg: DirectMessage,
+        currentUid: String,
+        isLastMessage: Boolean
+    ) {
+        if (msg.senderUid != currentUid || msg.messageType == "payment") return
+        val now = FieldValue.serverTimestamp()
+        val batch = db.batch()
+        val convRef = db.collection("conversations").document(conversationId)
+        batch.update(
+            convRef.collection("messages").document(msg.id),
             mapOf(
-                "id" to msgId,
-                "conversationId" to convId,
-                "participantUids" to participants,
-                "senderUid" to me.uid,
-                "text" to text,
-                "messageType" to messageType,
-                "paymentAmount" to paymentAmount,
-                "createdAt" to now
+                "text" to "This message was unsent",
+                "mediaUrl" to "",
+                "deleted" to true,
+                "editedAt" to now
             )
         )
+        if (isLastMessage) {
+            batch.update(
+                convRef,
+                mapOf(
+                    "lastMessage" to "Message unsent",
+                    "lastMessageType" to "text",
+                    "lastSenderUid" to currentUid,
+                    "updatedAt" to now
+                )
+            )
+        }
         batch.commit().await()
+        if (msg.mediaUrl.startsWith("/api/media/")) {
+            runCatching { deleteFirestoreMediaIfOwned(msg.mediaUrl, currentUid) }
+        }
     }
 
     suspend fun updateProfile(
@@ -1346,6 +1545,11 @@ class JnRepository(
                     "pinHash" to pinHash,
                     "pinSet" to true,
                     "pinUpdatedAt" to pinUpdatedAt,
+                    "biometricCredentialId" to "",
+                    "biometricPublicKey" to "",
+                    "biometricType" to "",
+                    "biometricLabel" to "",
+                    "biometricEnrolledAt" to "",
                     "createdAt" to now,
                     "updatedAt" to now
                 )
@@ -1489,6 +1693,11 @@ class JnRepository(
                     "pinHash" to pinHash,
                     "pinSet" to true,
                     "pinUpdatedAt" to pinUpdatedAt,
+                    "biometricCredentialId" to "",
+                    "biometricPublicKey" to "",
+                    "biometricType" to "",
+                    "biometricLabel" to "",
+                    "biometricEnrolledAt" to "",
                     "createdAt" to now,
                     "updatedAt" to now
                 )
@@ -1918,6 +2127,7 @@ class JnRepository(
         type: String,
         amount: Double,
         pin: String,
+        biometricToken: String = "",
         note: String = "",
         recipient: PublicProfile? = null,
         notifyInChat: Boolean = true,
@@ -1937,11 +2147,14 @@ class JnRepository(
     ): WalletTransaction {
         val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
         Validation.validateAmount(amount, wallet.balance)?.let { throw IllegalArgumentException(it) }
-        if (!settings.pinSet) {
-            throw IllegalStateException("Set up your 4-digit Wallet PIN in Settings first.")
-        }
-        Validation.validatePinDistinctFromPassword(pin, sessionLoginPassword.ifBlank { null })?.let {
-            throw IllegalArgumentException(it)
+        val usingBiometric = biometricToken.isNotBlank()
+        if (!usingBiometric) {
+            if (!settings.pinSet) {
+                throw IllegalStateException("Set up your 4-digit Wallet PIN or Fingerprint / Face Unlock in Settings first.")
+            }
+            Validation.validatePinDistinctFromPassword(pin, sessionLoginPassword.ifBlank { null })?.let {
+                throw IllegalArgumentException(it)
+            }
         }
 
         val txRef = db.collection("walletTransactions").document(idempotencyKey)
@@ -1955,8 +2168,12 @@ class JnRepository(
             put("type", type)
             put("amount", amount)
             put("availableBalance", wallet.balance)
-            put("pin", pin)
-            put("pinHash", settings.pinHash)
+            if (usingBiometric) {
+                put("biometricToken", biometricToken)
+            } else {
+                put("pin", pin)
+                put("pinHash", settings.pinHash)
+            }
             put("note", note)
             put("accountHolderName", resolvedAccountName.ifBlank { me.displayName })
             if (recipient != null) {
@@ -1981,7 +2198,7 @@ class JnRepository(
         val serverRes = try {
             api.processWalletTransaction(idToken, payload)
         } catch (unavailable: BackendUnavailableException) {
-            if (type == "transfer" && recipient != null) {
+            if (!usingBiometric && type == "transfer" && recipient != null) {
                 val resolvedHash = if (ScryptPin.isValidStoredHash(settings.pinHash)) {
                     settings.pinHash
                 } else {
@@ -2044,7 +2261,9 @@ class JnRepository(
         }
 
         val finalAmount = if (serverRes.amount > 0) serverRes.amount else amount
-        sessionWalletPin = pin
+        if (pin.isNotBlank()) {
+            sessionWalletPin = pin
+        }
         if (finalAmount > wallet.balance) {
             throw IllegalStateException("Insufficient wallet balance for this transaction.")
         }
@@ -2169,7 +2388,14 @@ class JnRepository(
         awaitClose { reg.remove() }
     }
 
-    suspend fun startLiveStream(me: PublicProfile, rawTitle: String, topic: String): String {
+    suspend fun startLiveStream(
+        me: PublicProfile,
+        rawTitle: String,
+        topic: String,
+        layoutMode: String = "solo",
+        broadcastSource: String = "camera",
+        gameTitle: String = ""
+    ): String {
         val user = currentUser()
         val eligibility = Validation.getLiveEligibility(
             me.followersCount,
@@ -2185,6 +2411,9 @@ class JnRepository(
             throw IllegalArgumentException("Enter a live title (${Validation.LIVE_TITLE_MIN}–${Validation.LIVE_TITLE_MAX} characters).")
         }
         val cleanTopic = if (topic in Validation.LIVE_TOPICS) topic else "General"
+        val cleanLayout = if (layoutMode in setOf("solo", "split", "game_pip", "multi_grid")) layoutMode else "solo"
+        val cleanSource = if (broadcastSource in setOf("camera", "game_screen", "camera_plus_game")) broadcastSource else "camera"
+        val cleanGameTitle = gameTitle.trim().take(Validation.LIVE_GAME_TITLE_MAX)
         val streamId = "live_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val now = FieldValue.serverTimestamp()
         val (safeName, safeHandle, safeAvatar) = sanitizeProfileFields(me)
@@ -2201,11 +2430,35 @@ class JnRepository(
                 "status" to "live",
                 "viewerCount" to 0L,
                 "likesCount" to 0L,
+                "layoutMode" to cleanLayout,
+                "broadcastSource" to cleanSource,
+                "gameTitle" to cleanGameTitle,
                 "startedAt" to now,
                 "updatedAt" to now
             )
         ).await()
         return streamId
+    }
+
+    suspend fun updateLiveLayout(
+        streamId: String,
+        layoutMode: String,
+        broadcastSource: String,
+        gameTitle: String
+    ) {
+        val cleanLayout = if (layoutMode in setOf("solo", "split", "game_pip", "multi_grid")) layoutMode else "solo"
+        val cleanSource = if (broadcastSource in setOf("camera", "game_screen", "camera_plus_game")) broadcastSource else "camera"
+        val cleanGameTitle = gameTitle.trim().take(Validation.LIVE_GAME_TITLE_MAX)
+        runCatching {
+            db.collection("liveStreams").document(streamId).update(
+                mapOf(
+                    "layoutMode" to cleanLayout,
+                    "broadcastSource" to cleanSource,
+                    "gameTitle" to cleanGameTitle,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
     }
 
     suspend fun endLiveStream(streamId: String) {
@@ -2722,8 +2975,130 @@ class JnRepository(
         }.getOrElse { emptyList() }
     }
 
-    suspend fun fetchMusicCatalog(): List<MusicCatalogTrack> =
-        runCatching { api.fetchMusicCatalog() }.getOrElse { emptyList() }
+    suspend fun fetchMusicCatalog(): List<MusicCatalogTrack> {
+        val remote = runCatching { api.fetchMusicCatalog() }.getOrElse { emptyList() }
+        return remote.ifEmpty { BUILTIN_MUSIC_FALLBACK }
+    }
+
+    suspend fun fetchChatStickers(): List<com.jnconnect.app.model.ChatMediaItem> =
+        runCatching { api.fetchChatMediaCatalog("sticker") }.getOrElse { emptyList() }
+
+    suspend fun fetchChatGifs(): List<com.jnconnect.app.model.ChatMediaItem> =
+        runCatching { api.fetchChatMediaCatalog("gif") }.getOrElse { emptyList() }
+
+    suspend fun requestBiometricChallenge(): String {
+        val token = freshIdToken(false)
+        return api.requestBiometricChallenge(token)
+    }
+
+    suspend fun enrollAndroidBiometric(
+        credentialId: String,
+        publicKeyBase64: String,
+        biometricLabel: String,
+        pin: String? = null
+    ): com.jnconnect.app.model.BiometricEnrollPayload {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val token = freshIdToken(false)
+        val registered = api.registerBiometricCredential(
+            idToken = token,
+            credentialId = credentialId,
+            publicKeyBase64 = publicKeyBase64,
+            biometricLabel = biometricLabel,
+            pin = pin
+        )
+        val settingsRef = db.collection("userSettings").document(user.uid)
+        val now = FieldValue.serverTimestamp()
+        val bioUpdates = mapOf(
+            "biometricLock" to true,
+            "biometricCredentialId" to registered.biometricCredentialId,
+            "biometricPublicKey" to registered.biometricPublicKey,
+            "biometricType" to registered.biometricType,
+            "biometricLabel" to registered.biometricLabel,
+            "biometricEnrolledAt" to registered.biometricEnrolledAt,
+            "updatedAt" to now
+        )
+        if (settingsRef.get().await().exists()) {
+            settingsRef.update(bioUpdates).await()
+        } else {
+            settingsRef.set(
+                mapOf(
+                    "uid" to user.uid,
+                    "notifyLikes" to true,
+                    "notifyComments" to true,
+                    "notifyMessages" to true,
+                    "notifyPayments" to true,
+                    "twoFactorPrompt" to false,
+                    "loginAlerts" to true,
+                    "profileDiscoverable" to true,
+                    "allowDmsFrom" to "everyone",
+                    "privacyPhoneLookup" to true,
+                    "pinHash" to "",
+                    "pinSet" to false,
+                    "pinUpdatedAt" to "",
+                    "createdAt" to now
+                ) + bioUpdates
+            ).await()
+        }
+        return registered
+    }
+
+    suspend fun verifyAndroidBiometricSignature(
+        credentialId: String,
+        signatureBase64: String
+    ): String {
+        val token = freshIdToken(false)
+        return api.verifyBiometricSignature(token, credentialId, signatureBase64)
+    }
+
+    suspend fun removeAndroidBiometric() {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        val settingsRef = db.collection("userSettings").document(user.uid)
+        if (settingsRef.get().await().exists()) {
+            settingsRef.update(
+                mapOf(
+                    "biometricLock" to false,
+                    "biometricCredentialId" to "",
+                    "biometricPublicKey" to "",
+                    "biometricType" to "",
+                    "biometricLabel" to "",
+                    "biometricEnrolledAt" to "",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+    }
+
+    suspend fun testServerHealth(customUrl: String? = null): Pair<Boolean, String> =
+        api.testHealth(customUrl)
+
+    suspend fun freshIdToken(forceRefresh: Boolean = false): String {
+        val user = currentUser() ?: throw IllegalStateException("Please sign in again.")
+        return user.getIdToken(forceRefresh).await().token
+            ?: throw IllegalStateException("Session expired. Sign in again.")
+    }
+
+    suspend fun downloadProjectZip(context: Context): Pair<Boolean, String> {
+        return api.downloadProjectZip(context) { forceRefresh ->
+            freshIdToken(forceRefresh)
+        }
+    }
+
+    suspend fun reloadCurrentUser(): Boolean {
+        val user = currentUser() ?: return false
+        user.reload().await()
+        return currentUser()?.isEmailVerified == true
+    }
+
+    companion object {
+        private val BUILTIN_MUSIC_FALLBACK = listOf(
+            MusicCatalogTrack("afrobeat_groove", "Lagos Groove", "JN Studio", 12, "/api/music/stream/afrobeat_groove", "Afrobeats"),
+            MusicCatalogTrack("lagos_lofi", "Island Sunset Lo-Fi", "JN Beats", 12, "/api/music/stream/lagos_lofi", "Chill Lo-Fi"),
+            MusicCatalogTrack("warm_acoustic", "Golden Hour Acoustic", "Abuja Strings", 12, "/api/music/stream/warm_acoustic", "Acoustic"),
+            MusicCatalogTrack("midnight_chill", "Midnight Neon", "Naija Synth", 12, "/api/music/stream/midnight_chill", "Ambient"),
+            MusicCatalogTrack("gospel_praise", "Morning Grace", "Joy Choir", 12, "/api/music/stream/gospel_praise", "Uplifting"),
+            MusicCatalogTrack("celebrate_brass", "Naija Celebration", "Eko Brass", 12, "/api/music/stream/celebrate_brass", "Party")
+        )
+    }
 
     // Non-sensitive remembered account hints ONLY (never stores passwords, PINs, or tokens)
     fun loadRememberedAccounts(context: Context): List<RememberedAccount> {

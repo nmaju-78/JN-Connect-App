@@ -299,16 +299,16 @@ export function PagesView({
                 <strong className="font-mono-num text-slate-900">{page.postsCount}</strong>{' '}
                 {page.postsCount === 1 ? 'post' : 'posts'}
               </span>
-              {page.website && (
+              {page.website && /^https?:\/\//i.test(page.website.trim()) && (
                 <a
-                  href={page.website}
+                  href={page.website.trim()}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-emerald-700 font-semibold hover:underline"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span className="truncate max-w-[200px]">
-                    {page.website.replace(/^https?:\/\//i, '')}
+                    {page.website.trim().replace(/^https?:\/\//i, '')}
                   </span>
                 </a>
               )}

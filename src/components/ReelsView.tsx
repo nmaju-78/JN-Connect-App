@@ -4,8 +4,6 @@ import {
   Heart,
   MessageCircle,
   Music2,
-  Pause,
-  Play,
   Plus,
   Radio,
   Send,
@@ -165,10 +163,10 @@ export function ReelsView({
                 onVolumeChange={() => handleVideoVolumeChange(post.id)}
               />
 
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-60 bg-gradient-to-t from-black/85 via-black/45 to-transparent" />
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-68 bg-gradient-to-t from-black/85 via-black/45 to-transparent" />
 
               {/* Bottom Left Author & Caption */}
-              <div className="absolute bottom-5 left-4 right-20 z-10 text-white">
+              <div className="absolute bottom-24 left-4 right-20 z-10 text-white">
                 <div className="flex items-center gap-2.5 mb-2">
                   <Avatar src={displayAuthorAvatar} name={displayAuthorName} size="sm" />
                   <span className="font-display text-sm font-bold truncate">
@@ -202,7 +200,7 @@ export function ReelsView({
               </div>
 
               {/* Right Action Rail */}
-              <div className="absolute bottom-5 right-3 z-10 flex flex-col items-center gap-3.5">
+              <div className="absolute bottom-24 right-3 z-10 flex flex-col items-center gap-3.5">
                 <ReactionControl
                   variant="dark"
                   userReaction={userReaction}
@@ -250,15 +248,6 @@ export function ReelsView({
                     </button>
                   </>
                 )}
-
-                <button
-                  type="button"
-                  onClick={() => togglePlay(post.id)}
-                  aria-label={isPaused ? 'Play' : 'Pause'}
-                  className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md text-white flex items-center justify-center cursor-pointer"
-                >
-                  {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                </button>
               </div>
             </section>
           );

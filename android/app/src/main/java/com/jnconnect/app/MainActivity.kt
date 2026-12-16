@@ -2,8 +2,8 @@ package com.jnconnect.app
 
 import android.content.Intent
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
@@ -18,7 +18,7 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.jnconnect.app.ui.theme.JnConnectTheme
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val viewModel: JnViewModel by viewModels()
     private var signingIn by mutableStateOf(false)
@@ -49,10 +49,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {
-        val data = intent?.data ?: return
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val data = intent.data ?: return
         if (data.scheme == "jnconnect" && data.host == "paystack-callback") {
-            val ref = data.getQueryParameter("reference") ?: data.getQueryParameter("trxref")
-            viewModel.handlePaystackDeepLink(ref)
+            val rawRef = (data.getQueryParameter("reference") ?: data.getQueryParameter("trxref"))?.trim()
+            val safeRef = rawRef?.takeIf { Regex("^[a-zA-Z0-9_-]{6,100}$").matches(it) }
+            viewModel.handlePaystackDeepLink(safeRef)
         }
     }
 

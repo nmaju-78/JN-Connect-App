@@ -91,6 +91,11 @@
         "pinHash": { "type": "string", "maxLength": 256 },
         "pinSet": { "type": "boolean" },
         "pinUpdatedAt": { "type": "string", "maxLength": 64 },
+        "biometricCredentialId": { "type": "string", "maxLength": 256 },
+        "biometricPublicKey": { "type": "string", "maxLength": 512 },
+        "biometricType": { "type": "string", "enum": ["", "webauthn", "android_ecdsa"] },
+        "biometricLabel": { "type": "string", "maxLength": 64 },
+        "biometricEnrolledAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -260,7 +265,12 @@
         "participantAAvatar": { "type": "string", "maxLength": 400000 },
         "participantBAvatar": { "type": "string", "maxLength": 400000 },
         "lastMessage": { "type": "string", "maxLength": 500 },
+        "lastMessageType": { "type": "string", "enum": ["text", "image", "video", "audio", "payment", "gif", "sticker", "call"] },
         "lastSenderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lastReadAtA": { "type": "string", "format": "date-time" },
+        "lastReadAtB": { "type": "string", "format": "date-time" },
+        "unreadCountA": { "type": "number" },
+        "unreadCountB": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -290,9 +300,18 @@
         "conversationId": { "type": "string", "maxLength": 260 },
         "participantUids": { "type": "array" },
         "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
-        "messageType": { "type": "string", "enum": ["text", "payment"] },
+        "text": { "type": "string", "maxLength": 1000 },
+        "messageType": { "type": "string", "enum": ["text", "image", "video", "audio", "payment", "gif", "sticker", "call"] },
         "paymentAmount": { "type": "number" },
+        "mediaUrl": { "type": "string", "maxLength": 600000 },
+        "mediaDurationSec": { "type": "number" },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "replyToSenderUid": { "type": "string", "maxLength": 128 },
+        "replyToText": { "type": "string", "maxLength": 200 },
+        "reactions": { "type": "object" },
+        "edited": { "type": "boolean" },
+        "editedAt": { "type": "string", "format": "date-time" },
+        "deleted": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "conversationId", "participantUids", "senderUid", "text", "messageType", "paymentAmount", "createdAt"]
@@ -379,6 +398,15 @@
         "status": { "type": "string", "enum": ["live", "ended"] },
         "viewerCount": { "type": "number" },
         "likesCount": { "type": "number" },
+        "layoutMode": {
+          "type": "string",
+          "enum": ["solo", "split", "game_pip", "multi_grid"]
+        },
+        "broadcastSource": {
+          "type": "string",
+          "enum": ["camera", "game_screen", "camera_plus_game"]
+        },
+        "gameTitle": { "type": "string", "maxLength": 60 },
         "startedAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

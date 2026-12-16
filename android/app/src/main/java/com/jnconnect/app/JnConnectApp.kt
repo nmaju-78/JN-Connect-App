@@ -1,5 +1,7 @@
 package com.jnconnect.app
 
+import android.media.Ringtone
+import android.media.RingtoneManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,22 +17,27 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -46,10 +53,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jnconnect.app.data.ChatCallEvent
+import com.jnconnect.app.model.ActiveCallSession
 import com.jnconnect.app.model.AppTab
 import com.jnconnect.app.model.Post
 import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.ui.components.CallOverlayDialog
 import com.jnconnect.app.ui.components.UserAvatar
+import com.jnconnect.app.util.Validation
 import com.jnconnect.app.ui.screens.AuthPortalScreen
 import com.jnconnect.app.ui.screens.CommentsBottomSheet
 import com.jnconnect.app.ui.screens.JnOpeningLogoScreen
@@ -99,6 +110,9 @@ fun JnConnectRoot(
     var walletInitialRecipient by remember { mutableStateOf<PublicProfile?>(null) }
     var settingsSection by remember { mutableStateOf(SettingsSection.MENU) }
     var openProfileEditor by remember { mutableStateOf(false) }
+    var incomingCall by remember { mutableStateOf<ChatCallEvent?>(null) }
+    var activeCall by remember { mutableStateOf<ActiveCallSession?>(null) }
+    val loggedCallIds = remember { mutableSetOf<String>() }
 
     val firebaseUser = state.firebaseUser
     val profile = state.profile
@@ -163,7 +177,63 @@ fun JnConnectRoot(
     val activeLiveCount = remember(state.liveStreams, blockedUids) {
         state.liveStreams.count { it.status == "live" && it.hostUid !in blockedUids }
     }
+    val unreadMessagesCount = remember(state.conversations, profile.uid, blockedUids) {
+        state.conversations.sumOf { conv ->
+            val otherUid = if (conv.participantA == profile.uid) conv.participantB else conv.participantA
+            if (otherUid in blockedUids) return@sumOf 0L
+            val isA = conv.participantA == profile.uid
+            val explicit = if (isA) conv.unreadCountA else conv.unreadCountB
+            if (explicit > 0L) return@sumOf explicit
+            if (conv.lastSenderUid != profile.uid) {
+                val readMs = (if (isA) conv.lastReadAtA?.toDate()?.time else conv.lastReadAtB?.toDate()?.time) ?: 0L
+                val updatedMs = conv.updatedAt?.toDate()?.time ?: 0L
+                if (updatedMs > 0L && readMs == 0L) return@sumOf 1L
+            }
+            0L
+        }
+    }
     val isReels = state.activeTab == AppTab.REELS
+
+    LaunchedEffect(profile.uid, blockedUids) {
+        viewModel.chatSocket.callEvents.collect { evt ->
+            if (evt.fromUid in blockedUids) return@collect
+            when (evt.type) {
+                "call-invite" -> {
+                    if (activeCall != null || incomingCall != null) {
+                        viewModel.chatSocket.sendCallSignal(
+                            mapOf(
+                                "type" to "call-busy",
+                                "targetUid" to evt.fromUid,
+                                "callId" to evt.callId
+                            )
+                        )
+                    } else {
+                        incomingCall = evt
+                    }
+                }
+                "call-end", "call-decline" -> {
+                    if (incomingCall?.callId == evt.callId) {
+                        incomingCall = null
+                    }
+                }
+            }
+        }
+    }
+
+    // Play gentle system ringtone while incoming call banner is visible
+    DisposableEffect(incomingCall?.callId) {
+        val currentIncoming = incomingCall
+        var ringtone: Ringtone? = null
+        if (currentIncoming != null) {
+            runCatching {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ringtone = RingtoneManager.getRingtone(context, uri)?.apply { play() }
+            }
+        }
+        onDispose {
+            runCatching { ringtone?.stop() }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -324,7 +394,12 @@ fun JnConnectRoot(
                     repository = viewModel.repository,
                     userEmail = firebaseUser.email,
                     userEmailVerified = firebaseUser.isEmailVerified,
-                    onStartLive = { title, topic -> viewModel.startLiveStream(title, topic) },
+                    onStartLive = { title, topic, layoutMode, broadcastSource, gameTitle ->
+                        viewModel.startLiveStream(title, topic, layoutMode, broadcastSource, gameTitle)
+                    },
+                    onUpdateLiveLayout = { id, layoutMode, broadcastSource, gameTitle ->
+                        viewModel.updateLiveLayout(id, layoutMode, broadcastSource, gameTitle)
+                    },
                     onEndLive = { id -> viewModel.endLiveStream(id) },
                     onJoinViewer = { id -> viewModel.joinLiveViewer(id) },
                     onLeaveViewer = { id -> viewModel.leaveLiveViewer(id) },
@@ -353,17 +428,21 @@ fun JnConnectRoot(
                         postReactions = state.postReactions,
                         blockedUids = blockedUids,
                         soundOn = state.globalSoundOn,
+                        activeLiveCount = activeLiveCount,
                         onToggleSound = { viewModel.toggleGlobalSound() },
                         onOpenComposeVideo = { composeDefaultType = "video"; composeOpen = true },
+                        onOpenLive = { viewModel.selectTab(AppTab.LIVE) },
                         onToggleLike = { post -> scope.launch { viewModel.toggleLike(post) } },
                         onToggleReaction = { post, emoji -> scope.launch { viewModel.toggleReaction(post, emoji) } },
                         onOpenComments = { post -> commentsPost = post },
                         onToggleFollow = { target -> scope.launch { viewModel.toggleFollow(target) } },
+                        onOpenChat = { target -> viewModel.openChatWith(target) },
                         onOpenSendMoney = { target ->
                             walletInitialMode = WalletMode.TRANSFER
                             walletInitialRecipient = target
                             viewModel.selectTab(AppTab.WALLET)
-                        }
+                        },
+                        onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } }
                     )
                 }
 
@@ -380,11 +459,12 @@ fun JnConnectRoot(
                     pendingPaystackRef = state.pendingPaystackRef,
                     onClearPendingPaystackRef = { viewModel.clearPendingPaystackRef() },
                     onOpenPinSettings = {
-                        settingsSection = SettingsSection.WALLET_PIN
+                        settingsSection = SettingsSection.SECURITY
                         viewModel.selectTab(AppTab.SETTINGS)
                     },
                     onVerifyPaystackDeposit = { ref -> viewModel.verifyPaystackDeposit(ref) },
-                    onInitializePaystackDeposit = { amt, key, channels -> viewModel.initializePaystackDeposit(amt, key, channels) }
+                    onInitializePaystackDeposit = { amt, key, channels -> viewModel.initializePaystackDeposit(amt, key, channels) },
+                    onVerifyBiometric = { act, title, sub -> viewModel.verifyAndroidBiometric(act, title, sub) }
                 )
 
                 AppTab.MESSAGES -> MessagesScreen(
@@ -394,6 +474,10 @@ fun JnConnectRoot(
                     blockedUids = blockedUids,
                     selectedTarget = state.selectedChatTarget,
                     repository = viewModel.repository,
+                    chatSocket = viewModel.chatSocket,
+                    chatStickers = state.chatStickers,
+                    chatGifs = state.chatGifs,
+                    onRefreshChatAssets = { viewModel.refreshChatAssets() },
                     onSelectTarget = { target ->
                         if (target == null) viewModel.clearChatTarget() else viewModel.openChatWith(target)
                     },
@@ -401,6 +485,22 @@ fun JnConnectRoot(
                         walletInitialMode = WalletMode.TRANSFER
                         walletInitialRecipient = target
                         viewModel.selectTab(AppTab.WALLET)
+                    },
+                    onStartCall = { target, mode ->
+                        if (activeCall == null && target.uid != profile.uid) {
+                            val convId = listOf(profile.uid, target.uid).sorted().joinToString("_")
+                            activeCall = ActiveCallSession(
+                                callId = Validation.newIdempotencyKey("call"),
+                                peerUid = target.uid,
+                                peerName = target.displayName,
+                                peerHandle = target.handle,
+                                peerAvatar = target.avatarUrl,
+                                mode = if (mode == "video") "video" else "audio",
+                                direction = "outgoing",
+                                conversationId = convId,
+                                acceptedInitially = false
+                            )
+                        }
                     }
                 )
 
@@ -458,7 +558,10 @@ fun JnConnectRoot(
                         openProfileEditor = true
                         viewModel.openProfile(profile)
                     },
-                    onSignOut = { viewModel.signOut() }
+                    onSignOut = { viewModel.signOut() },
+                    onEnrollBiometric = { act, pin -> viewModel.enrollAndroidBiometric(act, pin) },
+                    onVerifyBiometric = { act, title, sub -> viewModel.verifyAndroidBiometric(act, title, sub) },
+                    onRemoveBiometric = { viewModel.removeAndroidBiometric() }
                 )
             }
         }
@@ -501,7 +604,13 @@ fun JnConnectRoot(
                     walletInitialRecipient = null
                     viewModel.selectTab(AppTab.WALLET)
                 }
-                NavTabItem("Chat", Icons.Default.ChatBubble, state.activeTab == AppTab.MESSAGES, isReels) {
+                NavTabItem(
+                    label = "Chat",
+                    icon = Icons.Default.ChatBubble,
+                    selected = state.activeTab == AppTab.MESSAGES,
+                    darkTheme = isReels,
+                    badgeCount = unreadMessagesCount.toInt()
+                ) {
                     viewModel.selectTab(AppTab.MESSAGES)
                 }
             }
@@ -576,6 +685,142 @@ fun JnConnectRoot(
             }
         )
     }
+
+    // Global Incoming Call Banner
+    val ringEvt = incomingCall
+    if (ringEvt != null && activeCall == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Surface(
+                color = Color(0xFF0F172A),
+                shape = RoundedCornerShape(20.dp),
+                shadowElevation = 10.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        UserAvatar(
+                            avatarUrl = ringEvt.fromAvatar,
+                            name = ringEvt.fromName.ifBlank { "JN Member" },
+                            size = 44.dp
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = ringEvt.fromName.ifBlank { "JN Member" },
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = if (ringEvt.mode == "video") "Incoming video call..." else "Incoming voice call...",
+                                color = Color(0xFF6EE7B7),
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Surface(
+                            color = Color(0xFFE11D48),
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clickable {
+                                    viewModel.chatSocket.sendCallSignal(
+                                        mapOf(
+                                            "type" to "call-decline",
+                                            "targetUid" to ringEvt.fromUid,
+                                            "callId" to ringEvt.callId
+                                        )
+                                    )
+                                    incomingCall = null
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.CallEnd, contentDescription = "Decline", tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        Surface(
+                            color = Emerald600,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clickable {
+                                    val peerProfile = state.profiles.firstOrNull { it.uid == ringEvt.fromUid }
+                                    val convId = ringEvt.conversationId.ifBlank {
+                                        listOf(profile.uid, ringEvt.fromUid).sorted().joinToString("_")
+                                    }
+                                    activeCall = ActiveCallSession(
+                                        callId = ringEvt.callId,
+                                        peerUid = ringEvt.fromUid,
+                                        peerName = ringEvt.fromName.ifBlank { peerProfile?.displayName ?: "JN Member" },
+                                        peerHandle = ringEvt.fromHandle.ifBlank { peerProfile?.handle ?: "member" },
+                                        peerAvatar = ringEvt.fromAvatar.ifBlank { peerProfile?.avatarUrl ?: "" },
+                                        mode = if (ringEvt.mode == "video") "video" else "audio",
+                                        direction = "incoming",
+                                        conversationId = convId,
+                                        acceptedInitially = true
+                                    )
+                                    incomingCall = null
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (ringEvt.mode == "video") Icons.Default.Videocam else Icons.Default.Call,
+                                    contentDescription = "Answer",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active 1:1 Call Dialog
+    val currentCall = activeCall
+    if (currentCall != null) {
+        CallOverlayDialog(
+            session = currentCall,
+            currentUser = profile,
+            chatSocket = viewModel.chatSocket,
+            onCallFinished = { callId, mode, connectedSec ->
+                val finishedSession = activeCall
+                activeCall = null
+                if (finishedSession != null && finishedSession.direction == "outgoing" && loggedCallIds.add(callId)) {
+                    val targetProfile = state.profiles.firstOrNull { it.uid == finishedSession.peerUid }
+                        ?: PublicProfile(
+                            uid = finishedSession.peerUid,
+                            displayName = finishedSession.peerName,
+                            handle = finishedSession.peerHandle,
+                            avatarUrl = finishedSession.peerAvatar
+                        )
+                    val durLabel = if (connectedSec > 0) {
+                        val m = connectedSec / 60
+                        val s = connectedSec % 60
+                        val timeStr = if (m > 0) "${m}m ${s}s" else "${s}s"
+                        if (mode == "video") "Video call · $timeStr" else "Voice call · $timeStr"
+                    } else {
+                        if (mode == "video") "Missed video call" else "Missed voice call"
+                    }
+                    scope.launch {
+                        runCatching { viewModel.logCallSummary(targetProfile, durLabel) }
+                    }
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -584,6 +829,7 @@ private fun NavTabItem(
     icon: ImageVector,
     selected: Boolean,
     darkTheme: Boolean,
+    badgeCount: Int = 0,
     onClick: () -> Unit
 ) {
     val color = when {
@@ -598,7 +844,25 @@ private fun NavTabItem(
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(21.dp))
+        Box {
+            Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(21.dp))
+            if (badgeCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .background(Emerald600, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (badgeCount > 9) "9+" else badgeCount.toString(),
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
         Text(label, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = color)
     }
 }

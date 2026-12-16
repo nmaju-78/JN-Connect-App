@@ -3,15 +3,18 @@ package com.jnconnect.app
 import android.app.Activity
 import android.content.Context
 import android.net.Uri
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.FirebaseException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthProvider
+import com.jnconnect.app.data.ChatSocketManager
 import com.jnconnect.app.data.JnRepository
 import com.jnconnect.app.model.AppTab
 import com.jnconnect.app.model.BlockedUser
+import com.jnconnect.app.model.ChatMediaItem
 import com.jnconnect.app.model.Conversation
 import com.jnconnect.app.model.LiveStream
 import com.jnconnect.app.model.MusicCatalogTrack
@@ -29,6 +32,7 @@ import com.jnconnect.app.model.UserSettings
 import com.jnconnect.app.model.Wallet
 import com.jnconnect.app.model.WalletTransaction
 import com.jnconnect.app.util.Validation
+import com.jnconnect.app.util.WalletBiometricHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +40,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 data class JnUiState(
     val authReady: Boolean = false,
@@ -59,6 +64,8 @@ data class JnUiState(
     val blockedUsers: List<BlockedUser> = emptyList(),
     val providerStatus: ProviderStatus = ProviderStatus(),
     val musicCatalog: List<MusicCatalogTrack> = emptyList(),
+    val chatStickers: List<ChatMediaItem> = emptyList(),
+    val chatGifs: List<ChatMediaItem> = emptyList(),
     val rememberedAccounts: List<RememberedAccount> = emptyList(),
     val activeTab: AppTab = AppTab.FEED,
     val viewedProfile: PublicProfile? = null,
@@ -80,6 +87,7 @@ class JnViewModel(
     val repository: JnRepository = JnRepository()
 ) : ViewModel() {
 
+    val chatSocket: ChatSocketManager = ChatSocketManager()
     private val _state = MutableStateFlow(JnUiState())
     val state: StateFlow<JnUiState> = _state.asStateFlow()
 
@@ -91,7 +99,16 @@ class JnViewModel(
         viewModelScope.launch {
             val ps = repository.getProviderStatus()
             val catalog = repository.fetchMusicCatalog()
-            _state.update { it.copy(providerStatus = ps, musicCatalog = catalog) }
+            val stickers = repository.fetchChatStickers()
+            val gifs = repository.fetchChatGifs()
+            _state.update {
+                it.copy(
+                    providerStatus = ps,
+                    musicCatalog = catalog,
+                    chatStickers = stickers,
+                    chatGifs = gifs
+                )
+            }
         }
         viewModelScope.launch {
             repository.observeAuthUser().collect { user ->
@@ -99,6 +116,7 @@ class JnViewModel(
                 userJobs = emptyList()
 
                 if (user == null) {
+                    chatSocket.disconnect()
                     _state.update {
                         it.copy(
                             authReady = true,
@@ -138,6 +156,9 @@ class JnViewModel(
                     }
                     cooldownJob?.cancel()
                     phoneResendToken = null
+                    chatSocket.connect(user.uid) {
+                        runCatching { user.getIdToken(false).await().token }.getOrNull()
+                    }
                     attachUserStreams(user.uid)
                 }
             }
@@ -277,6 +298,67 @@ class JnViewModel(
                 _state.update { it.copy(musicCatalog = tracks) }
             }
         }
+    }
+
+    fun refreshChatAssets() {
+        viewModelScope.launch {
+            val stickers = repository.fetchChatStickers()
+            val gifs = repository.fetchChatGifs()
+            _state.update {
+                it.copy(
+                    chatStickers = if (stickers.isNotEmpty()) stickers else it.chatStickers,
+                    chatGifs = if (gifs.isNotEmpty()) gifs else it.chatGifs
+                )
+            }
+        }
+    }
+
+    suspend fun enrollAndroidBiometric(activity: FragmentActivity, pin: String? = null): String {
+        val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
+        val enrolled = WalletBiometricHelper.enrollWithBiometricPrompt(activity, me.uid)
+        val saved = repository.enrollAndroidBiometric(
+            credentialId = enrolled.credentialId,
+            publicKeyBase64 = enrolled.publicKeySpkiBase64,
+            biometricLabel = "Android Fingerprint / Face Unlock",
+            pin = pin?.takeIf { it.isNotBlank() }
+        )
+        return "Enabled ${saved.biometricLabel} for Naira Wallet."
+    }
+
+    suspend fun verifyAndroidBiometric(
+        activity: FragmentActivity,
+        title: String = "Unlock JN Naira Wallet",
+        subtitle: String = "Confirm with Fingerprint or Face Unlock"
+    ): String {
+        val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
+        val settings = _state.value.settings ?: throw IllegalStateException("Settings not loaded.")
+        if (settings.biometricCredentialId.isBlank() || settings.biometricType != "android_ecdsa") {
+            throw IllegalStateException("Android Fingerprint / Face Unlock is not enrolled on this device yet. Enable it in Security Settings.")
+        }
+        val challenge = repository.requestBiometricChallenge()
+        val sigB64 = WalletBiometricHelper.signChallengeWithBiometricPrompt(
+            activity = activity,
+            uid = me.uid,
+            credentialId = settings.biometricCredentialId,
+            challenge = challenge,
+            title = title,
+            subtitle = subtitle
+        )
+        return repository.verifyAndroidBiometricSignature(settings.biometricCredentialId, sigB64)
+    }
+
+    suspend fun removeAndroidBiometric() {
+        repository.removeAndroidBiometric()
+    }
+
+    suspend fun logCallSummary(target: PublicProfile, summaryText: String) {
+        val me = _state.value.profile ?: return
+        repository.sendDirectMessage(
+            me = me,
+            target = target,
+            textRaw = summaryText,
+            messageType = "call"
+        )
     }
 
     fun refreshRememberedAccounts(context: Context) {
@@ -637,9 +719,24 @@ class JnViewModel(
         return repository.verifyPaystackDeposit(uid, wallet, reference)
     }
 
-    suspend fun startLiveStream(title: String, topic: String): String {
+    suspend fun startLiveStream(
+        title: String,
+        topic: String,
+        layoutMode: String = "solo",
+        broadcastSource: String = "camera",
+        gameTitle: String = ""
+    ): String {
         val me = _state.value.profile ?: throw IllegalStateException("Profile not ready.")
-        return repository.startLiveStream(me, title, topic)
+        return repository.startLiveStream(me, title, topic, layoutMode, broadcastSource, gameTitle)
+    }
+
+    suspend fun updateLiveLayout(
+        streamId: String,
+        layoutMode: String,
+        broadcastSource: String,
+        gameTitle: String
+    ) {
+        repository.updateLiveLayout(streamId, layoutMode, broadcastSource, gameTitle)
     }
 
     suspend fun endLiveStream(streamId: String) {
@@ -704,6 +801,11 @@ class JnViewModel(
         val me = _state.value.profile ?: return
         _state.update { it.copy(viewedStoryIds = it.viewedStoryIds + storyId) }
         repository.markStoryViewed(storyId, me, reaction)
+    }
+
+    override fun onCleared() {
+        chatSocket.close()
+        super.onCleared()
     }
 }
 

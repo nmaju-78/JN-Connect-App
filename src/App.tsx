@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Clapperboard,
   Flag,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { Avatar } from './components/Avatar';
+import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
 import { CommentsSheet } from './components/CommentsSheet';
 import { ComposeModal } from './components/ComposeModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -30,6 +31,7 @@ import { SettingsView } from './components/SettingsView';
 import { WalletView, type WalletActionMode } from './components/WalletView';
 import { FIRESTORE_QUOTA_UPGRADE_URL } from './firebase';
 import { useAuthAndProfile } from './hooks/useAuthAndProfile';
+import { useChatRealtime, type ChatCallEvent, type ChatCallMode } from './hooks/useChatRealtime';
 import { useSocialData } from './hooks/useSocialData';
 import type { AppTab, MediaType, Page, PublicProfile } from './types';
 
@@ -68,6 +70,9 @@ function JnConnectShell() {
     setOrChangeWalletPin,
     recoverWalletPin,
     changeAccountPassword,
+    enrollWalletBiometric,
+    verifyWalletBiometric,
+    removeWalletBiometric,
   } = useAuthAndProfile();
 
   const {
@@ -96,6 +101,10 @@ function JnConnectShell() {
     unblockUser,
     submitSupportTicket,
     sendDirectMessage,
+    markConversationRead,
+    toggleMessageReaction,
+    editDirectMessage,
+    unsendDirectMessage,
     lookupPaymentRecipient,
     initializePaystackDeposit,
     verifyPaystackDeposit,
@@ -107,6 +116,7 @@ function JnConnectShell() {
     executeWalletTransaction,
     verifyWalletPin,
     startLiveStream,
+    updateLiveLayout,
     endLiveStream,
     joinLiveViewer,
     leaveLiveViewer,
@@ -122,6 +132,29 @@ function JnConnectShell() {
     markStoryViewed,
     getStoryViewers,
   } = useSocialData(user?.uid, profile, wallet, settings);
+
+  const {
+    onlineUids,
+    typingByConv,
+    liveReadByConv,
+    sendTyping: sendChatTyping,
+    sendReadPing: sendChatReadPing,
+    sendCallSignal,
+    subscribeCallEvents,
+  } = useChatRealtime(user?.uid || null);
+
+  const unreadMessagesCount = conversations.reduce((sum, conv) => {
+    if (!profile) return sum;
+    const isA = conv.participantA === profile.uid;
+    const explicit = isA ? Number(conv.unreadCountA || 0) : Number(conv.unreadCountB || 0);
+    if (explicit > 0) return sum + explicit;
+    if (conv.lastSenderUid !== profile.uid) {
+      const readMs = (isA ? conv.lastReadAtA?.toMillis?.() : conv.lastReadAtB?.toMillis?.()) ?? 0;
+      const updatedMs = conv.updatedAt?.toMillis?.() ?? 0;
+      if (updatedMs > 0 && readMs === 0) return sum + 1;
+    }
+    return sum;
+  }, 0);
 
   const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
 
@@ -145,6 +178,73 @@ function JnConnectShell() {
   } | null>(null);
   const [returnPaystackRef, setReturnPaystackRef] = useState<string | null>(null);
   const [autoPrepareZip, setAutoPrepareZip] = useState(false);
+  const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [incomingCall, setIncomingCall] = useState<ActiveCallSession | null>(null);
+  const activeCallRef = useRef<ActiveCallSession | null>(null);
+  const incomingCallRef = useRef<ActiveCallSession | null>(null);
+  const loggedCallIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+  }, [activeCall]);
+
+  useEffect(() => {
+    incomingCallRef.current = incomingCall;
+  }, [incomingCall]);
+
+  useEffect(() => {
+    const unsub = subscribeCallEvents((ev: ChatCallEvent) => {
+      if (!profile) return;
+      const fromUid = ev.fromUid;
+      const callId = ev.callId;
+      if (!fromUid || !callId) return;
+      if (ev.type === 'call-invite') {
+        if (fromUid === profile.uid) return;
+        if (activeCallRef.current || incomingCallRef.current) {
+          sendCallSignal({
+            type: 'call-busy',
+            targetUid: fromUid,
+            callId,
+          });
+          return;
+        }
+        const knownPeer = profiles.find((p) => p.uid === fromUid);
+        const peerProfile: PublicProfile = knownPeer || {
+          uid: fromUid,
+          handle: ev.callerHandle || 'member',
+          displayName: ev.callerName || 'JN Member',
+          bio: '',
+          work: '',
+          school: '',
+          relationshipStatus: '',
+          avatarUrl: ev.callerAvatar || '',
+          coverUrl: '',
+          location: '',
+          privacyBio: 'public',
+          privacyWork: 'public',
+          privacySchool: 'public',
+          privacyRelationship: 'followers',
+          privacyLocation: 'public',
+          isPublic: true,
+          followersCount: 0,
+          followingCount: 0,
+          postsCount: 0,
+          createdAt: profile.createdAt,
+          updatedAt: profile.updatedAt,
+        };
+        setIncomingCall({
+          callId,
+          peer: peerProfile,
+          mode: ev.callMode === 'video' ? 'video' : 'audio',
+          direction: 'incoming',
+          status: 'ringing',
+        });
+      } else if (ev.type === 'call-end' || ev.type === 'call-decline') {
+        setIncomingCall((curr) => (curr && curr.callId === callId ? null : curr));
+      }
+    });
+    return unsub;
+  }, [subscribeCallEvents, profile, profiles, sendCallSignal]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -258,6 +358,77 @@ function JnConnectShell() {
     setActiveTab('settings');
   };
 
+  const handleStartCall = (target: PublicProfile, mode: ChatCallMode) => {
+    if (!profile || activeCall || target.uid === profile.uid) return;
+    const callId = `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const sent = sendCallSignal({
+      type: 'call-invite',
+      targetUid: target.uid,
+      callId,
+      mode,
+      callerName: profile.displayName,
+      callerHandle: profile.handle,
+      callerAvatar: profile.avatarUrl && !profile.avatarUrl.startsWith('data:') ? profile.avatarUrl : '',
+    });
+    if (!sent) return;
+    setActiveCall({
+      callId,
+      peer: target,
+      mode,
+      direction: 'outgoing',
+      status: 'ringing',
+    });
+  };
+
+  const handleAcceptIncomingCall = () => {
+    if (!incomingCall) return;
+    sendCallSignal({
+      type: 'call-accept',
+      targetUid: incomingCall.peer.uid,
+      callId: incomingCall.callId,
+    });
+    setActiveCall({
+      ...incomingCall,
+      status: 'connected',
+    });
+    setIncomingCall(null);
+  };
+
+  const handleDeclineIncomingCall = () => {
+    if (!incomingCall) return;
+    sendCallSignal({
+      type: 'call-decline',
+      targetUid: incomingCall.peer.uid,
+      callId: incomingCall.callId,
+    });
+    setIncomingCall(null);
+  };
+
+  const handleEndActiveCall = (
+    outcome: 'completed' | 'missed' | 'declined' | 'unavailable',
+    durationSec: number
+  ) => {
+    const ended = activeCallRef.current;
+    setActiveCall(null);
+    if (!ended || loggedCallIdsRef.current.has(ended.callId)) return;
+    loggedCallIdsRef.current.add(ended.callId);
+    if (ended.direction === 'outgoing') {
+      const m = Math.floor(Math.max(0, durationSec) / 60);
+      const s = Math.max(0, durationSec) % 60;
+      const durationStr = `${m}:${s.toString().padStart(2, '0')}`;
+      const callLabel = ended.mode === 'video' ? 'Video call' : 'Voice call';
+      const summary =
+        outcome === 'completed'
+          ? `${callLabel} · ${durationStr}`
+          : outcome === 'declined'
+          ? `Declined ${callLabel.toLowerCase()}`
+          : outcome === 'unavailable'
+          ? `Unanswered ${callLabel.toLowerCase()} (offline)`
+          : `Missed ${callLabel.toLowerCase()}`;
+      void sendDirectMessage(ended.peer, summary, 'call', 0).catch(() => undefined);
+    }
+  };
+
   const switchMainTab = (tabId: AppTab) => {
     if (tabId === 'profile') {
       setViewedProfile(null);
@@ -336,6 +507,7 @@ function JnConnectShell() {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             const showLiveDot = tab.id === 'live' && activeLiveCount > 0;
+            const showUnreadBadge = tab.id === 'messages' && unreadMessagesCount > 0;
             return (
               <button
                 key={tab.id}
@@ -355,6 +527,11 @@ function JnConnectShell() {
                     aria-hidden="true"
                     className="absolute top-3 right-[calc(50%-14px)] w-2 h-2 rounded-full bg-rose-600 ring-2 ring-white"
                   />
+                )}
+                {showUnreadBadge && (
+                  <span className="absolute top-2.5 right-[calc(50%-20px)] min-w-[16px] h-4 px-1 rounded-full bg-emerald-600 text-white text-[9px] font-bold flex items-center justify-center ring-2 ring-white">
+                    {unreadMessagesCount > 9 ? '9+' : unreadMessagesCount}
+                  </span>
                 )}
               </button>
             );
@@ -550,6 +727,15 @@ function JnConnectShell() {
                         {activeLiveCount} Live
                       </span>
                     )}
+                    {item.id === 'messages' && unreadMessagesCount > 0 && (
+                      <span
+                        className={`text-[11px] font-mono-num px-2 py-0.5 rounded-md font-bold ${
+                          active ? 'bg-white/20 text-white' : 'bg-emerald-600 text-white'
+                        }`}
+                      >
+                        {unreadMessagesCount > 99 ? '99+' : unreadMessagesCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -646,6 +832,7 @@ function JnConnectShell() {
               liveStreams={liveStreams}
               followingIds={followingIds}
               onStartLive={startLiveStream}
+              onUpdateLiveLayout={updateLiveLayout}
               onEndLive={endLiveStream}
               onJoinViewer={joinLiveViewer}
               onLeaveViewer={leaveLiveViewer}
@@ -708,6 +895,7 @@ function JnConnectShell() {
               onGetBankReceiveAccount={getBankReceiveAccount}
               onCheckBankReceiveDeposits={checkBankReceiveDeposits}
               onExecuteTransaction={executeWalletTransaction}
+              onVerifyBiometric={verifyWalletBiometric}
             />
           )}
 
@@ -717,9 +905,19 @@ function JnConnectShell() {
               profiles={profiles}
               conversations={conversations}
               selectedTarget={chatTarget}
+              onlineUids={onlineUids}
+              typingByConv={typingByConv}
+              liveReadByConv={liveReadByConv}
               onSelectTarget={setChatTarget}
-              onSendMessage={(target, text) => sendDirectMessage(target, text, 'text', 0)}
+              onSendMessage={sendDirectMessage}
+              onMarkConversationRead={markConversationRead}
+              onToggleReaction={toggleMessageReaction}
+              onEditMessage={editDirectMessage}
+              onUnsendMessage={unsendDirectMessage}
+              onSendTyping={sendChatTyping}
+              onSendReadPing={sendChatReadPing}
               onSendPaymentInChat={openSendMoneyTo}
+              onStartCall={handleStartCall}
             />
           )}
 
@@ -788,6 +986,9 @@ function JnConnectShell() {
               onRecoverPin={recoverWalletPin}
               onSendPasswordReset={sendPasswordReset}
               onChangePassword={changeAccountPassword}
+              onEnrollBiometric={enrollWalletBiometric}
+              onRemoveBiometric={removeWalletBiometric}
+              onVerifyBiometric={verifyWalletBiometric}
               onUnblockUser={unblockUser}
               onSubmitSupport={submitSupportTicket}
               onSignOut={logout}
@@ -943,11 +1144,18 @@ function JnConnectShell() {
           <button
             type="button"
             onClick={() => switchMainTab('messages')}
-            className={`min-h-[46px] flex flex-col items-center justify-center cursor-pointer ${
+            className={`relative min-h-[46px] flex flex-col items-center justify-center cursor-pointer ${
               activeTab === 'messages' ? 'text-emerald-600' : ''
             }`}
           >
-            <MessageSquare className="w-5 h-5" />
+            <div className="relative">
+              <MessageSquare className="w-5 h-5" />
+              {unreadMessagesCount > 0 && (
+                <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-emerald-600 text-white text-[9px] font-bold flex items-center justify-center">
+                  {unreadMessagesCount > 9 ? '9+' : unreadMessagesCount}
+                </span>
+              )}
+            </div>
             <span className="text-[10px] font-semibold mt-0.5">Chat</span>
           </button>
         </div>
@@ -975,6 +1183,22 @@ function JnConnectShell() {
           postAuthorName={commentsTarget.authorName}
           onClose={() => setCommentsTarget(null)}
           onAddComment={addComment}
+        />
+      )}
+
+      {(activeCall || incomingCall) && (
+        <CallOverlay
+          currentUser={profile}
+          call={activeCall}
+          incomingCall={incomingCall}
+          onAcceptIncoming={handleAcceptIncomingCall}
+          onDeclineIncoming={handleDeclineIncomingCall}
+          onUpdateStatus={(status) =>
+            setActiveCall((curr) => (curr ? { ...curr, status } : curr))
+          }
+          onEndCall={handleEndActiveCall}
+          sendCallSignal={sendCallSignal}
+          subscribeCallEvents={subscribeCallEvents}
         />
       )}
     </div>

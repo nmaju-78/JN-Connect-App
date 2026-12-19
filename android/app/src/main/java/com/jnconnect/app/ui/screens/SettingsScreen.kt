@@ -1,7 +1,11 @@
 package com.jnconnect.app.ui.screens
 
+import android.Manifest
 import android.app.Activity
+import android.os.Build
 import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -74,6 +78,7 @@ import com.jnconnect.app.model.BlockedUser
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.model.UserAccount
 import com.jnconnect.app.model.UserSettings
+import com.jnconnect.app.util.NotificationHelper
 import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnPrimaryButton
 import com.jnconnect.app.ui.components.UserAvatar
@@ -453,18 +458,144 @@ fun SettingsScreen(
 
                 SettingsSection.NOTIFICATIONS -> {
                     item {
-                        JnCard {
-                            ToggleSettingRow("Post Likes", settings.notifyLikes) { v ->
-                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyLikes" to v)); statusMsg = "Saved." }
+                        var bgEnabled by remember {
+                            mutableStateOf(
+                                NotificationHelper.isBackgroundEnabled(context) &&
+                                    NotificationHelper.hasNotificationPermission(context)
+                            )
+                        }
+                        var pushBusy by remember { mutableStateOf(false) }
+
+                        val notifPermLauncher = rememberLauncherForActivityResult(
+                            contract = ActivityResultContracts.RequestPermission()
+                        ) { granted ->
+                            if (granted) {
+                                scope.launch {
+                                    pushBusy = true
+                                    errorMsg = null
+                                    statusMsg = null
+                                    runCatching { repository.registerAndroidPush(context, settings) }
+                                        .onSuccess {
+                                            bgEnabled = true
+                                            statusMsg = "Background notifications enabled! You will get alerts even when the app is closed."
+                                        }
+                                        .onFailure { err ->
+                                            errorMsg = err.message ?: "Could not enable background notifications."
+                                        }
+                                    pushBusy = false
+                                }
+                            } else {
+                                bgEnabled = false
+                                errorMsg = "Notification permission denied. Enable it in Android App Settings to receive background alerts."
                             }
-                            ToggleSettingRow("Comments & Replies", settings.notifyComments) { v ->
-                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyComments" to v)); statusMsg = "Saved." }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            JnCard {
+                                Text(
+                                    "Background Alerts (When App Is Closed)",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    color = Slate900
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    "Receive alerts for messages, calls, wallet transfers, likes, and comments even when you are not using JN CONNECT.",
+                                    fontSize = 12.sp,
+                                    color = Slate500
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                ToggleSettingRow("Enable Background Alerts", bgEnabled) { checked ->
+                                    if (checked) {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                            !NotificationHelper.hasNotificationPermission(context)
+                                        ) {
+                                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        } else {
+                                            scope.launch {
+                                                pushBusy = true
+                                                errorMsg = null
+                                                statusMsg = null
+                                                runCatching { repository.registerAndroidPush(context, settings) }
+                                                    .onSuccess {
+                                                        bgEnabled = true
+                                                        statusMsg = "Background notifications enabled!"
+                                                    }
+                                                    .onFailure { err ->
+                                                        errorMsg = err.message ?: "Could not enable background notifications."
+                                                    }
+                                                pushBusy = false
+                                            }
+                                        }
+                                    } else {
+                                        scope.launch {
+                                            pushBusy = true
+                                            repository.unregisterAndroidPush(context)
+                                            bgEnabled = false
+                                            statusMsg = "Background notifications turned off on this device."
+                                            pushBusy = false
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            pushBusy = true
+                                            errorMsg = null
+                                            statusMsg = null
+                                            runCatching {
+                                                if (!bgEnabled) {
+                                                    repository.registerAndroidPush(context, settings)
+                                                    bgEnabled = true
+                                                }
+                                                repository.sendTestPush()
+                                                NotificationHelper.enqueueImmediateCheck(context)
+                                            }.onSuccess {
+                                                statusMsg = "Test alert queued! Check your notification tray in a moment."
+                                            }.onFailure { err ->
+                                                errorMsg = err.message ?: "Could not send test alert."
+                                            }
+                                            pushBusy = false
+                                        }
+                                    },
+                                    enabled = !pushBusy,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (pushBusy) "Working..." else "Send Test Notification")
+                                }
                             }
-                            ToggleSettingRow("Private Messages", settings.notifyMessages) { v ->
-                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyMessages" to v)); statusMsg = "Saved." }
-                            }
-                            ToggleSettingRow("Wallet & Bill Receipts", settings.notifyPayments) { v ->
-                                scope.launch { repository.saveSettings(profile.uid, mapOf("notifyPayments" to v)); statusMsg = "Saved." }
+
+                            JnCard {
+                                ToggleSettingRow("Post Likes", settings.notifyLikes) { v ->
+                                    scope.launch {
+                                        repository.saveSettings(profile.uid, mapOf("notifyLikes" to v))
+                                        repository.syncPushPreferences(v, settings.notifyComments, settings.notifyMessages, settings.notifyPayments)
+                                        statusMsg = "Saved."
+                                    }
+                                }
+                                ToggleSettingRow("Comments & Replies", settings.notifyComments) { v ->
+                                    scope.launch {
+                                        repository.saveSettings(profile.uid, mapOf("notifyComments" to v))
+                                        repository.syncPushPreferences(settings.notifyLikes, v, settings.notifyMessages, settings.notifyPayments)
+                                        statusMsg = "Saved."
+                                    }
+                                }
+                                ToggleSettingRow("Private Messages", settings.notifyMessages) { v ->
+                                    scope.launch {
+                                        repository.saveSettings(profile.uid, mapOf("notifyMessages" to v))
+                                        repository.syncPushPreferences(settings.notifyLikes, settings.notifyComments, v, settings.notifyPayments)
+                                        statusMsg = "Saved."
+                                    }
+                                }
+                                ToggleSettingRow("Wallet & Bill Receipts", settings.notifyPayments) { v ->
+                                    scope.launch {
+                                        repository.saveSettings(profile.uid, mapOf("notifyPayments" to v))
+                                        repository.syncPushPreferences(settings.notifyLikes, settings.notifyComments, settings.notifyMessages, v)
+                                        statusMsg = "Saved."
+                                    }
+                                }
                             }
                         }
                     }

@@ -6,6 +6,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { promisify } from 'util';
 import { WebSocketServer, type WebSocket } from 'ws';
+import * as webPush from 'web-push';
 import zlib from 'zlib';
 import {
   CABLE_PACKAGES,
@@ -2180,7 +2181,13 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  const port = Number(process.env.PORT) || 3000;
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+  const port =
+    process.env.NODE_ENV !== 'production' && envPort && nginxPort && envPort === nginxPort
+      ? defaultAppPort
+      : envPort || defaultAppPort;
   const httpServer = http.createServer(app);
   httpServer.requestTimeout = 300000;
   httpServer.headersTimeout = 65000;
@@ -4911,6 +4918,509 @@ async function startServer() {
     void handleExportProjectZip(req, res);
   });
 
+  // =========================================================================
+  // Background Push Notifications (Web Push RFC 8291/8292 + Android Inbox)
+  // =========================================================================
+  const envVapidPublic = (process.env.VAPID_PUBLIC_KEY || '').trim();
+  const envVapidPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  const envVapidSubject = (process.env.VAPID_SUBJECT || 'mailto:nmaju78@gmail.com').trim();
+  const vapidPersistent = Boolean(envVapidPublic && envVapidPrivate);
+  const vapidKeys = vapidPersistent
+    ? { publicKey: envVapidPublic, privateKey: envVapidPrivate }
+    : webPush.generateVAPIDKeys();
+  const vapidSubject = /^(mailto:|https:\/\/)/i.test(envVapidSubject)
+    ? envVapidSubject
+    : 'mailto:nmaju78@gmail.com';
+  webPush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
+
+  type PushAlertType = 'message' | 'call' | 'payment' | 'like' | 'comment' | 'live' | 'system';
+
+  interface StoredWebPushSub {
+    id: string;
+    uid: string;
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    platform: 'web' | 'android_pwa' | 'ios_pwa';
+    prefs: {
+      notifyLikes: boolean;
+      notifyComments: boolean;
+      notifyMessages: boolean;
+      notifyPayments: boolean;
+    };
+    updatedAtMs: number;
+  }
+
+  interface PendingAndroidAlert {
+    id: string;
+    type: PushAlertType;
+    title: string;
+    body: string;
+    url: string;
+    createdAtMs: number;
+  }
+
+  interface AndroidDeviceTokenRecord {
+    id: string;
+    uid: string;
+    tokenHashHex: string;
+    prefs: {
+      notifyLikes: boolean;
+      notifyComments: boolean;
+      notifyMessages: boolean;
+      notifyPayments: boolean;
+    };
+    updatedAtMs: number;
+  }
+
+  const webPushSubsByUid = new Map<string, Map<string, StoredWebPushSub>>();
+  const pendingAlertsByUid = new Map<string, PendingAndroidAlert[]>();
+  const androidTokensByHash = new Map<string, AndroidDeviceTokenRecord>();
+  const androidTokenHashesByUid = new Map<string, Set<string>>();
+  const pushRateLimits = new Map<string, number[]>();
+
+  function isSafePushEndpoint(rawUrl: string): boolean {
+    if (!rawUrl || rawUrl.length > 1024) return false;
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.')) return false;
+    if (
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.startsWith('[fc') ||
+      host.startsWith('[fd') ||
+      host.startsWith('[fe80')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function sanitizeRelativeAppUrl(raw: unknown): string {
+    if (typeof raw !== 'string') return '/';
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.length > 200) return '/';
+    if (/[\r\n<>"]/.test(trimmed)) return '/';
+    return trimmed;
+  }
+
+  function allowsAlertType(
+    prefs: { notifyLikes: boolean; notifyComments: boolean; notifyMessages: boolean; notifyPayments: boolean },
+    type: PushAlertType
+  ): boolean {
+    switch (type) {
+      case 'like':
+        return prefs.notifyLikes;
+      case 'comment':
+        return prefs.notifyComments;
+      case 'message':
+      case 'call':
+        return prefs.notifyMessages;
+      case 'payment':
+        return prefs.notifyPayments;
+      default:
+        return true;
+    }
+  }
+
+  function checkPushRateLimit(uid: string, maxPerMin = 40): boolean {
+    const now = Date.now();
+    const arr = (pushRateLimits.get(uid) || []).filter((t) => now - t < 60_000);
+    if (arr.length >= maxPerMin) {
+      pushRateLimits.set(uid, arr);
+      return false;
+    }
+    arr.push(now);
+    pushRateLimits.set(uid, arr);
+    return true;
+  }
+
+  function hashPollToken(token: string): string {
+    return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+  }
+
+  function findAndroidTokenRecord(rawToken: string): AndroidDeviceTokenRecord | null {
+    if (!/^jnp_[a-f0-9]{64}$/.test(rawToken)) return null;
+    const candidateHash = hashPollToken(rawToken);
+    const candidateBuf = Buffer.from(candidateHash, 'hex');
+    for (const [storedHash, rec] of androidTokensByHash.entries()) {
+      const storedBuf = Buffer.from(storedHash, 'hex');
+      if (storedBuf.length === candidateBuf.length && crypto.timingSafeEqual(storedBuf, candidateBuf)) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  async function dispatchBackgroundAlert(
+    targetUid: string,
+    alert: { type: PushAlertType; title: string; body: string; url: string; tag?: string }
+  ): Promise<{ webDelivered: number; androidQueued: boolean }> {
+    const safeTitle = String(alert.title || 'JN CONNECT').trim().slice(0, 80) || 'JN CONNECT';
+    const safeBody = String(alert.body || '').trim().slice(0, 200);
+    const safeUrl = sanitizeRelativeAppUrl(alert.url);
+    const safeTag = typeof alert.tag === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(alert.tag)
+      ? alert.tag
+      : `jn-${alert.type}`;
+    const alertId = `nt_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+
+    // Queue for native Android WorkManager background polling (respects user prefs)
+    let androidQueued = false;
+    const tokenHashes = androidTokenHashesByUid.get(targetUid);
+    if (tokenHashes && tokenHashes.size > 0) {
+      let allowForAnyAndroidDevice = false;
+      for (const h of tokenHashes) {
+        const rec = androidTokensByHash.get(h);
+        if (rec && allowsAlertType(rec.prefs, alert.type)) {
+          allowForAnyAndroidDevice = true;
+          break;
+        }
+      }
+      if (allowForAnyAndroidDevice) {
+        const queue = pendingAlertsByUid.get(targetUid) || [];
+        queue.push({
+          id: alertId,
+          type: alert.type,
+          title: safeTitle,
+          body: safeBody,
+          url: safeUrl,
+          createdAtMs: Date.now(),
+        });
+        while (queue.length > 25) queue.shift();
+        pendingAlertsByUid.set(targetUid, queue);
+        androidQueued = true;
+      }
+    }
+
+    // Fan out encrypted Web Push payloads to all registered browser/PWA endpoints
+    let webDelivered = 0;
+    const userSubs = webPushSubsByUid.get(targetUid);
+    if (userSubs && userSubs.size > 0) {
+      const payload = JSON.stringify({
+        id: alertId,
+        type: alert.type,
+        title: safeTitle,
+        body: safeBody,
+        url: safeUrl,
+        tag: safeTag,
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-192x192.png',
+        createdAtMs: Date.now(),
+      });
+      const deliveries = Array.from(userSubs.entries()).map(async ([subId, sub]) => {
+        if (!allowsAlertType(sub.prefs, alert.type)) return;
+        try {
+          await webPush.sendNotification(
+            { endpoint: sub.endpoint, keys: sub.keys },
+            payload,
+            { TTL: alert.type === 'call' ? 60 : 86400, urgency: alert.type === 'call' || alert.type === 'message' || alert.type === 'payment' ? 'high' : 'normal' }
+          );
+          webDelivered += 1;
+        } catch (err: unknown) {
+          const statusCode = (err as { statusCode?: number })?.statusCode;
+          if (statusCode === 404 || statusCode === 410) {
+            userSubs.delete(subId);
+          }
+        }
+      });
+      await Promise.allSettled(deliveries);
+      if (userSubs.size === 0) {
+        webPushSubsByUid.delete(targetUid);
+      }
+    }
+
+    return { webDelivered, androidQueued };
+  }
+
+  // Expose public VAPID key (never private key)
+  app.get('/api/push/public-key', (_req: Request, res: Response) => {
+    res.status(200).json({
+      publicKey: vapidKeys.publicKey,
+      persistent: vapidPersistent,
+    });
+  });
+
+  // Register or refresh a Web Push subscription for the signed-in user
+  app.post('/api/push/subscribe', express.json({ limit: '16kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as {
+      subscription?: { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+      platform?: unknown;
+      prefs?: Partial<{ notifyLikes: unknown; notifyComments: unknown; notifyMessages: unknown; notifyPayments: unknown }>;
+    };
+    const endpoint = typeof body?.subscription?.endpoint === 'string' ? body.subscription.endpoint.trim() : '';
+    const p256dh = typeof body?.subscription?.keys?.p256dh === 'string' ? body.subscription.keys.p256dh.trim() : '';
+    const authKey = typeof body?.subscription?.keys?.auth === 'string' ? body.subscription.keys.auth.trim() : '';
+    if (!isSafePushEndpoint(endpoint) || p256dh.length < 20 || p256dh.length > 256 || authKey.length < 10 || authKey.length > 128) {
+      res.status(400).json({ error: 'Invalid push subscription details.' });
+      return;
+    }
+    const platform: 'web' | 'android_pwa' | 'ios_pwa' =
+      body?.platform === 'android_pwa' || body?.platform === 'ios_pwa' ? body.platform : 'web';
+    const subId = 'wp_' + crypto.createHash('sha256').update(`${authUser.uid}:${endpoint}`, 'utf8').digest('hex').slice(0, 28);
+    const prefs = {
+      notifyLikes: body?.prefs?.notifyLikes !== false,
+      notifyComments: body?.prefs?.notifyComments !== false,
+      notifyMessages: body?.prefs?.notifyMessages !== false,
+      notifyPayments: body?.prefs?.notifyPayments !== false,
+    };
+
+    let userSubs = webPushSubsByUid.get(authUser.uid);
+    if (!userSubs) {
+      userSubs = new Map<string, StoredWebPushSub>();
+      webPushSubsByUid.set(authUser.uid, userSubs);
+    }
+    // Bound max devices per user to prevent unbounded memory growth
+    if (userSubs.size >= 12 && !userSubs.has(subId)) {
+      const oldestKey = userSubs.keys().next().value;
+      if (oldestKey) userSubs.delete(oldestKey);
+    }
+    userSubs.set(subId, {
+      id: subId,
+      uid: authUser.uid,
+      endpoint,
+      keys: { p256dh, auth: authKey },
+      platform,
+      prefs,
+      updatedAtMs: Date.now(),
+    });
+
+    res.status(200).json({ ok: true, id: subId });
+  });
+
+  // Unsubscribe a Web Push endpoint
+  app.delete('/api/push/subscribe', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as { endpoint?: unknown };
+    const endpoint = typeof body?.endpoint === 'string' ? body.endpoint.trim() : '';
+    const userSubs = webPushSubsByUid.get(authUser.uid);
+    if (userSubs) {
+      if (endpoint) {
+        const subId = 'wp_' + crypto.createHash('sha256').update(`${authUser.uid}:${endpoint}`, 'utf8').digest('hex').slice(0, 28);
+        userSubs.delete(subId);
+      } else {
+        userSubs.clear();
+      }
+      if (userSubs.size === 0) webPushSubsByUid.delete(authUser.uid);
+    }
+    res.status(200).json({ ok: true });
+  });
+
+  // Register a native Android device for background WorkManager notification delivery
+  app.post('/api/push/register-android', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as {
+      deviceId?: unknown;
+      prefs?: Partial<{ notifyLikes: unknown; notifyComments: unknown; notifyMessages: unknown; notifyPayments: unknown }>;
+    };
+    const rawDeviceId = typeof body?.deviceId === 'string' ? body.deviceId.trim() : 'default';
+    const deviceId = /^[a-zA-Z0-9_-]{3,64}$/.test(rawDeviceId) ? rawDeviceId : 'default';
+    const prefs = {
+      notifyLikes: body?.prefs?.notifyLikes !== false,
+      notifyComments: body?.prefs?.notifyComments !== false,
+      notifyMessages: body?.prefs?.notifyMessages !== false,
+      notifyPayments: body?.prefs?.notifyPayments !== false,
+    };
+
+    const existingHashes = androidTokenHashesByUid.get(authUser.uid) || new Set<string>();
+    for (const h of Array.from(existingHashes)) {
+      const rec = androidTokensByHash.get(h);
+      if (rec && rec.id === deviceId) {
+        androidTokensByHash.delete(h);
+        existingHashes.delete(h);
+      }
+    }
+    const pollToken = `jnp_${crypto.randomBytes(32).toString('hex')}`;
+    const tokenHashHex = hashPollToken(pollToken);
+    androidTokensByHash.set(tokenHashHex, {
+      id: deviceId,
+      uid: authUser.uid,
+      tokenHashHex,
+      prefs,
+      updatedAtMs: Date.now(),
+    });
+    existingHashes.add(tokenHashHex);
+    while (existingHashes.size > 6) {
+      const oldest = existingHashes.values().next().value;
+      if (oldest) {
+        existingHashes.delete(oldest);
+        androidTokensByHash.delete(oldest);
+      }
+    }
+    androidTokenHashesByUid.set(authUser.uid, existingHashes);
+
+    res.status(200).json({ ok: true, pollToken, deviceId });
+  });
+
+  // Update notification preferences for existing registered Web/Android devices
+  app.post('/api/push/preferences', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as Partial<{ notifyLikes: unknown; notifyComments: unknown; notifyMessages: unknown; notifyPayments: unknown }>;
+    const prefs = {
+      notifyLikes: body?.notifyLikes !== false,
+      notifyComments: body?.notifyComments !== false,
+      notifyMessages: body?.notifyMessages !== false,
+      notifyPayments: body?.notifyPayments !== false,
+    };
+    const userSubs = webPushSubsByUid.get(authUser.uid);
+    if (userSubs) {
+      for (const sub of userSubs.values()) {
+        sub.prefs = prefs;
+        sub.updatedAtMs = Date.now();
+      }
+    }
+    const hashes = androidTokenHashesByUid.get(authUser.uid);
+    if (hashes) {
+      for (const h of hashes) {
+        const rec = androidTokensByHash.get(h);
+        if (rec) {
+          rec.prefs = prefs;
+          rec.updatedAtMs = Date.now();
+        }
+      }
+    }
+    res.status(200).json({ ok: true });
+  });
+
+  // Revoke Android background poll token on sign-out or disabling alerts
+  app.post('/api/push/unregister-android', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const hashes = androidTokenHashesByUid.get(authUser.uid);
+    if (hashes) {
+      for (const h of hashes) {
+        androidTokensByHash.delete(h);
+      }
+      androidTokenHashesByUid.delete(authUser.uid);
+    }
+    res.status(200).json({ ok: true });
+  });
+
+  // Fetch & optionally acknowledge pending alerts for native Android background worker
+  app.get('/api/notifications/pending', async (req: Request, res: Response) => {
+    const header = (req.headers.authorization || '').trim();
+    const bearer = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    let uid: string | null = null;
+    if (bearer.startsWith('jnp_')) {
+      const rec = findAndroidTokenRecord(bearer);
+      uid = rec ? rec.uid : null;
+    } else if (bearer) {
+      const authUser = await verifyFirebaseAuth(header);
+      uid = authUser ? authUser.uid : null;
+    }
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const ackParam = typeof req.query.ack === 'string' ? req.query.ack.trim() : '';
+    let queue = pendingAlertsByUid.get(uid) || [];
+    if (ackParam) {
+      const ackSet = new Set(ackParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 50));
+      queue = queue.filter((a) => !ackSet.has(a.id));
+      pendingAlertsByUid.set(uid, queue);
+    }
+    const alerts = queue.slice(0, 15);
+    res.status(200).json({ ok: true, alerts });
+  });
+
+  // Send a test background notification to the signed-in user's registered devices
+  app.post('/api/push/test', express.json({ limit: '4kb' }), async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!checkPushRateLimit(`test:${authUser.uid}`, 10)) {
+      res.status(429).json({ error: 'Please wait a moment before sending another test alert.' });
+      return;
+    }
+    const result = await dispatchBackgroundAlert(authUser.uid, {
+      type: 'system',
+      title: 'JN CONNECT Notifications Ready',
+      body: 'You will now get alerts for messages, calls, payments, and activity even when the app is closed.',
+      url: '/?tab=settings',
+      tag: 'jn-test',
+    });
+    res.status(200).json({ ok: true, ...result });
+  });
+
+  // Send a validated background notification to another member (messages, payments, likes, comments, live)
+  app.post('/api/push/send', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!checkPushRateLimit(authUser.uid, 40)) {
+      res.status(429).json({ error: 'Notification rate limit exceeded.' });
+      return;
+    }
+    const body = req.body as {
+      targetUid?: unknown;
+      type?: unknown;
+      title?: unknown;
+      body?: unknown;
+      url?: unknown;
+      tag?: unknown;
+    };
+    const targetUid = typeof body?.targetUid === 'string' ? body.targetUid.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid) || targetUid === authUser.uid) {
+      res.status(400).json({ error: 'Invalid target user.' });
+      return;
+    }
+    const allowedTypes = new Set<PushAlertType>(['message', 'call', 'payment', 'like', 'comment', 'live']);
+    const type: PushAlertType =
+      typeof body?.type === 'string' && allowedTypes.has(body.type as PushAlertType)
+        ? (body.type as PushAlertType)
+        : 'message';
+    const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 80) : 'JN CONNECT';
+    const messageBody = typeof body?.body === 'string' ? body.body.trim().slice(0, 200) : '';
+    if (!title || !messageBody) {
+      res.status(400).json({ error: 'Notification title and message are required.' });
+      return;
+    }
+    const result = await dispatchBackgroundAlert(targetUid, {
+      type,
+      title,
+      body: messageBody,
+      url: sanitizeRelativeAppUrl(body?.url),
+      tag: typeof body?.tag === 'string' ? body.tag : undefined,
+    });
+    res.status(200).json({ ok: true, ...result });
+  });
+
   // Return JSON 404 for unmatched /api routes instead of SPA HTML
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -5464,6 +5974,20 @@ async function startServer() {
         const targetSockets = chatOnlineSockets.get(targetUid);
         if (!targetSockets || targetSockets.size === 0) {
           if (type === 'call-invite') {
+            const rawCallerName =
+              typeof msg.callerName === 'string' && msg.callerName.trim()
+                ? msg.callerName.trim()
+                : typeof msg.fromName === 'string' && msg.fromName.trim()
+                ? msg.fromName.trim()
+                : 'Someone';
+            const isVideoCall = msg.callMode === 'video' || msg.mode === 'video';
+            void dispatchBackgroundAlert(targetUid, {
+              type: 'call',
+              title: isVideoCall ? `Incoming Video Call` : `Incoming Voice Call`,
+              body: `${rawCallerName.slice(0, 60)} is calling you on JN CONNECT.`,
+              url: '/?tab=messages',
+              tag: `call-${callId.slice(0, 32)}`,
+            });
             safeWsSend(ws, {
               type: 'call-unavailable',
               callId,

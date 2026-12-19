@@ -16,6 +16,7 @@ class JnConnectApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         com.jnconnect.app.data.ServerConfig.init(this)
+        com.jnconnect.app.util.NotificationHelper.ensureChannels(this)
         if (FirebaseApp.getApps(this).isEmpty()) {
             val options = FirebaseOptions.Builder()
                 .setProjectId(BuildConfig.FIREBASE_PROJECT_ID)

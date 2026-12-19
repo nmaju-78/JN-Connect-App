@@ -33,6 +33,7 @@ import { FIRESTORE_QUOTA_UPGRADE_URL } from './firebase';
 import { useAuthAndProfile } from './hooks/useAuthAndProfile';
 import { useChatRealtime, type ChatCallEvent, type ChatCallMode } from './hooks/useChatRealtime';
 import { useSocialData } from './hooks/useSocialData';
+import { syncWebPushIfSubscribed } from './lib/pushNotifications';
 import type { AppTab, MediaType, Page, PublicProfile } from './types';
 
 function JnConnectShell() {
@@ -247,9 +248,20 @@ function JnConnectShell() {
   }, [subscribeCallEvents, profile, profiles, sendCallSignal]);
 
   useEffect(() => {
+    const validTabs = new Set<AppTab>([
+      'feed',
+      'live',
+      'pages',
+      'reels',
+      'wallet',
+      'messages',
+      'profile',
+      'settings',
+    ]);
     const params = new URLSearchParams(window.location.search);
     const psRef = params.get('reference') || params.get('trxref');
     const wantsExportZip = params.get('export') === 'zip' || params.get('downloadZip') === '1';
+    const tabParam = params.get('tab') as AppTab | null;
     let urlChanged = false;
 
     if (psRef && /^[a-zA-Z0-9_-]{6,100}$/.test(psRef)) {
@@ -265,6 +277,10 @@ function JnConnectShell() {
       params.delete('export');
       params.delete('downloadZip');
       urlChanged = true;
+    } else if (tabParam && validTabs.has(tabParam)) {
+      setActiveTab(tabParam);
+      params.delete('tab');
+      urlChanged = true;
     }
 
     if (urlChanged) {
@@ -273,6 +289,42 @@ function JnConnectShell() {
       window.history.replaceState({}, '', nextUrl);
     }
   }, []);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const validTabs = new Set<AppTab>([
+      'feed',
+      'live',
+      'pages',
+      'reels',
+      'wallet',
+      'messages',
+      'profile',
+      'settings',
+    ]);
+    const onSwMessage = (event: MessageEvent) => {
+      const payload = event.data as { type?: string; url?: string } | null;
+      if (!payload || payload.type !== 'jn-notification-click') return;
+      try {
+        const parsed = new URL(payload.url || '/', window.location.origin);
+        const tabParam = parsed.searchParams.get('tab') as AppTab | null;
+        if (tabParam && validTabs.has(tabParam)) {
+          setActiveTab(tabParam);
+        }
+      } catch {
+        // ignore malformed URL
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !settings) return;
+    void syncWebPushIfSubscribed(user, settings);
+  }, [user?.uid, settings?.uid]);
 
   if (!authReady || (user && profileLoading)) {
     return (

@@ -20,7 +20,7 @@ This folder contains the native Android app for **JN CONNECT**, sharing the **ex
   Open `android/` in Android Studio, connect your Tecno Pop 10 via USB (**Developer options → USB debugging**), and click **Run ▶**, or run `./gradlew assembleDebug` to produce `android/app/build/outputs/apk/debug/app-debug.apk`.
 - **Option B — Phone-Only (GitHub Actions Cloud Build)**:
   If you do not have a computer, upload the unzipped project to a **private** GitHub repository from your Tecno Pop 10 browser. The included workflow `.github/workflows/android-build.yml` runs `./gradlew testDebugUnitTest assembleDebug bundleRelease` in the cloud and gives you downloadable `jn-connect-debug-apk` and `jn-connect-release-aab` artifacts directly in your phone's browser.
-- The app targets API 35 with `minSdk = 24`, uses Android's System Photo Picker, streams large videos in 4 MB chunks, and enforces single-active-video Media3 ExoPlayer playback tuned for 3–4 GB RAM phones.
+- The app compiles against API 37 (targets API 36) with `minSdk = 24`, uses Android's System Photo Picker, streams large videos in 4 MB chunks, and enforces single-active-video Media3 ExoPlayer playback tuned for 3–4 GB RAM phones.
 
 ## 3. Generate Signed Android App Bundle (`.aab`) for Google Play Console
 In Android Studio: **Build → Generate Signed App Bundle / APK → Android App Bundle**, or from terminal inside `android/`:

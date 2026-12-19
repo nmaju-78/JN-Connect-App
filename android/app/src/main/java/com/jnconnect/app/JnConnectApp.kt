@@ -119,10 +119,13 @@ fun JnConnectRoot(
     val wallet = state.wallet
     val settings = state.settings
 
-    LaunchedEffect(state.authReady, profile?.uid, firebaseUser?.uid) {
+    LaunchedEffect(state.authReady, profile?.uid, firebaseUser?.uid, settings?.uid) {
         viewModel.refreshRememberedAccounts(context)
         if (profile != null && firebaseUser != null) {
             viewModel.recordRememberedAccount(context)
+            if (settings != null) {
+                viewModel.ensureAndroidPushRegistered(context, settings)
+            }
         }
     }
 
@@ -162,7 +165,7 @@ fun JnConnectRoot(
         ProfileSetupScreen(
             user = firebaseUser,
             repository = viewModel.repository,
-            onSignOut = { viewModel.signOut() }
+            onSignOut = { viewModel.signOut(context) }
         )
         return
     }
@@ -558,7 +561,7 @@ fun JnConnectRoot(
                         openProfileEditor = true
                         viewModel.openProfile(profile)
                     },
-                    onSignOut = { viewModel.signOut() },
+                    onSignOut = { viewModel.signOut(context) },
                     onEnrollBiometric = { act, pin -> viewModel.enrollAndroidBiometric(act, pin) },
                     onVerifyBiometric = { act, title, sub -> viewModel.verifyAndroidBiometric(act, title, sub) },
                     onRemoveBiometric = { viewModel.removeAndroidBiometric() }

@@ -33,3 +33,11 @@
 
 # Live Streaming & MediaProjection
 -keep class com.jnconnect.app.live.** { *; }
+
+# BiometricPrompt & FragmentActivity Wallet lock
+-keep class androidx.biometric.** { *; }
+-dontwarn androidx.biometric.**
+
+# Coil image & animated GIF decoding
+-keep class coil.** { *; }
+-dontwarn coil.**

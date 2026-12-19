@@ -548,10 +548,11 @@ class JnRepository(
         return if (emoji in Validation.POST_REACTIONS) emoji else "❤️"
     }
 
-    suspend fun toggleReaction(post: Post, uid: String, targetEmoji: String = "❤️") {
+    suspend fun toggleReaction(post: Post, uid: String, targetEmoji: String = "❤️", senderName: String = "") {
         val safeEmoji = if (targetEmoji in Validation.POST_REACTIONS) targetEmoji else "❤️"
         val postRef = db.collection("posts").document(post.id)
         val likeRef = postRef.collection("likes").document(uid)
+        var shouldNotify = false
 
         db.runTransaction { tx ->
             val postSnap = tx.get(postRef)
@@ -615,6 +616,7 @@ class JnRepository(
                     val dec = (counts[prevEmoji] ?: 1L) - 1L
                     if (dec > 0L) counts[prevEmoji] = dec else counts.remove(prevEmoji)
                     counts[safeEmoji] = (counts[safeEmoji] ?: 0L) + 1L
+                    shouldNotify = true
                     tx.update(
                         postRef,
                         mapOf(
@@ -626,6 +628,17 @@ class JnRepository(
                 }
             }
         }.await()
+
+        if (shouldNotify && post.authorUid.isNotBlank() && post.authorUid != uid) {
+            sendBackgroundPush(
+                targetUid = post.authorUid,
+                type = "like",
+                title = senderName.ifBlank { "JN CONNECT" },
+                bodyText = "Reacted $safeEmoji to your post",
+                url = "/?tab=feed",
+                tag = "jn-like-${post.id}"
+            )
+        }
     }
 
     suspend fun addComment(post: Post, me: PublicProfile, rawText: String) {
@@ -654,6 +667,16 @@ class JnRepository(
         )
         batch.update(postRef, mapOf("commentsCount" to FieldValue.increment(1), "updatedAt" to FieldValue.serverTimestamp()))
         batch.commit().await()
+        if (post.authorUid.isNotBlank() && post.authorUid != me.uid) {
+            sendBackgroundPush(
+                targetUid = post.authorUid,
+                type = "comment",
+                title = safeName,
+                bodyText = "Commented: ${text.take(120)}",
+                url = "/?tab=feed",
+                tag = "jn-comment-${post.id}"
+            )
+        }
     }
 
     private suspend fun resolveMusicAttachment(
@@ -1246,6 +1269,15 @@ class JnRepository(
 
         batch.set(convRef.collection("messages").document(msgId), msgPayload)
         batch.commit().await()
+        val senderMeta = sanitizeParticipant(me)
+        sendBackgroundPush(
+            targetUid = target.uid,
+            type = if (messageType == "call") "call" else "message",
+            title = senderMeta.displayName,
+            bodyText = summaryText.take(160),
+            url = "/?tab=messages",
+            tag = "jn-msg-$convId"
+        )
     }
 
     suspend fun markConversationRead(conv: Conversation, currentUid: String) {
@@ -2320,6 +2352,17 @@ class JnRepository(
         }
         batch.commit().await()
 
+        if (isTransfer && recipient != null) {
+            sendBackgroundPush(
+                targetUid = recipient.uid,
+                type = "payment",
+                title = "Payment Received",
+                bodyText = "${me.displayName.ifBlank { "A friend" }} sent you ${Validation.formatCurrency(finalAmount)}",
+                url = "/?tab=wallet",
+                tag = "jn-pay-${idempotencyKey.take(32)}"
+            )
+        }
+
         if (isTransfer && recipient != null && notifyInChat) {
             runCatching {
                 sendDirectMessage(
@@ -3065,6 +3108,72 @@ class JnRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+        }
+    }
+
+    suspend fun registerAndroidPush(
+        context: Context,
+        settings: UserSettings
+    ): Boolean {
+        val idToken = freshIdToken()
+        val deviceId = com.jnconnect.app.util.NotificationHelper.getOrCreateDeviceId(context)
+        val pollToken = api.registerAndroidPush(
+            idToken = idToken,
+            deviceId = deviceId,
+            notifyLikes = settings.notifyLikes,
+            notifyComments = settings.notifyComments,
+            notifyMessages = settings.notifyMessages,
+            notifyPayments = settings.notifyPayments
+        )
+        com.jnconnect.app.util.NotificationHelper.savePollToken(context, pollToken)
+        com.jnconnect.app.util.NotificationHelper.scheduleBackgroundWorker(context)
+        return true
+    }
+
+    suspend fun unregisterAndroidPush(context: Context) {
+        runCatching {
+            val idToken = freshIdToken()
+            api.unregisterAndroidPush(idToken)
+        }
+        com.jnconnect.app.util.NotificationHelper.clearSession(context)
+    }
+
+    suspend fun syncPushPreferences(
+        notifyLikes: Boolean,
+        notifyComments: Boolean,
+        notifyMessages: Boolean,
+        notifyPayments: Boolean
+    ) {
+        runCatching {
+            val idToken = freshIdToken()
+            api.updatePushPreferences(
+                idToken = idToken,
+                notifyLikes = notifyLikes,
+                notifyComments = notifyComments,
+                notifyMessages = notifyMessages,
+                notifyPayments = notifyPayments
+            )
+        }
+    }
+
+    suspend fun sendTestPush(): Pair<Int, Boolean> {
+        val idToken = freshIdToken()
+        return api.sendTestPush(idToken)
+    }
+
+    suspend fun sendBackgroundPush(
+        targetUid: String,
+        type: String,
+        title: String,
+        bodyText: String,
+        url: String,
+        tag: String = ""
+    ) {
+        val current = currentUser() ?: return
+        if (targetUid.isBlank() || targetUid == current.uid) return
+        runCatching {
+            val idToken = freshIdToken()
+            api.sendBackgroundPush(idToken, targetUid, type, title, bodyText, url, tag)
         }
     }
 

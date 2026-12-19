@@ -3,6 +3,8 @@ import { sendEmailVerification, type User } from 'firebase/auth';
 import {
   ArrowLeft,
   Bell,
+  BellOff,
+  BellRing,
   Check,
   ChevronRight,
   Copy,
@@ -17,12 +19,23 @@ import {
   Lock,
   LogOut,
   Mail,
+  Send,
   Shield,
   ShieldAlert,
   User as UserIcon,
   UserX,
 } from 'lucide-react';
 import type { ProfileUpdatePayload, SettingsUpdatePayload } from '../hooks/useAuthAndProfile';
+import {
+  disableWebPushNotifications,
+  enableWebPushNotifications,
+  getActiveWebPushEndpoint,
+  getNotificationPermission,
+  isIosSafariWithoutPwa,
+  isWebPushSupported,
+  sendPushPreferenceUpdate,
+  sendTestPushNotification,
+} from '../lib/pushNotifications';
 import { deriveAccountNumber } from '../lib/validation';
 import type {
   BlockedUser,
@@ -151,6 +164,16 @@ export function SettingsView({
   const [directDownloadUrl, setDirectDownloadUrl] = useState<string | null>(null);
   const [copiedZipLink, setCopiedZipLink] = useState(false);
 
+  // Background push notifications
+  const pushSupported = isWebPushSupported();
+  const iosNeedsPwa = isIosSafariWithoutPwa();
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getNotificationPermission()
+  );
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushTestBusy, setPushTestBusy] = useState(false);
+
   useEffect(() => {
     return () => {
       if (zipBlobUrl) {
@@ -186,14 +209,87 @@ export function SettingsView({
     setSection(next);
   };
 
+  useEffect(() => {
+    if (section !== 'notifications') return;
+    let active = true;
+    setPushPermission(getNotificationPermission());
+    void getActiveWebPushEndpoint().then((endpoint) => {
+      if (active) setPushEnabled(Boolean(endpoint));
+    });
+    return () => {
+      active = false;
+    };
+  }, [section]);
+
   const handleToggleSetting = async (key: keyof SettingsUpdatePayload, value: boolean) => {
     setErrorMessage(null);
     setStatusMessage(null);
     try {
       await onSaveSettings({ [key]: value });
+      if (
+        key === 'notifyLikes' ||
+        key === 'notifyComments' ||
+        key === 'notifyMessages' ||
+        key === 'notifyPayments'
+      ) {
+        const nextPrefs = {
+          notifyLikes: key === 'notifyLikes' ? value : settings.notifyLikes,
+          notifyComments: key === 'notifyComments' ? value : settings.notifyComments,
+          notifyMessages: key === 'notifyMessages' ? value : settings.notifyMessages,
+          notifyPayments: key === 'notifyPayments' ? value : settings.notifyPayments,
+        };
+        void sendPushPreferenceUpdate(firebaseUser, nextPrefs);
+      }
       setStatusMessage('Preference updated.');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to save preference.');
+    }
+  };
+
+  const handleToggleBackgroundPush = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setPushBusy(true);
+    try {
+      if (pushEnabled) {
+        await disableWebPushNotifications(firebaseUser);
+        setPushEnabled(false);
+        setStatusMessage('Background notifications turned off for this device.');
+      } else {
+        await enableWebPushNotifications(firebaseUser, settings);
+        setPushEnabled(true);
+        setPushPermission(getNotificationPermission());
+        setStatusMessage(
+          'Background notifications are now active. You will get alerts even when the app is closed.'
+        );
+      }
+    } catch (err) {
+      setPushPermission(getNotificationPermission());
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not update background notifications.'
+      );
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setPushTestBusy(true);
+    try {
+      const result = await sendTestPushNotification(firebaseUser);
+      if (result.webDelivered > 0) {
+        setStatusMessage('Test notification sent! Check your device notification tray.');
+      } else if (result.androidQueued) {
+        setStatusMessage('Test alert queued for your Android app.');
+      } else {
+        setStatusMessage('Enable background notifications on this device first to receive alerts.');
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Could not send test notification.');
+    } finally {
+      setPushTestBusy(false);
     }
   };
 
@@ -1050,32 +1146,106 @@ export function SettingsView({
 
         {/* 4. Notification Settings */}
         {section === 'notifications' && (
-          <div className="p-5 sm:p-6 space-y-3">
+          <div className="p-5 sm:p-6 space-y-4">
             {renderFeedback()}
-            <ToggleRow
-              label="Post Likes"
-              description="Notify when friends like your photos or reels"
-              checked={settings.notifyLikes}
-              onChange={(v) => void handleToggleSetting('notifyLikes', v)}
-            />
-            <ToggleRow
-              label="Comments & Replies"
-              description="Notify when someone comments on your posts"
-              checked={settings.notifyComments}
-              onChange={(v) => void handleToggleSetting('notifyComments', v)}
-            />
-            <ToggleRow
-              label="Private Messages"
-              description="Alert on new direct messages and chat payment cards"
-              checked={settings.notifyMessages}
-              onChange={(v) => void handleToggleSetting('notifyMessages', v)}
-            />
-            <ToggleRow
-              label="Wallet & Bill Receipts"
-              description="Alert on Naira transfers, airtime, data, and utility payments"
-              checked={settings.notifyPayments}
-              onChange={(v) => void handleToggleSetting('notifyPayments', v)}
-            />
+            <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    {pushEnabled ? <BellRing className="w-5 h-5" /> : <Bell className="w-5 h-5" />}
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Background Alerts (When App Is Closed)
+                    </h3>
+                    <p className="text-xs text-slate-600 leading-relaxed mt-0.5">
+                      Receive instant alerts for messages, calls, payments, likes, and comments even when you are not using JN CONNECT.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {iosNeedsPwa && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  On iPhone or iPad, tap <strong>Share → Add to Home Screen</strong> first, then open JN CONNECT from your home screen to turn on background alerts.
+                </p>
+              )}
+
+              {!iosNeedsPwa && !pushSupported && (
+                <p className="text-xs text-slate-600 bg-white/80 border border-slate-200 rounded-xl px-3 py-2">
+                  This browser does not support background web push. Install the JN CONNECT Android app or use Chrome/Edge/Safari on your home screen.
+                </p>
+              )}
+
+              {pushSupported && !iosNeedsPwa && pushPermission === 'denied' && (
+                <p className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                  Notifications are blocked in your browser settings. Enable notification permission for this site to receive alerts.
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={pushBusy || (!pushSupported && !iosNeedsPwa)}
+                  onClick={() => void handleToggleBackgroundPush()}
+                  className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors disabled:opacity-60 ${
+                    pushEnabled
+                      ? 'bg-white border border-slate-300 text-slate-800 hover:bg-slate-100'
+                      : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                  }`}
+                >
+                  {pushBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : pushEnabled ? (
+                    <BellOff className="w-4 h-4" />
+                  ) : (
+                    <BellRing className="w-4 h-4" />
+                  )}
+                  <span>{pushEnabled ? 'Turn Off Alerts' : 'Enable Background Alerts'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={pushTestBusy || !pushEnabled}
+                  onClick={() => void handleSendTestPush()}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100/70 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  {pushTestBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>Send Test Notification</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <ToggleRow
+                label="Post Likes"
+                description="Notify when friends like your photos or reels"
+                checked={settings.notifyLikes}
+                onChange={(v) => void handleToggleSetting('notifyLikes', v)}
+              />
+              <ToggleRow
+                label="Comments & Replies"
+                description="Notify when someone comments on your posts"
+                checked={settings.notifyComments}
+                onChange={(v) => void handleToggleSetting('notifyComments', v)}
+              />
+              <ToggleRow
+                label="Private Messages"
+                description="Alert on new direct messages and chat payment cards"
+                checked={settings.notifyMessages}
+                onChange={(v) => void handleToggleSetting('notifyMessages', v)}
+              />
+              <ToggleRow
+                label="Wallet & Bill Receipts"
+                description="Alert on Naira transfers, airtime, data, and utility payments"
+                checked={settings.notifyPayments}
+                onChange={(v) => void handleToggleSetting('notifyPayments', v)}
+              />
+            </div>
           </div>
         )}
 

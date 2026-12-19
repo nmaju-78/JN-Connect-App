@@ -118,6 +118,39 @@
         "updatedAt"
       ]
     },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Owner-only Web Push subscription record for background notifications when the app is closed.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "endpoint": { "type": "string", "maxLength": 1024 },
+        "p256dh": { "type": "string", "maxLength": 256 },
+        "auth": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["web", "android_pwa", "ios_pwa"] },
+        "notifyLikes": { "type": "boolean" },
+        "notifyComments": { "type": "boolean" },
+        "notifyMessages": { "type": "boolean" },
+        "notifyPayments": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "endpoint",
+        "p256dh",
+        "auth",
+        "platform",
+        "notifyLikes",
+        "notifyComments",
+        "notifyMessages",
+        "notifyPayments",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "PaymentDirectoryEntry": {
       "title": "PaymentDirectoryEntry",
       "description": "Exact-match payment recipient lookup keyed by handle, account number, or SHA-256 phone hash.",
@@ -725,6 +758,10 @@
     "/mediaFiles/{fileId}/chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/MediaChunk" },
       "description": "Binary media chunks belonging to a persistent MediaFile."
+    },
+    "/pushSubscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "Owner-only encrypted Web Push subscription records for background notifications."
     }
   }
 }

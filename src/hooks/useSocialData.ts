@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, isFirestoreQuotaError, OperationType } from '../firebase';
 import { deleteUploadedMedia } from '../lib/media';
+import { sendBackgroundPush } from '../lib/pushNotifications';
 import {
   POST_REACTIONS,
   deriveAccountNumber,
@@ -902,6 +903,20 @@ export function useSocialData(
 
         await batch.commit();
         checkedLikesRef.current.add(postId);
+        if (
+          existingReaction !== targetEmoji &&
+          postData.authorUid &&
+          postData.authorUid !== uid &&
+          profile
+        ) {
+          sendBackgroundPush(postData.authorUid, {
+            type: 'like',
+            title: profile.displayName || 'JN CONNECT',
+            body: `Reacted ${targetEmoji} to your post`,
+            url: '/?tab=feed',
+            tag: `jn-like-${postId}`,
+          });
+        }
       } catch (error) {
         setPostReactions((prev) => {
           const next = new Map(prev);
@@ -913,7 +928,7 @@ export function useSocialData(
         handleFirestoreError(error, OperationType.WRITE, `posts/${postId}/likes/${uid}`);
       }
     },
-    [uid, postReactions, rawPosts]
+    [uid, profile, postReactions, rawPosts]
   );
 
   const toggleLike = useCallback(
@@ -958,11 +973,21 @@ export function useSocialData(
 
       try {
         await batch.commit();
+        const targetPost = rawPosts.find((p) => p.id === postId);
+        if (targetPost && targetPost.authorUid && targetPost.authorUid !== uid) {
+          sendBackgroundPush(targetPost.authorUid, {
+            type: 'comment',
+            title: safeName,
+            body: `Commented: ${text.slice(0, 120)}`,
+            url: '/?tab=feed',
+            tag: `jn-comment-${postId}`,
+          });
+        }
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, `posts/${postId}/comments/${commentRef.id}`);
       }
     },
-    [uid, profile]
+    [uid, profile, rawPosts]
   );
 
   const toggleFollow = useCallback(
@@ -1210,6 +1235,14 @@ export function useSocialData(
 
       try {
         await batch.commit();
+        const senderMeta = firstIsMe ? pA : pB;
+        sendBackgroundPush(target.uid, {
+          type: messageType === 'call' ? 'call' : 'message',
+          title: senderMeta.displayName,
+          body: summaryText.slice(0, 160),
+          url: '/?tab=messages',
+          tag: `jn-msg-${convId}`,
+        });
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, `conversations/${convId}/messages/${msgRef.id}`);
       }
@@ -2011,6 +2044,16 @@ export function useSocialData(
         await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, `walletTransactions/${input.idempotencyKey}`);
+      }
+
+      if (isTransfer && input.recipient) {
+        sendBackgroundPush(input.recipient.uid, {
+          type: 'payment',
+          title: 'Payment Received',
+          body: `${profile?.displayName || 'A friend'} sent you ${formatCurrency(finalAmount)}`,
+          url: '/?tab=wallet',
+          tag: `jn-pay-${input.idempotencyKey.slice(0, 32)}`,
+        });
       }
 
       if (isTransfer && input.recipient && input.notifyInChat) {

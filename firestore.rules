@@ -676,6 +676,33 @@ service cloud.firestore {
         && data.data.size() >= 1 && data.data.size() <= 600000;
     }
 
+    function isValidPushSubscription(data, subId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'endpoint', 'p256dh', 'auth', 'platform',
+          'notifyLikes', 'notifyComments', 'notifyMessages', 'notifyPayments',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'endpoint', 'p256dh', 'auth', 'platform',
+          'notifyLikes', 'notifyComments', 'notifyMessages', 'notifyPayments',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == subId
+        && isValidId(data.id)
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.endpoint is string && data.endpoint.size() >= 12 && data.endpoint.size() <= 1024 && data.endpoint.matches('^https://[^\\s<>"\']+$')
+        && data.p256dh is string && data.p256dh.size() >= 20 && data.p256dh.size() <= 256
+        && data.auth is string && data.auth.size() >= 10 && data.auth.size() <= 128
+        && data.platform is string && data.platform in ['web', 'android_pwa', 'ios_pwa']
+        && data.notifyLikes is bool
+        && data.notifyComments is bool
+        && data.notifyMessages is bool
+        && data.notifyPayments is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // 1. Private User Accounts (PII isolated strictly to owner)
@@ -1523,6 +1550,35 @@ service cloud.firestore {
           && isValidId(chunkId)
           && existing().ownerUid == request.auth.uid;
       }
+    }
+
+    // 13. Background Web Push Subscriptions (Strictly owner-isolated)
+    match /pushSubscriptions/{subId} {
+      allow get: if isSignedIn()
+        && isValidId(subId)
+        && existing().uid == request.auth.uid;
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(subId)
+        && isValidPushSubscription(incoming(), subId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(subId)
+        && existing().uid == request.auth.uid
+        && isValidPushSubscription(incoming(), subId)
+        && incoming().uid == existing().uid
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'endpoint', 'p256dh', 'auth', 'platform',
+          'notifyLikes', 'notifyComments', 'notifyMessages', 'notifyPayments',
+          'updatedAt'
+        ]);
+      allow delete: if isSignedIn()
+        && isValidId(subId)
+        && existing().uid == request.auth.uid;
     }
   }
 }

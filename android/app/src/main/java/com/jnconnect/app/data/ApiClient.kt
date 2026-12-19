@@ -1076,6 +1076,117 @@ class ApiClient(
         }
     }
 
+    suspend fun registerAndroidPush(
+        idToken: String,
+        deviceId: String,
+        notifyLikes: Boolean,
+        notifyComments: Boolean,
+        notifyMessages: Boolean,
+        notifyPayments: Boolean
+    ): String = withContext(Dispatchers.IO) {
+        val prefs = JSONObject().apply {
+            put("notifyLikes", notifyLikes)
+            put("notifyComments", notifyComments)
+            put("notifyMessages", notifyMessages)
+            put("notifyPayments", notifyPayments)
+        }
+        val body = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("prefs", prefs)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/push/register-android")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to enable background notifications." })
+            }
+            json.optString("pollToken").takeIf { it.startsWith("jnp_") }
+                ?: throw IllegalStateException("Missing background notification token.")
+        }
+    }
+
+    suspend fun unregisterAndroidPush(idToken: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/api/push/unregister-android")
+                .header("X-Firebase-Auth", idToken)
+                .post("{}".toRequestBody(jsonMedia))
+                .build()
+            executeCall(req).close()
+        }
+    }
+
+    suspend fun updatePushPreferences(
+        idToken: String,
+        notifyLikes: Boolean,
+        notifyComments: Boolean,
+        notifyMessages: Boolean,
+        notifyPayments: Boolean
+    ) = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().apply {
+                put("notifyLikes", notifyLikes)
+                put("notifyComments", notifyComments)
+                put("notifyMessages", notifyMessages)
+                put("notifyPayments", notifyPayments)
+            }
+            val req = Request.Builder()
+                .url("$baseUrl/api/push/preferences")
+                .header("X-Firebase-Auth", idToken)
+                .post(body.toString().toRequestBody(jsonMedia))
+                .build()
+            executeCall(req).close()
+        }
+    }
+
+    suspend fun sendTestPush(idToken: String): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/push/test")
+            .header("X-Firebase-Auth", idToken)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to send test notification." })
+            }
+            json.optInt("webDelivered", 0) to json.optBoolean("androidQueued", false)
+        }
+    }
+
+    suspend fun sendBackgroundPush(
+        idToken: String,
+        targetUid: String,
+        type: String,
+        title: String,
+        bodyText: String,
+        url: String,
+        tag: String = ""
+    ) = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().apply {
+                put("targetUid", targetUid)
+                put("type", type)
+                put("title", title.take(80))
+                put("body", bodyText.take(200))
+                put("url", url)
+                if (tag.isNotBlank()) put("tag", tag.take(64))
+            }
+            val req = Request.Builder()
+                .url("$baseUrl/api/push/send")
+                .header("X-Firebase-Auth", idToken)
+                .post(body.toString().toRequestBody(jsonMedia))
+                .build()
+            executeCall(req).close()
+        }
+    }
+
     /**
      * Compresses avatars/cover photos into Firestore-safe JPEG data URLs matching web size limits.
      */

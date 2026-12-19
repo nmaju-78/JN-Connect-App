@@ -23,7 +23,8 @@ val firebaseAppId = (project.findProperty("JN_FIREBASE_ANDROID_APP_ID") as? Stri
 
 android {
     namespace = "com.jnconnect.app"
-    compileSdk = 36
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         applicationId = "com.jnconnect.app"
@@ -139,6 +140,7 @@ dependencies {
     implementation(libs.coil.gif)
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.fragment.ktx)
+    implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.play.services)

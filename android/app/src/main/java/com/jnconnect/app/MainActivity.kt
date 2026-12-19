@@ -15,7 +15,9 @@ import androidx.credentials.GetCredentialRequest
 import androidx.lifecycle.lifecycleScope
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.jnconnect.app.model.AppTab
 import com.jnconnect.app.ui.theme.JnConnectTheme
+import com.jnconnect.app.util.NotificationHelper
 import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
@@ -48,7 +50,28 @@ class MainActivity : FragmentActivity() {
         handleDeepLinkIntent(intent)
     }
 
+    override fun onStop() {
+        super.onStop()
+        NotificationHelper.enqueueImmediateCheck(applicationContext)
+    }
+
     private fun handleDeepLinkIntent(intent: Intent?) {
+        val openTab = intent?.getStringExtra(NotificationHelper.EXTRA_OPEN_TAB)?.trim()
+        if (!openTab.isNullOrBlank()) {
+            val mappedTab = when (openTab) {
+                "messages" -> AppTab.MESSAGES
+                "wallet" -> AppTab.WALLET
+                "live" -> AppTab.LIVE
+                "reels" -> AppTab.REELS
+                "pages" -> AppTab.PAGES
+                "profile" -> AppTab.PROFILE
+                "settings" -> AppTab.SETTINGS
+                else -> AppTab.FEED
+            }
+            viewModel.selectTab(mappedTab)
+            intent.removeExtra(NotificationHelper.EXTRA_OPEN_TAB)
+            return
+        }
         if (intent?.action != Intent.ACTION_VIEW) return
         val data = intent.data ?: return
         if (data.scheme == "jnconnect" && data.host == "paystack-callback") {

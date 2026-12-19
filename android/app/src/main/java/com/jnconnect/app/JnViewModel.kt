@@ -597,14 +597,38 @@ class JnViewModel(
         repository.signInWithGoogleIdToken(idToken)
     }
 
-    fun signOut() {
+    fun signOut(context: Context? = null) {
         cooldownJob?.cancel()
         phoneResendToken = null
+        if (context != null) {
+            val appCtx = context.applicationContext
+            viewModelScope.launch {
+                repository.unregisterAndroidPush(appCtx)
+            }
+        }
         repository.signOut()
     }
 
+    fun ensureAndroidPushRegistered(context: Context, settings: UserSettings) {
+        val appCtx = context.applicationContext
+        if (!com.jnconnect.app.util.NotificationHelper.isBackgroundEnabled(appCtx) &&
+            com.jnconnect.app.util.NotificationHelper.getPollToken(appCtx) != null
+        ) {
+            return
+        }
+        if (!com.jnconnect.app.util.NotificationHelper.hasNotificationPermission(appCtx)) {
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                repository.registerAndroidPush(appCtx, settings)
+            }
+        }
+    }
+
     suspend fun toggleReaction(post: Post, emoji: String = "❤️") {
-        val uid = _state.value.profile?.uid ?: return
+        val profile = _state.value.profile ?: return
+        val uid = profile.uid
         val safeEmoji = if (emoji in Validation.POST_REACTIONS) emoji else "❤️"
         val prevMap = _state.value.postReactions
         val prevEmoji = prevMap[post.id]
@@ -615,7 +639,7 @@ class JnViewModel(
             nextMap[post.id] = safeEmoji
         }
         _state.update { it.copy(postReactions = nextMap) }
-        runCatching { repository.toggleReaction(post, uid, safeEmoji) }.onFailure {
+        runCatching { repository.toggleReaction(post, uid, safeEmoji, profile.displayName) }.onFailure {
             _state.update { it.copy(postReactions = prevMap) }
         }
     }

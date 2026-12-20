@@ -5,6 +5,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
+val Emerald500 = Color(0xFF10B981)
 val Emerald600 = Color(0xFF059669)
 val Emerald700 = Color(0xFF047857)
 val Emerald50 = Color(0xFFECFDF5)

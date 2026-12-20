@@ -4921,17 +4921,41 @@ async function startServer() {
   // =========================================================================
   // Background Push Notifications (Web Push RFC 8291/8292 + Android Inbox)
   // =========================================================================
-  const envVapidPublic = (process.env.VAPID_PUBLIC_KEY || '').trim();
-  const envVapidPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
-  const envVapidSubject = (process.env.VAPID_SUBJECT || 'mailto:nmaju78@gmail.com').trim();
-  const vapidPersistent = Boolean(envVapidPublic && envVapidPrivate);
-  const vapidKeys = vapidPersistent
-    ? { publicKey: envVapidPublic, privateKey: envVapidPrivate }
-    : webPush.generateVAPIDKeys();
+  const normalizeEnvValue = (raw: string | undefined): string => {
+    const trimmed = (raw || '').trim();
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  };
+  const envVapidPublic = normalizeEnvValue(process.env.VAPID_PUBLIC_KEY);
+  const envVapidPrivate = normalizeEnvValue(process.env.VAPID_PRIVATE_KEY);
+  const envVapidSubject = normalizeEnvValue(process.env.VAPID_SUBJECT) || 'mailto:nmaju78@gmail.com';
   const vapidSubject = /^(mailto:|https:\/\/)/i.test(envVapidSubject)
     ? envVapidSubject
     : 'mailto:nmaju78@gmail.com';
-  webPush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
+
+  let vapidPersistent = false;
+  let vapidKeys: { publicKey: string; privateKey: string };
+  if (envVapidPublic && envVapidPrivate) {
+    try {
+      webPush.setVapidDetails(vapidSubject, envVapidPublic, envVapidPrivate);
+      vapidKeys = { publicKey: envVapidPublic, privateKey: envVapidPrivate };
+      vapidPersistent = true;
+    } catch {
+      console.warn(
+        '[push] Configured VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY are invalid (expected URL-safe base64 65-byte public key and 32-byte private key). Falling back to generated session keys.'
+      );
+      vapidKeys = webPush.generateVAPIDKeys();
+      webPush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
+    }
+  } else {
+    vapidKeys = webPush.generateVAPIDKeys();
+    webPush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
+  }
 
   type PushAlertType = 'message' | 'call' | 'payment' | 'like' | 'comment' | 'live' | 'system';
 

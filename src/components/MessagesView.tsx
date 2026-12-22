@@ -17,6 +17,9 @@ import {
   Pencil,
   Phone,
   PhoneCall,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
   Play,
   Search,
   Send,
@@ -24,6 +27,7 @@ import {
   SmilePlus,
   Sparkles,
   Trash2,
+  Users,
   Video,
   Volume2,
   X,
@@ -42,8 +46,18 @@ import {
   formatRelativeTime,
   type ChatMediaItem,
 } from '../lib/validation';
-import type { Conversation, DirectMessage, DirectMessageType, PublicProfile } from '../types';
+import type {
+  CallLogEntry,
+  Conversation,
+  DirectMessage,
+  DirectMessageType,
+  GroupChat,
+  GroupMessage,
+  PublicProfile,
+} from '../types';
 import { Avatar } from './Avatar';
+import { GroupChatPanel } from './GroupChatPanel';
+import { ProBadge } from './ProBadge';
 
 interface MessagesViewProps {
   currentUser: PublicProfile;
@@ -53,6 +67,15 @@ interface MessagesViewProps {
   onlineUids: Set<string>;
   typingByConv: Record<string, boolean>;
   liveReadByConv: Record<string, number>;
+  callLogs?: CallLogEntry[];
+  missedCallsCount?: number;
+  groupChats?: GroupChat[];
+  activeGroupId?: string | null;
+  groupMessages?: GroupMessage[];
+  proUids?: Set<string>;
+  isPro?: boolean;
+  maxGroupMembers?: number;
+  maxGroupsCreated?: number;
   onSelectTarget: (target: PublicProfile | null) => void;
   onSendMessage: (
     target: PublicProfile,
@@ -87,6 +110,14 @@ interface MessagesViewProps {
   onSendReadPing: (targetUid: string, conversationId: string) => void;
   onSendPaymentInChat: (target: PublicProfile) => void;
   onStartCall?: (target: PublicProfile, mode: 'audio' | 'video') => void;
+  onDeleteCallLog?: (callId: string) => Promise<void>;
+  onSelectGroup?: (groupId: string | null) => void;
+  onCreateGroup?: (input: { name: string; description: string; memberUids: string[] }) => Promise<string>;
+  onSendGroupMessage?: (group: GroupChat, text: string) => Promise<void>;
+  onCreateGroupPoll?: (group: GroupChat, question: string, options: string[]) => Promise<void>;
+  onVoteGroupPoll?: (groupId: string, msg: GroupMessage, optionIndex: number) => Promise<void>;
+  onAddGroupMember?: (group: GroupChat, memberUid: string) => Promise<void>;
+  onOpenPro?: () => void;
 }
 
 function toMillis(ts?: { toMillis?: () => number; seconds?: number } | null): number {
@@ -281,6 +312,15 @@ export function MessagesView({
   onlineUids,
   typingByConv,
   liveReadByConv,
+  callLogs = [],
+  missedCallsCount = 0,
+  groupChats = [],
+  activeGroupId = null,
+  groupMessages = [],
+  proUids,
+  isPro = false,
+  maxGroupMembers = 5,
+  maxGroupsCreated = 1,
   onSelectTarget,
   onSendMessage,
   onMarkConversationRead,
@@ -291,7 +331,16 @@ export function MessagesView({
   onSendReadPing,
   onSendPaymentInChat,
   onStartCall,
+  onDeleteCallLog,
+  onSelectGroup,
+  onCreateGroup,
+  onSendGroupMessage,
+  onCreateGroupPoll,
+  onVoteGroupPoll,
+  onAddGroupMember,
+  onOpenPro,
 }: MessagesViewProps) {
+  const [section, setSection] = useState<'chats' | 'groups' | 'calls'>('chats');
   const [search, setSearch] = useState('');
   const [inboxFilter, setInboxFilter] = useState<'all' | 'unread' | 'people'>('all');
   const [draft, setDraft] = useState('');
@@ -823,8 +872,9 @@ export function MessagesView({
               )}
             </div>
             <div className="min-w-0">
-              <p className="text-sm font-bold text-slate-900 truncate">
-                {selectedTarget.displayName}
+              <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1">
+                <span className="truncate">{selectedTarget.displayName}</span>
+                <ProBadge uid={selectedTarget.uid} proUids={proUids} size="xs" />
               </p>
               <p
                 className={`text-xs truncate font-medium ${
@@ -1692,43 +1742,248 @@ export function MessagesView({
           )}
         </div>
 
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search conversations or @handle..."
-            className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-slate-100 focus:bg-white border border-transparent focus:border-emerald-600 focus:outline-none text-sm text-slate-900"
-          />
+        {/* Top Section Switcher: Chats | Groups | Calls */}
+        <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-2xl">
+          <button
+            type="button"
+            onClick={() => setSection('chats')}
+            className={`min-h-[38px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              section === 'chats'
+                ? 'bg-emerald-600 text-white shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            <span>Chats</span>
+            {totalUnreadConvs > 0 && (
+              <span
+                className={`min-w-[18px] h-4 px-1 rounded-full text-[10px] font-bold font-mono-num flex items-center justify-center ${
+                  section === 'chats' ? 'bg-white text-emerald-700' : 'bg-emerald-600 text-white'
+                }`}
+              >
+                {totalUnreadConvs}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('groups')}
+            className={`min-h-[38px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              section === 'groups'
+                ? 'bg-emerald-600 text-white shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>Groups</span>
+            {groupChats.length > 0 && (
+              <span className="text-[10px] font-mono-num opacity-80">{groupChats.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('calls')}
+            className={`min-h-[38px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              section === 'calls'
+                ? 'bg-emerald-600 text-white shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Phone className="w-3.5 h-3.5" />
+            <span>Calls</span>
+            {missedCallsCount > 0 && (
+              <span
+                className={`min-w-[18px] h-4 px-1 rounded-full text-[10px] font-bold font-mono-num flex items-center justify-center ${
+                  section === 'calls' ? 'bg-white text-rose-600' : 'bg-rose-600 text-white'
+                }`}
+              >
+                {missedCallsCount}
+              </span>
+            )}
+          </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-2xl">
-          {(
-            [
-              { id: 'all', label: 'All Chats' },
-              { id: 'unread', label: totalUnreadConvs > 0 ? `Unread (${totalUnreadConvs})` : 'Unread' },
-              { id: 'people', label: 'People' },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setInboxFilter(tab.id)}
-              className={`min-h-[36px] rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
-                inboxFilter === tab.id
-                  ? 'bg-white text-slate-900 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+        {section === 'chats' && (
+          <>
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search conversations or @handle..."
+                className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-slate-100 focus:bg-white border border-transparent focus:border-emerald-600 focus:outline-none text-sm text-slate-900"
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-2xl">
+              {(
+                [
+                  { id: 'all', label: 'All Chats' },
+                  { id: 'unread', label: totalUnreadConvs > 0 ? `Unread (${totalUnreadConvs})` : 'Unread' },
+                  { id: 'people', label: 'People' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setInboxFilter(tab.id)}
+                  className={`min-h-[36px] rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                    inboxFilter === tab.id
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
       </div>
 
+      {/* Group Chats & Live Polls */}
+      {section === 'groups' && (
+        <GroupChatPanel
+          currentUser={currentUser}
+          profiles={profiles}
+          groups={groupChats}
+          activeGroupId={activeGroupId}
+          messages={groupMessages}
+          proUids={proUids}
+          isPro={isPro}
+          maxGroupMembers={maxGroupMembers}
+          maxGroupsCreated={maxGroupsCreated}
+          onSelectGroup={onSelectGroup || (() => undefined)}
+          onCreateGroup={onCreateGroup || (async () => '')}
+          onSendMessage={onSendGroupMessage || (async () => undefined)}
+          onCreatePoll={onCreateGroupPoll || (async () => undefined)}
+          onVotePoll={onVoteGroupPoll || (async () => undefined)}
+          onAddMember={onAddGroupMember || (async () => undefined)}
+          onOpenPro={onOpenPro || (() => undefined)}
+        />
+      )}
+
+      {/* Voice & Video Call History */}
+      {section === 'calls' && (
+        <div className="bg-white rounded-3xl border border-slate-200/85 overflow-hidden shadow-xs">
+          <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+            <h2 className="text-xs font-semibold text-slate-500">Recent Calls</h2>
+            <span className="text-xs font-mono-num text-slate-400">{callLogs.length}</span>
+          </div>
+          {callLogs.length === 0 ? (
+            <div className="p-8 text-center">
+              <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-3">
+                <PhoneCall className="w-5 h-5" />
+              </div>
+              <p className="text-sm font-semibold text-slate-800">No calls yet</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Start an audio or video call from any chat thread to see your call history here.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {callLogs.map((log) => {
+                const isIncoming = log.calleeUid === currentUser.uid;
+                const direction: 'incoming' | 'outgoing' = isIncoming ? 'incoming' : 'outgoing';
+                const peerUid = isIncoming ? log.callerUid : log.calleeUid;
+                const peerName = isIncoming ? log.callerName : log.calleeName;
+                const peerHandle = isIncoming ? log.callerHandle : log.calleeHandle;
+                const peerAvatar = isIncoming ? log.callerAvatar : log.calleeAvatar;
+                const isMissed =
+                  log.status === 'missed' ||
+                  (direction === 'incoming' && log.status === 'declined');
+                const matchedProfile: PublicProfile = profileMap.get(peerUid) || {
+                  uid: peerUid,
+                  displayName: peerName,
+                  handle: peerHandle,
+                  avatarUrl: peerAvatar || '',
+                  bio: '',
+                  location: '',
+                  isPublic: true,
+                  followersCount: 0,
+                  followingCount: 0,
+                  postsCount: 0,
+                  createdAt: log.createdAt,
+                  updatedAt: log.createdAt,
+                };
+                return (
+                  <div
+                    key={log.id}
+                    className="px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Avatar src={matchedProfile.avatarUrl} name={matchedProfile.displayName} size="md" />
+                      <div className="min-w-0">
+                        <p className={`text-sm font-bold truncate flex items-center gap-1 ${isMissed ? 'text-rose-600' : 'text-slate-900'}`}>
+                          <span className="truncate">{matchedProfile.displayName}</span>
+                          <ProBadge uid={matchedProfile.uid} proUids={proUids} size="xs" />
+                        </p>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+                          {isMissed ? (
+                            <PhoneMissed className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                          ) : direction === 'incoming' ? (
+                            <PhoneIncoming className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          ) : (
+                            <PhoneOutgoing className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          )}
+                          <span className="capitalize">
+                            {isMissed ? 'Missed' : log.status === 'declined' ? 'Declined' : direction} {log.mode}
+                          </span>
+                          {log.durationSec > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-num">{formatDuration(log.durationSec)}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span>{formatRelativeTime(log.createdAt)}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onStartCall && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onStartCall(matchedProfile, 'audio')}
+                            aria-label={`Audio call ${matchedProfile.displayName}`}
+                            className="w-9 h-9 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 flex items-center justify-center cursor-pointer"
+                          >
+                            <Phone className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onStartCall(matchedProfile, 'video')}
+                            aria-label={`Video call ${matchedProfile.displayName}`}
+                            className="w-9 h-9 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 flex items-center justify-center cursor-pointer"
+                          >
+                            <Video className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                      {onDeleteCallLog && (
+                        <button
+                          type="button"
+                          onClick={() => void onDeleteCallLog(log.id)}
+                          aria-label="Delete call log"
+                          className="w-9 h-9 rounded-xl hover:bg-rose-50 text-slate-400 hover:text-rose-600 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Active Conversations */}
-      {inboxFilter !== 'people' && (
+      {section === 'chats' && inboxFilter !== 'people' && (
         <div className="bg-white rounded-3xl border border-slate-200/85 overflow-hidden shadow-xs">
           <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
             <h2 className="text-xs font-semibold text-slate-500">
@@ -1779,8 +2034,9 @@ export function MessagesView({
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
-                        <p className="text-sm font-bold text-slate-900 truncate">
-                          {target.displayName}
+                        <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1">
+                          <span className="truncate">{target.displayName}</span>
+                          <ProBadge uid={target.uid} proUids={proUids} size="xs" />
                         </p>
                         <span
                           className={`text-xs shrink-0 ${
@@ -1850,6 +2106,7 @@ export function MessagesView({
       )}
 
       {/* People Directory */}
+      {section === 'chats' && (
       <div className="bg-white rounded-3xl border border-slate-200/85 overflow-hidden shadow-xs">
         <div className="px-5 py-3 border-b border-slate-100">
           <h2 className="text-xs font-semibold text-slate-500">Start New Chat</h2>
@@ -1883,8 +2140,9 @@ export function MessagesView({
                       )}
                     </div>
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-900 truncate">
-                        {person.displayName}
+                      <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1">
+                        <span className="truncate">{person.displayName}</span>
+                        <ProBadge uid={person.uid} proUids={proUids} size="xs" />
                       </p>
                       <p className={`text-xs truncate ${isOnline ? 'text-emerald-600 font-medium' : 'text-slate-500'}`}>
                         {isOnline ? 'Active now' : `@${person.handle}`}
@@ -1898,6 +2156,7 @@ export function MessagesView({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

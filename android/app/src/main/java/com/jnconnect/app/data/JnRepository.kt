@@ -26,11 +26,20 @@ import com.jnconnect.app.model.BankReceiveAccountResult
 import com.jnconnect.app.model.BankResolveResult
 import com.jnconnect.app.model.BankTransferCheckRef
 import com.jnconnect.app.model.BlockedUser
+import com.jnconnect.app.model.CoinRechargeInitResult
+import com.jnconnect.app.model.CoinRechargeVerifyResult
 import com.jnconnect.app.model.Conversation
 import com.jnconnect.app.model.DirectMessage
+import com.jnconnect.app.model.GiftConvertResult
+import com.jnconnect.app.model.GiftWithdrawResult
+import com.jnconnect.app.model.LiveCoinBalanceResult
 import com.jnconnect.app.model.LiveComment
+import com.jnconnect.app.model.LiveGiftCatalog
+import com.jnconnect.app.model.LiveGiftLeaderboard
 import com.jnconnect.app.model.LiveStream
+import com.jnconnect.app.model.LiveStreamGiftSummary
 import com.jnconnect.app.model.MusicCatalogTrack
+import com.jnconnect.app.model.SendLiveGiftResult
 import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
@@ -3288,6 +3297,59 @@ class JnRepository(
             .putString("accounts", arr.toString())
             .apply()
     }
+
+    // --- Live Coins, Recharge & Virtual Gifts ---
+
+    suspend fun getLiveGiftCatalog(): LiveGiftCatalog = api.getLiveGiftCatalog()
+
+    suspend fun getLiveCoinBalance(): LiveCoinBalanceResult {
+        val token = freshIdToken(false)
+        return api.getLiveCoinBalance(token)
+    }
+
+    suspend fun initializeCoinRecharge(packId: String): CoinRechargeInitResult {
+        val token = freshIdToken(false)
+        return api.initializeCoinRecharge(token, packId)
+    }
+
+    suspend fun verifyCoinRecharge(reference: String): CoinRechargeVerifyResult {
+        val token = freshIdToken(false)
+        return api.verifyCoinRecharge(token, reference)
+    }
+
+    suspend fun getLiveStreamGiftSummary(streamId: String): LiveStreamGiftSummary {
+        return api.getLiveStreamGiftSummary(streamId)
+    }
+
+    suspend fun sendLiveGift(
+        streamId: String,
+        hostUid: String,
+        hostName: String,
+        giftId: String,
+        quantity: Int,
+        sender: PublicProfile
+    ): SendLiveGiftResult {
+        val token = freshIdToken(false)
+        return api.sendLiveGift(token, streamId, hostUid, hostName, giftId, quantity, sender)
+    }
+
+    suspend fun getLiveGiftLeaderboard(range: String = "week"): LiveGiftLeaderboard {
+        return api.getLiveGiftLeaderboard(range)
+    }
+
+    suspend fun convertGiftEarningsToCoins(amountNgn: Int): GiftConvertResult {
+        val token = freshIdToken(false)
+        return api.convertGiftEarningsToCoins(token, amountNgn)
+    }
+
+    suspend fun withdrawGiftEarningsToBank(
+        amountNgn: Int,
+        bankCode: String,
+        bankName: String,
+        accountNumber: String,
+        accountName: String
+    ): GiftWithdrawResult {
+        val token = freshIdToken(false)
+        return api.withdrawGiftEarningsToBank(token, amountNgn, bankCode, bankName, accountNumber, accountName)
+    }
 }
-
-

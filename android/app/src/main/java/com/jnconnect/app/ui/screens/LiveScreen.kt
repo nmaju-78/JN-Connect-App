@@ -7,11 +7,13 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.util.Base64
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -48,13 +50,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.MonetizationOn
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.ScreenShare
@@ -109,12 +115,20 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.jnconnect.app.data.JnRepository
 import com.jnconnect.app.live.LiveRoomSocketManager
 import com.jnconnect.app.live.ScreenCaptureService
+import com.jnconnect.app.model.CoinRechargePack
+import com.jnconnect.app.model.LiveCoinRechargeRecord
+import com.jnconnect.app.model.LiveCoinWallet
 import com.jnconnect.app.model.LiveComment
+import com.jnconnect.app.model.LiveGiftItem
+import com.jnconnect.app.model.LiveGiftPayoutRecord
 import com.jnconnect.app.model.LiveStream
+import com.jnconnect.app.model.LiveStreamGiftSummary
 import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.model.SentLiveGiftEvent
 import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnPrimaryButton
 import com.jnconnect.app.ui.components.UserAvatar
+import com.jnconnect.app.ui.theme.Amber500
 import com.jnconnect.app.ui.theme.Emerald50
 import com.jnconnect.app.ui.theme.Emerald600
 import com.jnconnect.app.ui.theme.Emerald700
@@ -164,15 +178,185 @@ fun LiveScreen(
     onJoinViewer: suspend (streamId: String) -> Unit,
     onLeaveViewer: suspend (streamId: String) -> Unit,
     onLikeLive: suspend (streamId: String) -> Unit,
-    onSendLiveComment: suspend (streamId: String, text: String) -> Unit,
+    onSendLiveComment: suspend (streamId: String, text: String, kind: String, tipAmount: Double) -> Unit,
     onToggleFollow: (PublicProfile) -> Unit,
     onOpenSendMoney: (PublicProfile) -> Unit,
+    onOpenWallet: () -> Unit = {},
     onViewProfile: (PublicProfile) -> Unit,
-    onOpenComposeVideo: () -> Unit
+    onOpenComposeVideo: () -> Unit,
+    pendingCoinRef: String? = null,
+    onClearPendingCoinRef: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var activeStreamId by remember { mutableStateOf<String?>(null) }
+
+    // Shared Live Coins & Gifts state (catalog, wallet, Paystack recharge)
+    var giftCatalog by remember { mutableStateOf<List<LiveGiftItem>>(emptyList()) }
+    var rechargePacks by remember { mutableStateOf<List<CoinRechargePack>>(emptyList()) }
+    var coinValueNgn by remember { mutableIntStateOf(10) }
+    var creatorSharePercent by remember { mutableIntStateOf(80) }
+    var coinPaymentMode by remember { mutableStateOf("unconfigured") }
+    var coinWallet by remember { mutableStateOf(LiveCoinWallet()) }
+    var coinRecharges by remember { mutableStateOf<List<LiveCoinRechargeRecord>>(emptyList()) }
+    var coinPayouts by remember { mutableStateOf<List<LiveGiftPayoutRecord>>(emptyList()) }
+    var minBankPayoutNgn by remember { mutableIntStateOf(500) }
+    var rechargeSheetOpen by remember { mutableStateOf(false) }
+    var coinSheetInitialTab by remember { mutableStateOf("recharge") }
+    var rechargeBusy by remember { mutableStateOf(false) }
+    var coinError by remember { mutableStateOf<String?>(null) }
+    var coinInfo by remember { mutableStateOf<String?>(null) }
+
+    val refreshCoinBalance: () -> Unit = {
+        scope.launch {
+            runCatching { repository.getLiveCoinBalance() }
+                .onSuccess { res ->
+                    coinWallet = res.wallet
+                    coinRecharges = res.recharges
+                    coinPayouts = res.payouts
+                    minBankPayoutNgn = res.minBankPayoutNgn
+                    coinPaymentMode = res.paymentMode
+                }
+        }
+    }
+
+    LaunchedEffect(currentUser.uid) {
+        runCatching { repository.getLiveGiftCatalog() }
+            .onSuccess { cat ->
+                giftCatalog = cat.gifts
+                rechargePacks = cat.packs
+                coinValueNgn = cat.coinValueNgn
+                creatorSharePercent = cat.creatorSharePercent
+                coinPaymentMode = cat.paymentMode
+            }
+        runCatching { repository.getLiveCoinBalance() }
+            .onSuccess { res ->
+                coinWallet = res.wallet
+                coinRecharges = res.recharges
+                coinPayouts = res.payouts
+                minBankPayoutNgn = res.minBankPayoutNgn
+                coinPaymentMode = res.paymentMode
+            }
+    }
+
+    val convertEarningsAction: (Int) -> Unit = { amountNgn ->
+        scope.launch {
+            rechargeBusy = true
+            coinError = null
+            coinInfo = null
+            runCatching { repository.convertGiftEarningsToCoins(amountNgn) }
+                .onSuccess { res ->
+                    if (res.ok) {
+                        res.wallet?.let { coinWallet = it }
+                        coinInfo = "Converted ${formatNgnInt(res.convertedNgn)} into +${formatCount(res.creditedCoins)} Live Coins!"
+                        refreshCoinBalance()
+                    } else {
+                        coinError = res.error ?: "Could not convert gift earnings right now."
+                    }
+                }
+                .onFailure { err ->
+                    coinError = err.localizedMessage ?: "Network error while converting gift earnings."
+                }
+            rechargeBusy = false
+        }
+    }
+
+    val withdrawEarningsAction: (Int, String, String, String, String) -> Unit =
+        { amountNgn, bankCode, bankName, accountNumber, accountName ->
+            scope.launch {
+                rechargeBusy = true
+                coinError = null
+                coinInfo = null
+                runCatching {
+                    repository.withdrawGiftEarningsToBank(
+                        amountNgn = amountNgn,
+                        bankCode = bankCode,
+                        bankName = bankName,
+                        accountNumber = accountNumber,
+                        accountName = accountName
+                    )
+                }.onSuccess { res ->
+                    res.wallet?.let { coinWallet = it }
+                    if (res.ok) {
+                        coinInfo = if (res.payout?.status == "completed") {
+                            "${formatNgnInt(amountNgn.toDouble())} sent to ${res.payout.accountName} ($bankName)!"
+                        } else {
+                            "Withdrawal of ${formatNgnInt(amountNgn.toDouble())} to $bankName is processing."
+                        }
+                        refreshCoinBalance()
+                    } else {
+                        coinError = res.error ?: "Could not initiate bank withdrawal right now."
+                        refreshCoinBalance()
+                    }
+                }.onFailure { err ->
+                    coinError = err.localizedMessage ?: "Network error while submitting withdrawal."
+                }
+                rechargeBusy = false
+            }
+        }
+
+    val verifyCoinRefAction: (String) -> Unit = { rawRef ->
+        val clean = rawRef.trim()
+        if (clean.isNotEmpty()) {
+            scope.launch {
+                rechargeBusy = true
+                coinError = null
+                coinInfo = null
+                runCatching { repository.verifyCoinRecharge(clean) }
+                    .onSuccess { res ->
+                        if (res.ok) {
+                            coinWallet = res.wallet
+                            coinInfo = if (res.alreadyCredited) {
+                                "${formatCount(res.creditedCoins)} coins were already credited to your balance."
+                            } else {
+                                "Recharge successful! +${formatCount(res.creditedCoins)} coins added to your Live balance."
+                            }
+                            refreshCoinBalance()
+                        } else {
+                            coinError = res.error ?: "Unable to verify this coin recharge reference."
+                        }
+                    }
+                    .onFailure { err ->
+                        coinError = err.localizedMessage ?: "Unable to verify coin recharge right now."
+                    }
+                rechargeBusy = false
+            }
+        }
+    }
+
+    val startCoinRechargeAction: (String) -> Unit = { packId ->
+        scope.launch {
+            rechargeBusy = true
+            coinError = null
+            coinInfo = null
+            runCatching { repository.initializeCoinRecharge(packId) }
+                .onSuccess { init ->
+                    val parsed = runCatching { Uri.parse(init.authorizationUrl) }.getOrNull()
+                    if (parsed?.scheme?.equals("https", ignoreCase = true) == true &&
+                        !parsed.host.isNullOrBlank()
+                    ) {
+                        coinInfo = "Complete payment in Paystack for ${formatCount(init.coins)} coins..."
+                        CustomTabsIntent.Builder().build().launchUrl(context, parsed)
+                    } else {
+                        coinError = "Blocked unsafe Paystack checkout URL."
+                    }
+                }
+                .onFailure { err ->
+                    coinError = err.localizedMessage ?: "Could not start Paystack coin recharge."
+                }
+            rechargeBusy = false
+        }
+    }
+
+    LaunchedEffect(pendingCoinRef) {
+        val ref = pendingCoinRef?.trim()
+        if (!ref.isNullOrBlank()) {
+            onClearPendingCoinRef()
+            coinSheetInitialTab = "recharge"
+            rechargeSheetOpen = true
+            verifyCoinRefAction(ref)
+        }
+    }
 
     val visibleStreams = remember(liveStreams, blockedUids) {
         liveStreams.filter { it.hostUid !in blockedUids }
@@ -188,6 +372,17 @@ fun LiveScreen(
             profiles = profiles,
             followingIds = followingIds,
             repository = repository,
+            giftCatalog = giftCatalog,
+            coinWallet = coinWallet,
+            coinValueNgn = coinValueNgn,
+            creatorSharePercent = creatorSharePercent,
+            onWalletUpdated = { coinWallet = it },
+            onRefreshBalance = refreshCoinBalance,
+            onOpenRecharge = {
+                coinError = null
+                coinSheetInitialTab = "recharge"
+                rechargeSheetOpen = true
+            },
             onBack = { activeStreamId = null },
             onUpdateLiveLayout = onUpdateLiveLayout,
             onEndLive = onEndLive,
@@ -199,6 +394,34 @@ fun LiveScreen(
             onOpenSendMoney = onOpenSendMoney,
             onViewProfile = onViewProfile
         )
+        if (rechargeSheetOpen) {
+            CoinRechargeSheet(
+                packs = rechargePacks,
+                wallet = coinWallet,
+                recharges = coinRecharges,
+                payouts = coinPayouts,
+                minBankPayoutNgn = minBankPayoutNgn,
+                initialTab = coinSheetInitialTab,
+                coinValueNgn = coinValueNgn,
+                creatorSharePercent = creatorSharePercent,
+                paymentMode = coinPaymentMode,
+                busy = rechargeBusy,
+                errorText = coinError,
+                infoText = coinInfo,
+                onDismiss = { rechargeSheetOpen = false },
+                onSelectPack = startCoinRechargeAction,
+                onVerifyRef = verifyCoinRefAction,
+                onRefresh = refreshCoinBalance,
+                onConvertEarnings = convertEarningsAction,
+                onWithdrawEarnings = withdrawEarningsAction,
+                onLoadBanks = { repository.getNigerianBanks() },
+                onResolveBank = { acct, code, name ->
+                    runCatching { repository.resolveBankAccount(acct, code, name).accountName }
+                },
+                onLoadLeaderboard = { range -> repository.getLiveGiftLeaderboard(range) },
+                onOpenWallet = onOpenWallet
+            )
+        }
         return
     }
 
@@ -318,6 +541,89 @@ fun LiveScreen(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = Slate100)
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column {
+                            Text("Coin Balance", fontSize = 10.sp, color = Slate500)
+                            Text(
+                                text = "${formatCount(coinWallet.coins)} coins",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                color = Slate900
+                            )
+                        }
+                        Column {
+                            Text("Gift Earnings", fontSize = 10.sp, color = Slate500)
+                            Text(
+                                text = formatNgnInt(coinWallet.earnedNgn),
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                color = Emerald700
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = {
+                                coinError = null
+                                coinSheetInitialTab = "recharge"
+                                rechargeSheetOpen = true
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFBBF24), contentColor = Slate900)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("Recharge", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            coinError = null
+                            coinSheetInitialTab = "cashout"
+                            rechargeSheetOpen = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Cash Out Earnings", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Emerald700)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            coinError = null
+                            coinSheetInitialTab = "leaderboard"
+                            rechargeSheetOpen = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.EmojiEvents, contentDescription = null, tint = Amber500, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Leaderboard", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Slate900)
+                    }
+                }
+                if (!coinInfo.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(coinInfo!!, fontSize = 11.sp, color = Emerald700, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -898,6 +1204,35 @@ fun LiveScreen(
             }
         }
     }
+
+    if (rechargeSheetOpen) {
+        CoinRechargeSheet(
+            packs = rechargePacks,
+            wallet = coinWallet,
+            recharges = coinRecharges,
+            payouts = coinPayouts,
+            minBankPayoutNgn = minBankPayoutNgn,
+            initialTab = coinSheetInitialTab,
+            coinValueNgn = coinValueNgn,
+            creatorSharePercent = creatorSharePercent,
+            paymentMode = coinPaymentMode,
+            busy = rechargeBusy,
+            errorText = coinError,
+            infoText = coinInfo,
+            onDismiss = { rechargeSheetOpen = false },
+            onSelectPack = startCoinRechargeAction,
+            onVerifyRef = verifyCoinRefAction,
+            onRefresh = refreshCoinBalance,
+            onConvertEarnings = convertEarningsAction,
+            onWithdrawEarnings = withdrawEarningsAction,
+            onLoadBanks = { repository.getNigerianBanks() },
+            onResolveBank = { acct, code, name ->
+                runCatching { repository.resolveBankAccount(acct, code, name).accountName }
+            },
+            onLoadLeaderboard = { range -> repository.getLiveGiftLeaderboard(range) },
+            onOpenWallet = onOpenWallet
+        )
+    }
 }
 
 @Composable
@@ -930,13 +1265,20 @@ private fun LiveRoomView(
     profiles: List<PublicProfile>,
     followingIds: Set<String>,
     repository: JnRepository,
+    giftCatalog: List<LiveGiftItem>,
+    coinWallet: LiveCoinWallet,
+    coinValueNgn: Int,
+    creatorSharePercent: Int,
+    onWalletUpdated: (LiveCoinWallet) -> Unit,
+    onRefreshBalance: () -> Unit,
+    onOpenRecharge: () -> Unit,
     onBack: () -> Unit,
     onUpdateLiveLayout: suspend (streamId: String, layoutMode: String, broadcastSource: String, gameTitle: String) -> Unit,
     onEndLive: suspend (streamId: String) -> Unit,
     onJoinViewer: suspend (streamId: String) -> Unit,
     onLeaveViewer: suspend (streamId: String) -> Unit,
     onLikeLive: suspend (streamId: String) -> Unit,
-    onSendLiveComment: suspend (streamId: String, text: String) -> Unit,
+    onSendLiveComment: suspend (streamId: String, text: String, kind: String, tipAmount: Double) -> Unit,
     onToggleFollow: (PublicProfile) -> Unit,
     onOpenSendMoney: (PublicProfile) -> Unit,
     onViewProfile: (PublicProfile) -> Unit
@@ -961,6 +1303,13 @@ private fun LiveRoomView(
     var ending by remember { mutableStateOf(false) }
     val chatListState = rememberLazyListState()
 
+    var giftDrawerOpen by remember { mutableStateOf(false) }
+    var sendingGift by remember { mutableStateOf(false) }
+    var giftError by remember { mutableStateOf<String?>(null) }
+    var giftNotice by remember { mutableStateOf<String?>(null) }
+    var streamGiftSummary by remember(stream.id) { mutableStateOf<LiveStreamGiftSummary?>(null) }
+    var activeGiftBanner by remember { mutableStateOf<SentLiveGiftEvent?>(null) }
+
     val socketManager = remember(stream.id) { LiveRoomSocketManager() }
     val wsConnected by socketManager.wsConnected.collectAsState()
     val remoteCamBitmap by socketManager.remoteCamBitmap.collectAsState()
@@ -971,6 +1320,33 @@ private fun LiveRoomView(
     val wsGameTitle by socketManager.gameTitle.collectAsState()
     val wsViewerCount by socketManager.viewerCount.collectAsState()
     val reactionBurst by socketManager.reactionBurst.collectAsState()
+    val incomingGiftEvent by socketManager.giftEvent.collectAsState()
+
+    LaunchedEffect(stream.id) {
+        runCatching { repository.getLiveStreamGiftSummary(stream.id) }
+            .onSuccess { streamGiftSummary = it }
+    }
+
+    LaunchedEffect(incomingGiftEvent?.nonce) {
+        val ev = incomingGiftEvent ?: return@LaunchedEffect
+        activeGiftBanner = ev.gift
+        runCatching { repository.getLiveStreamGiftSummary(stream.id) }
+            .onSuccess { streamGiftSummary = it }
+        if (isHost) {
+            onRefreshBalance()
+        }
+        delay(3600L)
+        if (activeGiftBanner?.id == ev.gift.id) {
+            activeGiftBanner = null
+        }
+    }
+
+    LaunchedEffect(giftNotice) {
+        if (!giftNotice.isNullOrBlank()) {
+            delay(3200L)
+            giftNotice = null
+        }
+    }
 
     val isScreenCapturing by ScreenCaptureService.isCapturing.collectAsState()
     val localGameBitmap by ScreenCaptureService.latestPreview.collectAsState()
@@ -1165,28 +1541,52 @@ private fun LiveRoomView(
                     }
                 }
 
-                if (isHost && isLive) {
-                    Button(
-                        enabled = !ending,
-                        onClick = {
-                            ending = true
-                            scope.launch {
-                                socketManager.sendHostEnded()
-                                ScreenCaptureService.stop(context)
-                                runCatching { onEndLive(stream.id) }
-                                ending = false
-                                onBack()
-                            }
-                        },
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Rose600, contentColor = Color.White)
+                        color = Color(0xFFFBBF24).copy(alpha = 0.2f),
+                        border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.45f)),
+                        modifier = Modifier.clickable { onOpenRecharge() }
                     ) {
-                        Text(if (ending) "Ending..." else "End Live", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.MonetizationOn, contentDescription = "Coins", tint = Color(0xFFFCD34D), modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = formatCount(coinWallet.coins),
+                                color = Color(0xFFFCD34D),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
                     }
-                } else if (!isHost) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { onToggleFollow(hostProfile) }) {
+                    if (isHost && isLive) {
+                        Button(
+                            enabled = !ending,
+                            onClick = {
+                                ending = true
+                                scope.launch {
+                                    socketManager.sendHostEnded()
+                                    ScreenCaptureService.stop(context)
+                                    runCatching { onEndLive(stream.id) }
+                                    ending = false
+                                    onBack()
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Rose600, contentColor = Color.White)
+                        ) {
+                            Text(if (ending) "Ending..." else "End Live", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else if (!isHost) {
+                        TextButton(
+                            onClick = { onToggleFollow(hostProfile) },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
                             Text(
                                 text = if (isFollowing) "Following" else "Follow",
                                 color = if (isFollowing) Color.White.copy(alpha = 0.7f) else Emerald50,
@@ -1196,16 +1596,19 @@ private fun LiveRoomView(
                         }
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = Emerald600,
-                            modifier = Modifier.clickable { onOpenSendMoney(hostProfile) }
+                            color = Color(0xFFFBBF24),
+                            modifier = Modifier.clickable {
+                                giftError = null
+                                giftDrawerOpen = true
+                            }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                Icon(Icons.Default.CardGiftcard, contentDescription = "Send Gift", tint = Slate900, modifier = Modifier.size(13.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Gift", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("Gift", color = Slate900, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
                             }
                         }
                     }
@@ -1272,6 +1675,14 @@ private fun LiveRoomView(
                         )
                     }
                 }
+
+                // Server-verified animated gift banner
+                LiveGiftBannerOverlay(
+                    event = activeGiftBanner,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 10.dp, bottom = 10.dp, end = 52.dp)
+                )
 
                 // Floating Reaction Burst overlay
                 reactionBurst?.let { burst ->
@@ -1405,6 +1816,62 @@ private fun LiveRoomView(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(stageError!!, color = Color(0xFFFCA5A5), fontSize = 11.sp)
             }
+            if (!giftNotice.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(giftNotice!!, color = Color(0xFF6EE7B7), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // Stream Gifts & Top Supporters Bar
+        val sum = streamGiftSummary
+        if (isHost || (sum != null && sum.totalCoins > 0)) {
+            Surface(
+                color = Color.White,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.EmojiEvents, contentDescription = null, tint = Amber500, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = buildString {
+                                    append("${formatCount(sum?.totalCoins ?: 0)} coins gifted")
+                                    if (isHost && coinWallet.earnedNgn > 0) {
+                                        append(" · Earned ${formatNgnInt(coinWallet.earnedNgn)}")
+                                    }
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Slate900
+                            )
+                            Text(
+                                text = sum?.topGifters?.firstOrNull()?.let {
+                                    "Top supporter: ${it.name} (${formatCount(it.coins)}c)"
+                                } ?: "Viewers can send gifts inside this live room ($creatorSharePercent% goes to you)",
+                                fontSize = 10.sp,
+                                color = Slate500,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = { onOpenRecharge() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Recharge", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Emerald700)
+                    }
+                }
+            }
+            HorizontalDivider(color = Slate200)
         }
 
         // Live Room Chat Stream
@@ -1462,7 +1929,7 @@ private fun LiveRoomView(
                         val text = chatDraft.trim()
                         if (text.isBlank()) return@IconButton
                         chatDraft = ""
-                        scope.launch { runCatching { onSendLiveComment(stream.id, text) } }
+                        scope.launch { runCatching { onSendLiveComment(stream.id, text, "chat", 0.0) } }
                     },
                     modifier = Modifier
                         .size(46.dp)
@@ -1472,6 +1939,66 @@ private fun LiveRoomView(
                 }
             }
         }
+    }
+
+    if (giftDrawerOpen) {
+        LiveGiftDrawerSheet(
+            hostName = stream.hostName,
+            gifts = giftCatalog,
+            wallet = coinWallet,
+            coinValueNgn = coinValueNgn,
+            creatorSharePercent = creatorSharePercent,
+            summary = streamGiftSummary,
+            sending = sendingGift,
+            errorText = giftError,
+            onDismiss = { giftDrawerOpen = false },
+            onOpenRecharge = {
+                giftDrawerOpen = false
+                onOpenRecharge()
+            },
+            onSendGift = { gift, qty ->
+                scope.launch {
+                    sendingGift = true
+                    giftError = null
+                    runCatching {
+                        repository.sendLiveGift(
+                            streamId = stream.id,
+                            hostUid = stream.hostUid,
+                            hostName = stream.hostName,
+                            giftId = gift.id,
+                            quantity = qty,
+                            sender = currentUser
+                        )
+                    }.onSuccess { res ->
+                        if (res.ok && res.gift != null) {
+                            res.wallet?.let(onWalletUpdated)
+                            res.summary?.let { streamGiftSummary = it }
+                            giftDrawerOpen = false
+                            val g = res.gift
+                            val qtyLabel = if (g.quantity > 1) "${g.quantity}× " else ""
+                            giftNotice = "Sent $qtyLabel${g.giftEmoji} ${g.giftName} to ${stream.hostName}!"
+                            runCatching {
+                                onSendLiveComment(
+                                    stream.id,
+                                    "Sent $qtyLabel${g.giftEmoji} ${g.giftName} (${formatCount(g.coinsTotal)} coins)",
+                                    "tip",
+                                    g.grossNgn.coerceAtMost(1_000_000.0)
+                                )
+                            }
+                        } else if (res.insufficientCoins) {
+                            giftDrawerOpen = false
+                            onOpenRecharge()
+                        } else {
+                            giftError = res.error ?: "Could not send gift right now."
+                        }
+                    }.onFailure { err ->
+                        giftError = err.localizedMessage ?: "Network error while sending gift."
+                    }
+                    sendingGift = false
+                }
+            },
+            onOpenDirectTip = { onOpenSendMoney(hostProfile) }
+        )
     }
 }
 
@@ -1888,10 +2415,11 @@ private fun encodeLiveBitmapToDataUrl(source: Bitmap, mirrorHorizontally: Boolea
 
 @Composable
 private fun LiveChatBubble(comment: LiveComment) {
+    val isGift = comment.kind == "tip"
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = if (comment.kind == "tip") Emerald50 else Color.White,
-        border = BorderStroke(1.dp, if (comment.kind == "tip") Emerald600.copy(alpha = 0.35f) else Slate200),
+        color = if (isGift) Color(0xFFFFFBEB) else Color.White,
+        border = BorderStroke(1.dp, if (isGift) Color(0xFFFCD34D) else Slate200),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -1901,17 +2429,24 @@ private fun LiveChatBubble(comment: LiveComment) {
             UserAvatar(avatarUrl = comment.authorAvatar, name = comment.authorName, size = 28.dp)
             Spacer(modifier = Modifier.width(8.dp))
             Column {
-                Text(
-                    text = "${comment.authorName} · @${comment.authorHandle}",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    color = Slate900
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isGift) {
+                        Icon(Icons.Default.CardGiftcard, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(13.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = "${comment.authorName} · @${comment.authorHandle}",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = if (isGift) Color(0xFF78350F) else Slate900
+                    )
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = comment.text,
                     fontSize = 13.sp,
-                    color = Slate700
+                    fontWeight = if (isGift) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isGift) Color(0xFF78350F) else Slate700
                 )
             }
         }

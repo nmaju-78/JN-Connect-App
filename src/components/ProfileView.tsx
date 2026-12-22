@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Ban,
+  Bookmark,
   Briefcase,
   Camera,
   Check,
@@ -36,6 +37,7 @@ import type {
   MediaType,
   Page,
   Post,
+  PostCategory,
   PostReaction,
   PrivacyLevel,
   PublicProfile,
@@ -45,6 +47,7 @@ import { Avatar } from './Avatar';
 import { MediaVideo } from './MediaVideo';
 import { MusicAudioBar } from './MusicAudioBar';
 import { PageEditorModal, type PageFormValues } from './PageEditorModal';
+import { ProBadge } from './ProBadge';
 import { ReactionControl, ReactionSummary } from './ReactionControl';
 
 interface ProfileViewProps {
@@ -54,6 +57,8 @@ interface ProfileViewProps {
   pages?: Page[];
   postReactions?: Map<string, PostReaction>;
   likedPostIds?: Set<string>;
+  savedPostIds?: Set<string>;
+  proUids?: Set<string>;
   isFollowing: boolean;
   openEditorOnMount?: boolean;
   onConsumeOpenEditor?: () => void;
@@ -73,12 +78,13 @@ interface ProfileViewProps {
   onOpenSendMoney: (target: PublicProfile) => void;
   onToggleLike?: (postId: string) => Promise<void>;
   onToggleReaction?: (postId: string, emoji: PostReaction) => Promise<void>;
+  onToggleSavePost?: (postId: string, category?: PostCategory) => Promise<boolean>;
   onOpenComments: (postId: string, authorName: string) => void;
   onDeletePost?: (postId: string) => Promise<void>;
   onSignOut: () => Promise<void>;
 }
 
-type ProfileSectionTab = 'posts' | 'photos' | 'videos' | 'pages' | 'about';
+type ProfileSectionTab = 'posts' | 'photos' | 'videos' | 'saved' | 'pages' | 'about';
 
 const PRIVACY_LABELS: Record<PrivacyLevel, string> = {
   public: 'Public',
@@ -105,6 +111,8 @@ export function ProfileView({
   pages = [],
   postReactions,
   likedPostIds,
+  savedPostIds,
+  proUids,
   isFollowing,
   openEditorOnMount = false,
   onConsumeOpenEditor,
@@ -124,6 +132,7 @@ export function ProfileView({
   onOpenSendMoney,
   onToggleLike,
   onToggleReaction,
+  onToggleSavePost,
   onOpenComments,
   onDeletePost,
   onSignOut,
@@ -211,9 +220,16 @@ export function ProfileView({
     [userPosts]
   );
 
+  const savedPosts = useMemo(
+    () => (savedPostIds ? posts.filter((p) => savedPostIds.has(p.id)) : []),
+    [posts, savedPostIds]
+  );
+
   const userVideoIdsKey = useMemo(
-    () => videoPosts.map((p) => p.id).join(','),
-    [videoPosts]
+    () => [...videoPosts, ...(sectionTab === 'saved' ? savedPosts.filter((p) => p.mediaType === 'video') : [])]
+      .map((p) => p.id)
+      .join(','),
+    [videoPosts, savedPosts, sectionTab]
   );
 
   const {
@@ -357,6 +373,8 @@ export function ProfileView({
       ? photoPosts
       : sectionTab === 'videos'
       ? videoPosts
+      : sectionTab === 'saved'
+      ? savedPosts
       : userPosts;
 
   return (
@@ -452,8 +470,9 @@ export function ProfileView({
           </div>
 
           <div className="mt-3">
-            <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 truncate">
-              {targetProfile.displayName}
+            <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 flex items-center gap-1.5 flex-wrap">
+              <span className="truncate">{targetProfile.displayName}</span>
+              <ProBadge uid={targetProfile.uid} proUids={proUids} size="md" showLabel />
             </h1>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
               <span className="font-mono text-slate-600">@{targetProfile.handle}</span>
@@ -568,6 +587,7 @@ export function ProfileView({
               { id: 'posts', label: 'Posts' },
               { id: 'photos', label: `Photos (${photoPosts.length})` },
               { id: 'videos', label: `Reels (${videoPosts.length})` },
+              ...(isMe ? [{ id: 'saved' as ProfileSectionTab, label: `Saved (${savedPosts.length})` }] : []),
               { id: 'pages', label: `Pages (${profilePages.length})` },
               { id: 'about', label: 'About' },
             ] as Array<{ id: ProfileSectionTab; label: string }>
@@ -833,11 +853,13 @@ export function ProfileView({
         </div>
       )}
 
-      {/* Posts / Videos Feed */}
-      {(sectionTab === 'posts' || sectionTab === 'videos') && (
+      {/* Posts / Videos / Saved Feed */}
+      {(sectionTab === 'posts' || sectionTab === 'videos' || sectionTab === 'saved') && (
         <div className="bg-white rounded-2xl border border-slate-200/85 p-4 sm:p-5 shadow-2xs">
           <h2 className="font-display text-base font-bold text-slate-900 mb-4">
-            {sectionTab === 'videos'
+            {sectionTab === 'saved'
+              ? 'Saved Posts & Reels'
+              : sectionTab === 'videos'
               ? isMe
                 ? 'Your Video Reels'
                 : `Reels by ${targetProfile.displayName}`
@@ -847,7 +869,11 @@ export function ProfileView({
           </h2>
           {visibleFeedList.length === 0 ? (
             <p className="text-sm text-slate-500 py-6 text-center">
-              {sectionTab === 'videos' ? 'No video reels uploaded yet.' : 'No posts published yet.'}
+              {sectionTab === 'saved'
+                ? 'No saved posts or reels yet. Tap the bookmark icon on any post in your feed to save it here.'
+                : sectionTab === 'videos'
+                ? 'No video reels uploaded yet.'
+                : 'No posts published yet.'}
             </p>
           ) : (
             <div className="space-y-4">
@@ -936,25 +962,45 @@ export function ProfileView({
                       </div>
                       <span>{formatRelativeTime(post.createdAt)}</span>
                     </div>
-                    {(onToggleReaction || onToggleLike) && (
-                      <div className="mt-2.5 pt-2 grid grid-cols-2 border-t border-slate-200/70">
-                        <ReactionControl
-                          userReaction={userReaction}
-                          likesCount={post.likesCount}
-                          onReact={(emoji) =>
-                            onToggleReaction
-                              ? onToggleReaction(post.id, emoji)
-                              : onToggleLike?.(post.id)
-                          }
-                        />
+                    {(onToggleReaction || onToggleLike || onToggleSavePost) && (
+                      <div className="mt-2.5 pt-2 flex items-center gap-1 border-t border-slate-200/70">
+                        {(onToggleReaction || onToggleLike) && (
+                          <div className="flex-1 min-w-0">
+                            <ReactionControl
+                              userReaction={userReaction}
+                              likesCount={post.likesCount}
+                              onReact={(emoji) =>
+                                onToggleReaction
+                                  ? onToggleReaction(post.id, emoji)
+                                  : onToggleLike?.(post.id)
+                              }
+                            />
+                          </div>
+                        )}
                         <button
                           type="button"
                           onClick={() => onOpenComments(post.id, post.authorName)}
-                          className="min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                          className="flex-1 min-w-0 min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
                         >
                           <MessageCircle className="w-4 h-4" />
                           <span>Comment</span>
                         </button>
+                        {onToggleSavePost && (
+                          <button
+                            type="button"
+                            onClick={() => void onToggleSavePost(post.id, post.category)}
+                            aria-label={savedPostIds?.has(post.id) ? 'Remove bookmark' : 'Save post'}
+                            className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                              savedPostIds?.has(post.id)
+                                ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                                : 'text-slate-500 hover:bg-slate-100'
+                            }`}
+                          >
+                            <Bookmark
+                              className={`w-4 h-4 ${savedPostIds?.has(post.id) ? 'fill-current' : ''}`}
+                            />
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

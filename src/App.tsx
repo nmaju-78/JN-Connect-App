@@ -1,18 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Bell,
   Clapperboard,
+  Crown,
   Flag,
   Home,
   Loader2,
+  Megaphone,
   MessageSquare,
   Plus,
   Radio,
   Search,
   Settings,
   User,
+  UserPlus,
   Wallet as WalletIcon,
   X,
 } from 'lucide-react';
+import { AdsStudioModal } from './components/AdsStudioModal';
 import { AuthGate } from './components/AuthGate';
 import { Avatar } from './components/Avatar';
 import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
@@ -20,21 +25,29 @@ import { CommentsSheet } from './components/CommentsSheet';
 import { ComposeModal } from './components/ComposeModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FeedView } from './components/FeedView';
+import { FindFriendsView } from './components/FindFriendsView';
 import { LiveView } from './components/LiveView';
 import { MessagesView } from './components/MessagesView';
+import { NotificationsView } from './components/NotificationsView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PagesView } from './components/PagesView';
+import { ProBadge } from './components/ProBadge';
 import { ProfileView } from './components/ProfileView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReelsView } from './components/ReelsView';
 import { SettingsView } from './components/SettingsView';
+import { SubscriptionView, type MonetizeHubTab } from './components/SubscriptionView';
 import { WalletView, type WalletActionMode } from './components/WalletView';
 import { FIRESTORE_QUOTA_UPGRADE_URL } from './firebase';
 import { useAuthAndProfile } from './hooks/useAuthAndProfile';
 import { useChatRealtime, type ChatCallEvent, type ChatCallMode } from './hooks/useChatRealtime';
+import { useExtraFeatures } from './hooks/useExtraFeatures';
+import { useLiveGifts } from './hooks/useLiveGifts';
+import { useMonetization } from './hooks/useMonetization';
 import { useSocialData } from './hooks/useSocialData';
+import { useSubscription } from './hooks/useSubscription';
 import { syncWebPushIfSubscribed } from './lib/pushNotifications';
-import type { AppTab, MediaType, Page, PublicProfile } from './types';
+import type { AppTab, BoostPostDraft, FeedAdItem, MediaType, Page, PublicProfile } from './types';
 
 function JnConnectShell() {
   const {
@@ -144,6 +157,11 @@ function JnConnectShell() {
     subscribeCallEvents,
   } = useChatRealtime(user?.uid || null);
 
+  const extra = useExtraFeatures(user, profile);
+  const subscription = useSubscription(user);
+  const monetization = useMonetization(user, subscription.status.isOwner, subscription.status.isPro);
+  const liveGifts = useLiveGifts(user);
+
   const unreadMessagesCount = conversations.reduce((sum, conv) => {
     if (!profile) return sum;
     const isA = conv.participantA === profile.uid;
@@ -179,6 +197,9 @@ function JnConnectShell() {
   } | null>(null);
   const [returnPaystackRef, setReturnPaystackRef] = useState<string | null>(null);
   const [autoPrepareZip, setAutoPrepareZip] = useState(false);
+  const [monetizeTab, setMonetizeTab] = useState<MonetizeHubTab>('pro');
+  const [adsStudioOpen, setAdsStudioOpen] = useState(false);
+  const [adsStudioDraft, setAdsStudioDraft] = useState<BoostPostDraft | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [incomingCall, setIncomingCall] = useState<ActiveCallSession | null>(null);
   const activeCallRef = useRef<ActiveCallSession | null>(null);
@@ -236,7 +257,7 @@ function JnConnectShell() {
         setIncomingCall({
           callId,
           peer: peerProfile,
-          mode: ev.callMode === 'video' ? 'video' : 'audio',
+          mode: ev.callMode === 'video' || ev.mode === 'video' ? 'video' : 'audio',
           direction: 'incoming',
           status: 'ringing',
         });
@@ -250,21 +271,50 @@ function JnConnectShell() {
   useEffect(() => {
     const validTabs = new Set<AppTab>([
       'feed',
+      'friends',
       'live',
       'pages',
       'reels',
       'wallet',
       'messages',
+      'notifications',
+      'pro',
       'profile',
       'settings',
     ]);
     const params = new URLSearchParams(window.location.search);
+    const coinRef = params.get('coinRef');
+    const subRef = params.get('subRef');
+    const adRef = params.get('adRef');
     const psRef = params.get('reference') || params.get('trxref');
     const wantsExportZip = params.get('export') === 'zip' || params.get('downloadZip') === '1';
     const tabParam = params.get('tab') as AppTab | null;
     let urlChanged = false;
 
-    if (psRef && /^[a-zA-Z0-9_-]{6,100}$/.test(psRef)) {
+    if (coinRef && /^[a-zA-Z0-9_-]{6,100}$/.test(coinRef)) {
+      setActiveTab('live');
+      void liveGifts.verifyCoinRechargeRef(coinRef);
+      params.delete('coinRef');
+      params.delete('reference');
+      params.delete('trxref');
+      urlChanged = true;
+    } else if (adRef && /^[a-zA-Z0-9_-]{6,100}$/.test(adRef)) {
+      setMonetizeTab('advertise');
+      setActiveTab('pro');
+      void monetization.verifyAdRef(adRef);
+      params.delete('adRef');
+      params.delete('reference');
+      params.delete('trxref');
+      urlChanged = true;
+    } else if (subRef && /^[a-zA-Z0-9_-]{6,100}$/.test(subRef)) {
+      setMonetizeTab('pro');
+      setActiveTab('pro');
+      void subscription.verifySubscriptionRef(subRef);
+      params.delete('subRef');
+      params.delete('reference');
+      params.delete('trxref');
+      urlChanged = true;
+    } else if (psRef && /^[a-zA-Z0-9_-]{6,100}$/.test(psRef)) {
       setReturnPaystackRef(psRef);
       setActiveTab('wallet');
       params.delete('reference');
@@ -288,17 +338,20 @@ function JnConnectShell() {
       const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
       window.history.replaceState({}, '', nextUrl);
     }
-  }, []);
+  }, [user?.uid]);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const validTabs = new Set<AppTab>([
       'feed',
+      'friends',
       'live',
       'pages',
       'reels',
       'wallet',
       'messages',
+      'notifications',
+      'pro',
       'profile',
       'settings',
     ]);
@@ -410,6 +463,57 @@ function JnConnectShell() {
     setActiveTab('settings');
   };
 
+  const openMonetizeHub = (initial: MonetizeHubTab = 'pro') => {
+    setMonetizeTab(initial === 'owner' && !subscription.status.isOwner ? 'pro' : initial);
+    setActiveTab('pro');
+  };
+
+  const openAdsStudio = (draft?: BoostPostDraft) => {
+    monetization.clearFeedback();
+    setAdsStudioDraft(draft || null);
+    setAdsStudioOpen(true);
+  };
+
+  const handleAdClick = async (ad: FeedAdItem) => {
+    const resolved = (await monetization.recordClick(ad.id)) || ad.targetUrl;
+    if (!resolved) return;
+    if (resolved === 'app:pro') {
+      openMonetizeHub('pro');
+      return;
+    }
+    if (resolved === 'app:ads') {
+      openAdsStudio();
+      return;
+    }
+    if (resolved.startsWith('app:profile:')) {
+      const targetUid = resolved.slice('app:profile:'.length);
+      const found = profiles.find((p) => p.uid === targetUid);
+      if (found) openProfileView(found);
+      return;
+    }
+    if (resolved.startsWith('app:')) {
+      const mapped = resolved.slice(4) as AppTab;
+      if (['feed', 'friends', 'live', 'pages', 'reels', 'wallet', 'messages'].includes(mapped)) {
+        switchMainTab(mapped);
+      }
+      return;
+    }
+    try {
+      const parsed = new URL(resolved);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        const link = document.createElement('a');
+        link.href = parsed.toString();
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+    } catch {
+      // Ignore invalid URL
+    }
+  };
+
   const handleStartCall = (target: PublicProfile, mode: ChatCallMode) => {
     if (!profile || activeCall || target.uid === profile.uid) return;
     const callId = `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -417,10 +521,14 @@ function JnConnectShell() {
       type: 'call-invite',
       targetUid: target.uid,
       callId,
+      callMode: mode,
       mode,
       callerName: profile.displayName,
+      fromName: profile.displayName,
       callerHandle: profile.handle,
+      fromHandle: profile.handle,
       callerAvatar: profile.avatarUrl && !profile.avatarUrl.startsWith('data:') ? profile.avatarUrl : '',
+      fromAvatar: profile.avatarUrl && !profile.avatarUrl.startsWith('data:') ? profile.avatarUrl : '',
     });
     if (!sent) return;
     setActiveCall({
@@ -438,6 +546,8 @@ function JnConnectShell() {
       type: 'call-accept',
       targetUid: incomingCall.peer.uid,
       callId: incomingCall.callId,
+      callMode: incomingCall.mode,
+      mode: incomingCall.mode,
     });
     setActiveCall({
       ...incomingCall,
@@ -453,6 +563,16 @@ function JnConnectShell() {
       targetUid: incomingCall.peer.uid,
       callId: incomingCall.callId,
     });
+    if (profile) {
+      void extra.recordCallLog({
+        callId: incomingCall.callId,
+        caller: incomingCall.peer,
+        callee: profile,
+        mode: incomingCall.mode,
+        status: 'declined',
+        durationSec: 0,
+      });
+    }
     setIncomingCall(null);
   };
 
@@ -464,6 +584,16 @@ function JnConnectShell() {
     setActiveCall(null);
     if (!ended || loggedCallIdsRef.current.has(ended.callId)) return;
     loggedCallIdsRef.current.add(ended.callId);
+    if (profile) {
+      void extra.recordCallLog({
+        callId: ended.callId,
+        caller: ended.direction === 'outgoing' ? profile : ended.peer,
+        callee: ended.direction === 'outgoing' ? ended.peer : profile,
+        mode: ended.mode,
+        status: outcome,
+        durationSec,
+      });
+    }
     if (ended.direction === 'outgoing') {
       const m = Math.floor(Math.max(0, durationSec) / 60);
       const s = Math.max(0, durationSec) % 60;
@@ -478,6 +608,15 @@ function JnConnectShell() {
           ? `Unanswered ${callLabel.toLowerCase()} (offline)`
           : `Missed ${callLabel.toLowerCase()}`;
       void sendDirectMessage(ended.peer, summary, 'call', 0).catch(() => undefined);
+      if (outcome === 'missed' || outcome === 'unavailable') {
+        void extra.createNotification({
+          targetUid: ended.peer.uid,
+          type: 'call',
+          title: `Missed ${callLabel.toLowerCase()}`,
+          body: `${profile?.displayName || 'Someone'} tried calling you.`,
+          targetTab: 'messages',
+        });
+      }
     }
   };
 
@@ -506,12 +645,12 @@ function JnConnectShell() {
 
   const topTabs: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
     { id: 'feed', label: 'Home', icon: Home },
+    { id: 'friends', label: 'Add Friends', icon: UserPlus },
     { id: 'pages', label: 'Pages', icon: Flag },
     { id: 'live', label: 'Live', icon: Radio },
     { id: 'reels', label: 'Reels', icon: Clapperboard },
     { id: 'messages', label: 'Messages', icon: MessageSquare },
     { id: 'wallet', label: 'Wallet', icon: WalletIcon },
-    { id: 'profile', label: 'Profile', icon: User },
   ];
 
   return (
@@ -590,8 +729,8 @@ function JnConnectShell() {
           })}
         </nav>
 
-        {/* Right: Create, Wallet, Settings, Profile */}
-        <div className="flex items-center justify-end gap-2 w-[290px] shrink-0">
+        {/* Right: Create, Notifications, Pro, Settings, Profile */}
+        <div className="flex items-center justify-end gap-1.5 w-[290px] shrink-0">
           <button
             type="button"
             onClick={() => openCompose('photo')}
@@ -603,11 +742,36 @@ function JnConnectShell() {
 
           <button
             type="button"
-            onClick={() => switchMainTab('wallet')}
-            className="h-9 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            onClick={() => switchMainTab('notifications')}
+            aria-label="Notifications"
+            title="Notifications"
+            className={`relative h-9 w-9 rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
+              activeTab === 'notifications'
+                ? 'bg-emerald-50 text-emerald-700'
+                : 'bg-[#F0F2F5] hover:bg-slate-200 text-slate-700'
+            }`}
           >
-            <WalletIcon className="w-3.5 h-3.5" />
-            <span>Wallet</span>
+            <Bell className="w-4 h-4" />
+            {extra.unreadNotifCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[9px] font-bold flex items-center justify-center ring-2 ring-white">
+                {extra.unreadNotifCount > 9 ? '9+' : extra.unreadNotifCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => switchMainTab('pro')}
+            aria-label="JN Pro"
+            title={subscription.status.isOwner ? 'JN Pro (Owner)' : subscription.status.isPro ? 'JN Pro Active' : 'Upgrade to JN Pro'}
+            className={`h-9 px-2.5 rounded-xl flex items-center gap-1 text-xs font-bold cursor-pointer transition-colors ${
+              activeTab === 'pro' || subscription.status.isPro
+                ? 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                : 'bg-[#F0F2F5] hover:bg-amber-50 text-slate-700'
+            }`}
+          >
+            <Crown className="w-3.5 h-3.5" />
+            <span>Pro</span>
           </button>
 
           <button
@@ -648,45 +812,57 @@ function JnConnectShell() {
             </span>
           </button>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <PWAInstallButton variant="compact" />
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => switchMainTab('friends')}
+              aria-label="Add Friends"
+              className={`min-h-[36px] px-2 rounded-xl flex items-center gap-1 text-[11px] font-bold cursor-pointer transition-colors ${
+                activeTab === 'friends'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+              }`}
+            >
+              <UserPlus className="w-3.5 h-3.5 shrink-0" />
+              <span className="whitespace-nowrap">Add Friends</span>
+            </button>
 
             <button
               type="button"
-              onClick={() => switchMainTab('pages')}
-              aria-label="Pages"
-              className={`min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
-                activeTab === 'pages'
+              onClick={() => switchMainTab('notifications')}
+              aria-label="Notifications"
+              className={`relative min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
+                activeTab === 'notifications'
                   ? 'bg-emerald-50 text-emerald-700'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
-              <Flag className="w-4 h-4" />
+              <Bell className="w-4 h-4" />
+              {extra.unreadNotifCount > 0 && (
+                <span className="absolute top-1 right-1 min-w-[14px] h-3.5 px-1 rounded-full bg-rose-600 text-white text-[8px] font-bold flex items-center justify-center">
+                  {extra.unreadNotifCount > 9 ? '9+' : extra.unreadNotifCount}
+                </span>
+              )}
             </button>
 
             <button
               type="button"
-              onClick={() => switchMainTab('wallet')}
-              className="min-h-[36px] px-2.5 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              onClick={() => switchMainTab('pro')}
+              aria-label="JN Pro"
+              className={`min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
+                activeTab === 'pro' || subscription.status.isPro
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'text-amber-600 hover:bg-amber-50'
+              }`}
             >
-              <WalletIcon className="w-3.5 h-3.5" />
-              <span>Wallet</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openSettings('menu')}
-              aria-label="Settings"
-              className="min-h-[40px] min-w-[40px] rounded-xl text-slate-600 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
-            >
-              <Settings className="w-4 h-4" />
+              <Crown className="w-4 h-4" />
             </button>
 
             <button
               type="button"
               onClick={() => openProfileView(profile)}
               aria-label="Open profile"
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center cursor-pointer"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center cursor-pointer"
             >
               <Avatar src={profile.avatarUrl} name={profile.displayName} size="xs" />
             </button>
@@ -744,11 +920,14 @@ function JnConnectShell() {
               {(
                 [
                   { id: 'feed', label: 'News Feed', icon: Home },
+                  { id: 'friends', label: 'Add Friends', icon: UserPlus },
+                  { id: 'notifications', label: 'Notifications', icon: Bell },
                   { id: 'pages', label: 'Pages', icon: Flag },
                   { id: 'live', label: 'Live Broadcasts', icon: Radio },
                   { id: 'reels', label: 'Video & Reels', icon: Clapperboard },
                   { id: 'messages', label: 'Messenger', icon: MessageSquare },
                   { id: 'wallet', label: 'JN Naira Wallet', icon: WalletIcon },
+                  { id: 'pro', label: subscription.status.isOwner ? 'Pro & Revenue' : 'Pro & Ads', icon: Crown },
                   { id: 'profile', label: 'Profile', icon: User },
                   { id: 'settings', label: 'Settings & Privacy', icon: Settings },
                 ] as Array<{ id: AppTab; label: string; icon: typeof Home }>
@@ -760,7 +939,7 @@ function JnConnectShell() {
                     key={item.id}
                     type="button"
                     onClick={() => switchMainTab(item.id)}
-                    className={`w-full min-h-[46px] px-3.5 rounded-2xl flex items-center justify-between gap-3 text-sm font-semibold transition-colors cursor-pointer ${
+                    className={`w-full min-h-[42px] px-3.5 rounded-2xl flex items-center justify-between gap-3 text-sm font-semibold transition-colors cursor-pointer ${
                       active
                         ? 'bg-emerald-600 text-white shadow-2xs'
                         : 'text-slate-700 hover:bg-white hover:text-slate-900'
@@ -770,6 +949,15 @@ function JnConnectShell() {
                       <Icon className="w-5 h-5 shrink-0" />
                       <span className="truncate">{item.label}</span>
                     </span>
+                    {item.id === 'notifications' && extra.unreadNotifCount > 0 && (
+                      <span
+                        className={`text-[11px] font-mono-num px-2 py-0.5 rounded-md font-bold ${
+                          active ? 'bg-white/20 text-white' : 'bg-rose-600 text-white'
+                        }`}
+                      >
+                        {extra.unreadNotifCount > 99 ? '99+' : extra.unreadNotifCount}
+                      </span>
+                    )}
                     {item.id === 'live' && activeLiveCount > 0 && (
                       <span
                         className={`text-[11px] font-mono-num px-2 py-0.5 rounded-md ${
@@ -786,6 +974,21 @@ function JnConnectShell() {
                         }`}
                       >
                         {unreadMessagesCount > 99 ? '99+' : unreadMessagesCount}
+                      </span>
+                    )}
+                    {item.id === 'pro' && (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                          active
+                            ? 'bg-white/20 text-white'
+                            : subscription.status.isOwner
+                            ? 'bg-amber-100 text-amber-800'
+                            : subscription.status.isPro
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-50 text-amber-700'
+                        }`}
+                      >
+                        {subscription.status.isOwner ? 'OWNER' : subscription.status.isPro ? 'ACTIVE' : 'UPGRADE'}
                       </span>
                     )}
                   </button>
@@ -822,6 +1025,7 @@ function JnConnectShell() {
               posts={posts}
               profiles={profiles}
               pages={pages}
+              liveStreams={liveStreams}
               followingIds={followingIds}
               likedPostIds={likedPostIds}
               postReactions={postReactions}
@@ -830,6 +1034,11 @@ function JnConnectShell() {
               loading={loadingFeed}
               searchQuery={feedSearch}
               activeLiveCount={activeLiveCount}
+              isPro={subscription.status.isPro}
+              feedAds={monetization.feedAds}
+              adsFrequency={monetization.adConfig.adsFrequency}
+              adsenseClientId={monetization.adConfig.adsenseClientId}
+              adsenseSlotId={monetization.adConfig.adsenseSlotId}
               onClearSearch={() => setFeedSearch('')}
               onOpenCompose={(type) => openCompose(type, null)}
               onOpenLive={() => switchMainTab('live')}
@@ -840,13 +1049,116 @@ function JnConnectShell() {
               onGetStoryViewers={getStoryViewers}
               onSendStoryReply={(target, text) => sendDirectMessage(target, text, 'text', 0)}
               onToggleLike={toggleLike}
-              onToggleReaction={toggleReaction}
+              onToggleReaction={async (postId, emoji) => {
+                await toggleReaction(postId, emoji);
+                const post = posts.find((p) => p.id === postId);
+                if (post && post.authorUid !== profile.uid) {
+                  void extra.createNotification({
+                    targetUid: post.authorUid,
+                    type: 'like',
+                    title: `${profile.displayName} reacted ${emoji}`,
+                    body: post.caption ? post.caption.slice(0, 80) : 'Reacted to your post.',
+                    targetTab: 'feed',
+                    targetRefId: postId,
+                  });
+                }
+              }}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
-              onToggleFollow={toggleFollow}
+              onToggleFollow={async (target) => {
+                const wasFollowing = followingIds.has(target.uid);
+                await toggleFollow(target);
+                if (!wasFollowing && target.uid !== profile.uid) {
+                  void extra.createNotification({
+                    targetUid: target.uid,
+                    type: 'follow',
+                    title: `${profile.displayName} followed you`,
+                    body: `@${profile.handle} is now following you.`,
+                    targetTab: 'friends',
+                  });
+                }
+              }}
               onOpenChat={openChatWith}
               onOpenSendMoney={openSendMoneyTo}
               onViewProfile={openProfileView}
+              onOpenFriends={() => switchMainTab('friends')}
+              onOpenPro={() => openMonetizeHub('pro')}
+              onOpenAdsStudio={openAdsStudio}
+              onAdImpression={(adId) => void monetization.recordImpression(adId)}
+              onAdClick={handleAdClick}
+              savedPostIds={extra.savedPostIds}
+              proUids={subscription.proUids}
+              onToggleSavePost={extra.toggleSavePost}
+            />
+          )}
+
+          {activeTab === 'friends' && (
+            <FindFriendsView
+              currentUser={profile}
+              profiles={profiles}
+              followingIds={followingIds}
+              onlineUids={onlineUids}
+              proUids={subscription.proUids}
+              onToggleFollow={async (target) => {
+                const wasFollowing = followingIds.has(target.uid);
+                await toggleFollow(target);
+                if (!wasFollowing && target.uid !== profile.uid) {
+                  void extra.createNotification({
+                    targetUid: target.uid,
+                    type: 'follow',
+                    title: `${profile.displayName} followed you`,
+                    body: `@${profile.handle} is now following you.`,
+                    targetTab: 'friends',
+                  });
+                }
+              }}
+              onOpenChat={openChatWith}
+              onOpenSendMoney={openSendMoneyTo}
+              onViewProfile={openProfileView}
+            />
+          )}
+
+          {activeTab === 'notifications' && (
+            <NotificationsView
+              notifications={extra.notifications}
+              unreadCount={extra.unreadNotifCount}
+              onMarkRead={extra.markNotificationRead}
+              onMarkAllRead={extra.markAllNotificationsRead}
+              onDeleteNotification={extra.deleteNotification}
+              onNavigateTab={(tab) => switchMainTab(tab)}
+            />
+          )}
+
+          {activeTab === 'pro' && (
+            <SubscriptionView
+              initialTab={monetizeTab}
+              status={subscription.status}
+              plans={subscription.plans}
+              featureList={subscription.featureList}
+              adPackages={monetization.packages}
+              myCampaigns={monetization.myCampaigns}
+              ownerDashboard={monetization.ownerDashboard}
+              previewAdsAsOwner={monetization.previewAdsAsOwner}
+              onTogglePreviewAdsAsOwner={monetization.setPreviewAdsAsOwner}
+              busy={subscription.busy}
+              adBusy={monetization.busy}
+              error={subscription.error}
+              adError={monetization.error}
+              info={subscription.info}
+              adInfo={monetization.info}
+              onStartCheckout={subscription.startCheckout}
+              onVerifyRef={subscription.verifySubscriptionRef}
+              onVerifyAdRef={monetization.verifyAdRef}
+              onOpenAdsStudio={() => openAdsStudio()}
+              onCreateOwnerAd={monetization.createOwnerAd}
+              onUpdateOwnerAdStatus={monetization.updateOwnerAdStatus}
+              onDeleteOwnerAd={monetization.deleteOwnerAd}
+              onSaveMonetizationSettings={monetization.saveMonetizationSettings}
+              onRefreshOwnerDashboard={monetization.refreshOwnerDashboard}
+              onClearFeedback={() => {
+                subscription.clearFeedback();
+                monetization.clearFeedback();
+              }}
             />
           )}
 
@@ -892,8 +1204,10 @@ function JnConnectShell() {
               onSendLiveComment={sendLiveComment}
               onToggleFollow={toggleFollow}
               onOpenSendMoney={openSendMoneyTo}
+              onOpenWallet={() => switchMainTab('wallet')}
               onViewProfile={openProfileView}
               onOpenCompose={openCompose}
+              liveGifts={liveGifts}
             />
           )}
 
@@ -948,6 +1262,9 @@ function JnConnectShell() {
               onCheckBankReceiveDeposits={checkBankReceiveDeposits}
               onExecuteTransaction={executeWalletTransaction}
               onVerifyBiometric={verifyWalletBiometric}
+              isPro={subscription.status.isPro}
+              dailyBankTransferLimit={subscription.status.limits.dailyBankTransferNgn}
+              onOpenPro={() => switchMainTab('pro')}
             />
           )}
 
@@ -960,8 +1277,28 @@ function JnConnectShell() {
               onlineUids={onlineUids}
               typingByConv={typingByConv}
               liveReadByConv={liveReadByConv}
+              callLogs={extra.callLogs}
+              missedCallsCount={extra.missedCallsCount}
+              groupChats={extra.groupChats}
+              activeGroupId={extra.activeGroupId}
+              groupMessages={extra.groupMessages}
+              proUids={subscription.proUids}
+              isPro={subscription.status.isPro}
+              maxGroupMembers={subscription.status.limits.maxGroupMembers}
+              maxGroupsCreated={subscription.status.limits.maxGroupsCreated}
               onSelectTarget={setChatTarget}
-              onSendMessage={sendDirectMessage}
+              onSendMessage={async (target, text, type, amount, options) => {
+                await sendDirectMessage(target, text, type, amount, options);
+                if (target.uid !== profile.uid && type !== 'call') {
+                  void extra.createNotification({
+                    targetUid: target.uid,
+                    type: 'message',
+                    title: profile.displayName,
+                    body: text.slice(0, 120) || 'Sent you a message.',
+                    targetTab: 'messages',
+                  });
+                }
+              }}
               onMarkConversationRead={markConversationRead}
               onToggleReaction={toggleMessageReaction}
               onEditMessage={editDirectMessage}
@@ -970,6 +1307,14 @@ function JnConnectShell() {
               onSendReadPing={sendChatReadPing}
               onSendPaymentInChat={openSendMoneyTo}
               onStartCall={handleStartCall}
+              onDeleteCallLog={extra.deleteCallLog}
+              onSelectGroup={extra.setActiveGroupId}
+              onCreateGroup={extra.createGroupChat}
+              onSendGroupMessage={extra.sendGroupMessage}
+              onCreateGroupPoll={extra.createGroupPoll}
+              onVoteGroupPoll={extra.voteOnGroupPoll}
+              onAddGroupMember={extra.addGroupMember}
+              onOpenPro={() => switchMainTab('pro')}
             />
           )}
 
@@ -982,6 +1327,8 @@ function JnConnectShell() {
               pages={pages}
               postReactions={postReactions}
               likedPostIds={likedPostIds}
+              savedPostIds={extra.savedPostIds}
+              proUids={subscription.proUids}
               isFollowing={followingIds.has(activeProfileTarget.uid)}
               openEditorOnMount={openProfileEditor}
               onConsumeOpenEditor={() => setOpenProfileEditor(false)}
@@ -1008,6 +1355,7 @@ function JnConnectShell() {
               onOpenSendMoney={openSendMoneyTo}
               onToggleLike={toggleLike}
               onToggleReaction={toggleReaction}
+              onToggleSavePost={extra.toggleSavePost}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
               onSignOut={logout}
@@ -1089,9 +1437,18 @@ function JnConnectShell() {
           </div>
 
           <div className="bg-white rounded-2xl border border-slate-200/85 p-4 shadow-2xs">
-            <h2 className="font-display text-sm font-bold text-slate-900 mb-3">
-              People You May Know
-            </h2>
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <h2 className="font-display text-sm font-bold text-slate-900">
+                Add Friends
+              </h2>
+              <button
+                type="button"
+                onClick={() => switchMainTab('friends')}
+                className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+              >
+                See All
+              </button>
+            </div>
             {discoverRightRail.length === 0 ? (
               <p className="text-xs text-slate-500 leading-relaxed">
                 Share JN CONNECT with friends to message, follow, and transfer Naira instantly.
@@ -1109,9 +1466,12 @@ function JnConnectShell() {
                       >
                         <Avatar src={person.avatarUrl} name={person.displayName} size="sm" />
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-slate-900 truncate">
-                            {person.displayName}
-                          </p>
+                          <div className="flex items-center gap-1">
+                            <p className="text-xs font-bold text-slate-900 truncate">
+                              {person.displayName}
+                            </p>
+                            <ProBadge uid={person.uid} proUids={subscription.proUids} size="xs" />
+                          </div>
                           <p className="text-[11px] text-slate-500 truncate">@{person.handle}</p>
                         </div>
                       </button>
@@ -1120,17 +1480,49 @@ function JnConnectShell() {
                         onClick={() => void toggleFollow(person)}
                         className={`min-h-[34px] px-3 rounded-xl text-xs font-semibold shrink-0 cursor-pointer transition-colors ${
                           isFollowing
-                            ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                            : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                            ? 'bg-slate-100 text-slate-700 hover:bg-rose-50 hover:text-rose-700'
+                            : 'bg-emerald-600 text-white hover:bg-emerald-700'
                         }`}
                       >
-                        {isFollowing ? 'Following' : 'Follow'}
+                        {isFollowing ? 'Unfollow' : 'Follow'}
                       </button>
                     </div>
                   );
                 })}
               </div>
             )}
+          </div>
+
+          <div className="bg-white rounded-2xl border border-slate-200/85 p-4 shadow-2xs space-y-2.5">
+            <div className="flex items-center gap-2">
+              <Megaphone className="w-4 h-4 text-emerald-700 shrink-0" />
+              <h2 className="font-display text-sm font-bold text-slate-900">
+                {subscription.status.isOwner ? 'Monetize JN CONNECT' : 'Advertise & JN Pro'}
+              </h2>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {subscription.status.isOwner
+                ? 'Manage sponsors, AdSense settings, subscriptions, and total revenue.'
+                : 'Promote your business in the feed from ₦1,500 or upgrade to JN Pro for an ad-free experience.'}
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => openAdsStudio()}
+                className="min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Create Ad
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openMonetizeHub(subscription.status.isOwner ? 'owner' : 'pro')
+                }
+                className="min-h-[38px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer transition-colors"
+              >
+                {subscription.status.isOwner ? 'Revenue' : 'Go Pro'}
+              </button>
+            </div>
           </div>
         </aside>
       </div>
@@ -1202,9 +1594,9 @@ function JnConnectShell() {
           >
             <div className="relative">
               <MessageSquare className="w-5 h-5" />
-              {unreadMessagesCount > 0 && (
-                <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-emerald-600 text-white text-[9px] font-bold flex items-center justify-center">
-                  {unreadMessagesCount > 9 ? '9+' : unreadMessagesCount}
+              {(unreadMessagesCount + extra.missedCallsCount) > 0 && (
+                <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[9px] font-bold flex items-center justify-center">
+                  {(unreadMessagesCount + extra.missedCallsCount) > 9 ? '9+' : (unreadMessagesCount + extra.missedCallsCount)}
                 </span>
               )}
             </div>
@@ -1235,6 +1627,23 @@ function JnConnectShell() {
           postAuthorName={commentsTarget.authorName}
           onClose={() => setCommentsTarget(null)}
           onAddComment={addComment}
+        />
+      )}
+
+      {adsStudioOpen && (
+        <AdsStudioModal
+          open={adsStudioOpen}
+          currentUser={profile}
+          isOwner={subscription.status.isOwner}
+          packages={monetization.packages}
+          initialDraft={adsStudioDraft}
+          busy={monetization.busy}
+          error={monetization.error}
+          onClose={() => {
+            setAdsStudioOpen(false);
+            setAdsStudioDraft(null);
+          }}
+          onSubmit={monetization.startAdCheckout}
         />
       )}
 

@@ -656,6 +656,103 @@
         "data": { "type": "string", "format": "byte" }
       },
       "required": ["fileId", "chunkIndex", "ownerUid", "data"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "In-app notification alert delivered to a user's inbox.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "maxLength": 60 },
+        "actorHandle": { "type": "string", "maxLength": 24 },
+        "actorAvatar": { "type": "string", "maxLength": 400000 },
+        "type": { "type": "string", "enum": ["like", "comment", "follow", "message", "call", "wallet", "group", "pro", "system"] },
+        "title": { "type": "string", "maxLength": 100 },
+        "body": { "type": "string", "maxLength": 240 },
+        "targetTab": { "type": "string", "enum": ["feed", "live", "pages", "reels", "wallet", "messages", "profile", "settings", "friends", "notifications", "pro"] },
+        "targetRefId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "targetUid", "actorUid", "actorName", "actorHandle", "actorAvatar", "type", "title", "body", "targetTab", "isRead", "createdAt"]
+    },
+    "SavedPost": {
+      "title": "SavedPost",
+      "description": "User bookmark referencing a saved post or reel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["Moment", "Reel", "Update"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "postId", "category", "createdAt"]
+    },
+    "CallLog": {
+      "title": "CallLog",
+      "description": "Voice and video call history log shared between two call participants.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantUids": { "type": "array" },
+        "callerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "calleeUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "callerName": { "type": "string", "maxLength": 60 },
+        "callerHandle": { "type": "string", "maxLength": 24 },
+        "callerAvatar": { "type": "string", "maxLength": 400000 },
+        "calleeName": { "type": "string", "maxLength": 60 },
+        "calleeHandle": { "type": "string", "maxLength": 24 },
+        "calleeAvatar": { "type": "string", "maxLength": 400000 },
+        "mode": { "type": "string", "enum": ["audio", "video"] },
+        "status": { "type": "string", "enum": ["completed", "missed", "declined", "unavailable"] },
+        "durationSec": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "participantUids", "callerUid", "calleeUid", "callerName", "callerHandle", "callerAvatar", "calleeName", "calleeHandle", "calleeAvatar", "mode", "status", "durationSec", "createdAt"]
+    },
+    "GroupChat": {
+      "title": "GroupChat",
+      "description": "Private multi-member group conversation supporting messages and interactive polls.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 200 },
+        "avatarUrl": { "type": "string", "maxLength": 400000 },
+        "creatorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberUids": { "type": "array" },
+        "lastMessage": { "type": "string", "maxLength": 400 },
+        "lastSenderUid": { "type": "string", "maxLength": 128 },
+        "lastSenderName": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "description", "avatarUrl", "creatorUid", "memberUids", "lastMessage", "lastSenderUid", "lastSenderName", "createdAt", "updatedAt"]
+    },
+    "GroupMessage": {
+      "title": "GroupMessage",
+      "description": "Message or interactive poll inside a private group chat.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberUids": { "type": "array" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "maxLength": 60 },
+        "senderHandle": { "type": "string", "maxLength": 24 },
+        "senderAvatar": { "type": "string", "maxLength": 400000 },
+        "messageType": { "type": "string", "enum": ["text", "image", "poll", "system"] },
+        "text": { "type": "string", "maxLength": 1000 },
+        "mediaUrl": { "type": "string", "maxLength": 600000 },
+        "pollQuestion": { "type": "string", "maxLength": 180 },
+        "pollOptions": { "type": "array" },
+        "pollVotes": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "groupId", "memberUids", "senderUid", "senderName", "senderHandle", "senderAvatar", "messageType", "text", "createdAt"]
     }
   },
   "firestore": {
@@ -762,6 +859,26 @@
     "/pushSubscriptions/{subId}": {
       "schema": { "$ref": "#/entities/PushSubscription" },
       "description": "Owner-only encrypted Web Push subscription records for background notifications."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Unified in-app notification inbox scoped per recipient targetUid."
+    },
+    "/savedPosts/{saveId}": {
+      "schema": { "$ref": "#/entities/SavedPost" },
+      "description": "Owner-only bookmarked posts and reels."
+    },
+    "/callLogs/{callId}": {
+      "schema": { "$ref": "#/entities/CallLog" },
+      "description": "Participant-scoped voice and video call history log."
+    },
+    "/groupChats/{groupId}": {
+      "schema": { "$ref": "#/entities/GroupChat" },
+      "description": "Private multi-member group chats supporting messages and live polls."
+    },
+    "/groupChats/{groupId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/GroupMessage" },
+      "description": "Messages and interactive polls inside a private group chat."
     }
   }
 }

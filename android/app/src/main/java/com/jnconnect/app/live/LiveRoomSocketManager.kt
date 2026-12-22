@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import com.jnconnect.app.data.ServerConfig
+import com.jnconnect.app.model.SentLiveGiftEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -23,6 +24,11 @@ import java.util.concurrent.TimeUnit
 data class LiveReactionBurst(
     val id: Long,
     val emoji: String
+)
+
+data class LiveGiftBurstEvent(
+    val nonce: Long,
+    val gift: SentLiveGiftEvent
 )
 
 /**
@@ -93,6 +99,9 @@ class LiveRoomSocketManager {
 
     private val _reactionBurst = MutableStateFlow<LiveReactionBurst?>(null)
     val reactionBurst: StateFlow<LiveReactionBurst?> = _reactionBurst.asStateFlow()
+
+    private val _giftEvent = MutableStateFlow<LiveGiftBurstEvent?>(null)
+    val giftEvent: StateFlow<LiveGiftBurstEvent?> = _giftEvent.asStateFlow()
 
     private val _socketError = MutableStateFlow<String?>(null)
     val socketError: StateFlow<String?> = _socketError.asStateFlow()
@@ -235,6 +244,32 @@ class LiveRoomSocketManager {
                     "reaction" -> {
                         val emoji = msg.optString("emoji", "❤️").ifBlank { "❤️" }
                         _reactionBurst.value = LiveReactionBurst(System.nanoTime(), emoji)
+                    }
+                    "gift" -> {
+                        val g = msg.optJSONObject("gift")
+                        if (g != null && g.optString("giftEmoji").isNotBlank() && g.optString("senderName").isNotBlank()) {
+                            val parsed = SentLiveGiftEvent(
+                                id = g.optString("id"),
+                                streamId = g.optString("streamId"),
+                                hostUid = g.optString("hostUid"),
+                                hostName = g.optString("hostName"),
+                                senderUid = g.optString("senderUid"),
+                                senderName = g.optString("senderName"),
+                                senderHandle = g.optString("senderHandle"),
+                                senderAvatar = g.optString("senderAvatar"),
+                                giftId = g.optString("giftId"),
+                                giftName = g.optString("giftName"),
+                                giftEmoji = g.optString("giftEmoji"),
+                                giftTier = g.optString("giftTier", "classic"),
+                                quantity = g.optInt("quantity", 1).coerceAtLeast(1),
+                                coinsTotal = g.optInt("coinsTotal", 0),
+                                grossNgn = g.optDouble("grossNgn", 0.0),
+                                creatorNgn = g.optDouble("creatorNgn", 0.0),
+                                platformFeeNgn = g.optDouble("platformFeeNgn", 0.0),
+                                createdAtMs = g.optLong("createdAtMs", System.currentTimeMillis())
+                            )
+                            _giftEvent.value = LiveGiftBurstEvent(System.nanoTime(), parsed)
+                        }
                     }
                     "error" -> {
                         _socketError.value = msg.optString("message", "Live room connection error.")

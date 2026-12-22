@@ -57,6 +57,9 @@ class ChatSocketManager {
     private var reconnectJob: Job? = null
     private val typingTimeoutJobs = ConcurrentHashMap<String, Job>()
     private var shouldBeConnected = false
+    @Volatile
+    private var isAuthenticated = false
+    private val pendingCallSignals = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
     private val _onlineUids = MutableStateFlow<Set<String>>(emptySet())
     val onlineUids: StateFlow<Set<String>> = _onlineUids.asStateFlow()
@@ -106,7 +109,15 @@ class ChatSocketManager {
                         val json = JSONObject(text)
                         val msgType = json.optString("type")
                         when (msgType) {
+                            "pong" -> Unit
                             "auth-ok", "presence" -> {
+                                if (msgType == "auth-ok") {
+                                    isAuthenticated = true
+                                    while (true) {
+                                        val queued = pendingCallSignals.poll() ?: break
+                                        webSocket.send(queued)
+                                    }
+                                }
                                 val arr = json.optJSONArray("onlineUids")
                                 val set = mutableSetOf<String>()
                                 if (arr != null) {
@@ -146,19 +157,37 @@ class ChatSocketManager {
                                 val fromUid = json.optString("fromUid")
                                 val callId = json.optString("callId")
                                 if (callId.isNotBlank() && fromUid.isNotBlank()) {
+                                    val normalizedMode = json.optString("callMode")
+                                        .ifBlank { json.optString("mode", "audio") }
+                                    val normalizedName = json.optString("callerName")
+                                        .ifBlank { json.optString("fromName") }
+                                    val normalizedHandle = json.optString("callerHandle")
+                                        .ifBlank { json.optString("fromHandle") }
+                                    val normalizedAvatar = json.optString("callerAvatar")
+                                        .ifBlank { json.optString("fromAvatar") }
+                                    val normalizedMic = if (json.has("audioEnabled")) {
+                                        json.optBoolean("audioEnabled", true)
+                                    } else {
+                                        json.optBoolean("micOn", true)
+                                    }
+                                    val normalizedCam = if (json.has("videoEnabled")) {
+                                        json.optBoolean("videoEnabled", false)
+                                    } else {
+                                        json.optBoolean("cameraOn", false)
+                                    }
                                     _callEvents.tryEmit(
                                         ChatCallEvent(
                                             type = msgType,
                                             callId = callId,
                                             fromUid = fromUid,
-                                            fromName = json.optString("fromName"),
-                                            fromHandle = json.optString("fromHandle"),
-                                            fromAvatar = json.optString("fromAvatar"),
-                                            mode = json.optString("mode", "audio"),
+                                            fromName = normalizedName,
+                                            fromHandle = normalizedHandle,
+                                            fromAvatar = normalizedAvatar,
+                                            mode = if (normalizedMode == "video") "video" else "audio",
                                             conversationId = json.optString("conversationId"),
                                             reason = json.optString("reason"),
-                                            micOn = json.optBoolean("micOn", true),
-                                            cameraOn = json.optBoolean("cameraOn", false),
+                                            micOn = normalizedMic,
+                                            cameraOn = normalizedCam,
                                             data = json.optString("data"),
                                             sampleRate = json.optInt("sampleRate", 8000)
                                         )
@@ -172,6 +201,7 @@ class ChatSocketManager {
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (this@ChatSocketManager.webSocket == webSocket) {
                         this@ChatSocketManager.webSocket = null
+                        isAuthenticated = false
                     }
                     scheduleReconnect()
                 }
@@ -179,6 +209,7 @@ class ChatSocketManager {
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (this@ChatSocketManager.webSocket == webSocket) {
                         this@ChatSocketManager.webSocket = null
+                        isAuthenticated = false
                     }
                     if (shouldBeConnected) {
                         scheduleReconnect()
@@ -192,7 +223,7 @@ class ChatSocketManager {
         if (!shouldBeConnected) return
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            delay(4000)
+            delay(2000)
             if (shouldBeConnected && webSocket == null) {
                 openSocket()
             }
@@ -221,7 +252,6 @@ class ChatSocketManager {
     }
 
     fun sendCallSignal(fields: Map<String, Any?>): Boolean {
-        val sock = webSocket ?: return false
         val targetUid = fields["targetUid"] as? String ?: return false
         val type = fields["type"] as? String ?: return false
         if (targetUid.isBlank() || type.isBlank()) return false
@@ -229,11 +259,27 @@ class ChatSocketManager {
         fields.forEach { (k, v) ->
             if (v != null) payload.put(k, v)
         }
-        return runCatching { sock.send(payload.toString()) }.getOrDefault(false)
+        val raw = payload.toString()
+        val sock = webSocket
+        if (sock != null && isAuthenticated) {
+            return runCatching { sock.send(raw) }.getOrDefault(false)
+        }
+        val isCritical = type == "call-invite" || type == "call-accept" ||
+            type == "call-decline" || type == "call-end" || type == "call-media-state"
+        if (isCritical && pendingCallSignals.size < 20) {
+            pendingCallSignals.offer(raw)
+            if (shouldBeConnected && sock == null) {
+                openSocket()
+            }
+            return true
+        }
+        return false
     }
 
     fun disconnect() {
         shouldBeConnected = false
+        isAuthenticated = false
+        pendingCallSignals.clear()
         reconnectJob?.cancel()
         reconnectJob = null
         typingTimeoutJobs.values.forEach { it.cancel() }

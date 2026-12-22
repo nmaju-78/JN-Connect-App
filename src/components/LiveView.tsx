@@ -5,9 +5,11 @@ import {
   Camera,
   CameraOff,
   Check,
+  Coins,
   Eye,
   Film,
   Gamepad2,
+  Gift,
   Heart,
   LayoutGrid,
   Loader2,
@@ -17,11 +19,13 @@ import {
   MicOff,
   Monitor,
   MonitorOff,
+  Plus,
   Radio,
   RefreshCw,
   Send,
   Share2,
   ShieldCheck,
+  Trophy,
   Users,
   Video,
   Volume2,
@@ -29,6 +33,7 @@ import {
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { useLiveComments } from '../hooks/useSocialData';
+import type { SendGiftResult } from '../hooks/useLiveGifts';
 import {
   formatRelativeTime,
   getLiveEligibility,
@@ -37,14 +42,30 @@ import {
   VALIDATION,
 } from '../lib/validation';
 import type {
+  CoinRechargePack,
   LiveBroadcastSource,
+  LiveCoinRechargeRecord,
+  LiveCoinWallet,
+  LiveGiftItem,
+  LiveGiftLeaderboard,
+  LiveGiftPayoutRecord,
   LiveLayoutMode,
   LiveStream,
+  LiveStreamGiftSummary,
   LiveTopic,
   MediaType,
   PublicProfile,
+  SentLiveGiftEvent,
 } from '../types';
 import { Avatar } from './Avatar';
+import {
+  type ActiveGiftBanner,
+  type ActiveGiftBurst,
+  type CoinModalTab,
+  CoinRechargeModal,
+  LiveGiftDrawer,
+  LiveGiftStageOverlay,
+} from './LiveGiftOverlay';
 
 interface LiveViewProps {
   currentUser: PublicProfile;
@@ -78,8 +99,52 @@ interface LiveViewProps {
   ) => Promise<void>;
   onToggleFollow: (target: PublicProfile) => Promise<void>;
   onOpenSendMoney: (target: PublicProfile) => void;
+  onOpenWallet?: () => void;
   onViewProfile: (target: PublicProfile) => void;
   onOpenCompose: (defaultType: MediaType) => void;
+  liveGifts?: {
+    gifts: LiveGiftItem[];
+    packs: CoinRechargePack[];
+    coinValueNgn: number;
+    creatorSharePercent: number;
+    paymentMode: 'live' | 'test' | 'unconfigured';
+    wallet: LiveCoinWallet;
+    recharges: LiveCoinRechargeRecord[];
+    payouts?: LiveGiftPayoutRecord[];
+    minBankPayoutNgn?: number;
+    busy: boolean;
+    recharging: boolean;
+    converting?: boolean;
+    withdrawing?: boolean;
+    error: string | null;
+    info: string | null;
+    refreshBalance: () => Promise<void>;
+    startCoinRecharge: (packId: string) => Promise<{ ok: boolean }>;
+    verifyCoinRechargeRef: (reference: string) => Promise<boolean>;
+    fetchStreamGiftSummary: (streamId: string) => Promise<LiveStreamGiftSummary | null>;
+    sendLiveGift: (input: {
+      streamId: string;
+      hostUid: string;
+      hostName: string;
+      giftId: string;
+      quantity?: number;
+      sender: PublicProfile;
+    }) => Promise<SendGiftResult>;
+    fetchLeaderboard?: (range: 'week' | 'all') => Promise<LiveGiftLeaderboard | null>;
+    convertEarningsToCoins?: (amountNgn: number) => Promise<boolean>;
+    withdrawEarningsToBank?: (input: {
+      amountNgn: number;
+      bankCode: string;
+      bankName: string;
+      accountNumber: string;
+      accountName: string;
+    }) => Promise<boolean>;
+    fetchPayoutBanks?: () => Promise<Array<{ name: string; code: string }>>;
+    resolvePayoutBank?: (
+      accountNumber: string,
+      bankCode: string
+    ) => Promise<{ ok: boolean; accountName?: string; error?: string }>;
+  };
 }
 
 type PermissionStateStatus = 'prompt' | 'granted' | 'denied' | 'unsupported';
@@ -128,8 +193,10 @@ export function LiveView({
   onSendLiveComment,
   onToggleFollow,
   onOpenSendMoney,
+  onOpenWallet,
   onViewProfile,
   onOpenCompose,
+  liveGifts,
 }: LiveViewProps) {
   const minFollowers = VALIDATION.LIVE_MIN_FOLLOWERS;
   const minMonths = VALIDATION.LIVE_MIN_ACCOUNT_MONTHS;
@@ -231,6 +298,88 @@ export function LiveView({
   }, [profiles]);
 
   const { comments: liveComments } = useLiveComments(activeStreamId);
+
+  // Live Gifts & Recharge State
+  const [giftDrawerOpen, setGiftDrawerOpen] = useState(false);
+  const [rechargeOpen, setRechargeOpen] = useState(false);
+  const [coinModalTab, setCoinModalTab] = useState<CoinModalTab>('recharge');
+  const [streamGiftSummary, setStreamGiftSummary] = useState<LiveStreamGiftSummary | null>(null);
+  const [giftBanners, setGiftBanners] = useState<ActiveGiftBanner[]>([]);
+  const [giftBursts, setGiftBursts] = useState<ActiveGiftBurst[]>([]);
+  const [giftNotice, setGiftNotice] = useState<string | null>(null);
+
+  const spawnGiftAnimation = useCallback((event: SentLiveGiftEvent) => {
+    const bannerId = `gb_${event.id}_${Math.random().toString(36).slice(2, 6)}`;
+    setGiftBanners((prev) => [...prev.slice(-2), { id: bannerId, event }]);
+    window.setTimeout(() => {
+      setGiftBanners((prev) => prev.filter((item) => item.id !== bannerId));
+    }, 3500);
+
+    const count = event.giftTier === 'luxury' ? 10 : event.giftTier === 'premium' ? 7 : Math.min(6, Math.max(3, event.quantity + 2));
+    const newBursts: ActiveGiftBurst[] = Array.from({ length: count }).map((_, idx) => ({
+      id: `gr_${event.id}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+      emoji: event.giftEmoji,
+      leftPct: 12 + Math.round(Math.random() * 76),
+      delayMs: idx * 95,
+    }));
+    setGiftBursts((prev) => [...prev.slice(-16), ...newBursts]);
+    window.setTimeout(() => {
+      const ids = new Set(newBursts.map((b) => b.id));
+      setGiftBursts((prev) => prev.filter((item) => !ids.has(item.id)));
+    }, 2900);
+  }, []);
+
+  useEffect(() => {
+    if (!activeStreamId || !liveGifts) {
+      setStreamGiftSummary(null);
+      return;
+    }
+    let alive = true;
+    void liveGifts.fetchStreamGiftSummary(activeStreamId).then((res) => {
+      if (alive && res) setStreamGiftSummary(res);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeStreamId, liveGifts?.fetchStreamGiftSummary]);
+
+  const handleSendGift = useCallback(
+    async (gift: LiveGiftItem, quantity: number) => {
+      if (!activeStream || !liveGifts) return;
+      const result = await liveGifts.sendLiveGift({
+        streamId: activeStream.id,
+        hostUid: activeStream.hostUid,
+        hostName: activeStream.hostName,
+        giftId: gift.id,
+        quantity,
+        sender: currentUser,
+      });
+      if (!result.ok) {
+        if (result.insufficientCoins) {
+          setGiftDrawerOpen(false);
+          setRechargeOpen(true);
+        }
+        throw new Error(result.error || 'Could not send gift.');
+      }
+      if (result.gift) {
+        const g = result.gift;
+        setGiftDrawerOpen(false);
+        setGiftNotice(`Sent ${g.quantity > 1 ? `${g.quantity}× ` : ''}${g.giftEmoji} ${g.giftName} to ${activeStream.hostName}!`);
+        window.setTimeout(() => setGiftNotice(null), 3500);
+        // Log gift inside persistent Firestore live chat as kind: 'tip'
+        void onSendLiveComment(
+          activeStream.id,
+          `Sent ${g.quantity > 1 ? `${g.quantity}× ` : ''}${g.giftEmoji} ${g.giftName} (${g.coinsTotal.toLocaleString()} coins)`,
+          'tip',
+          Math.min(1000000, Math.round(g.grossNgn))
+        );
+        void liveGifts.fetchStreamGiftSummary(activeStream.id).then((res) => {
+          if (res) setStreamGiftSummary(res);
+        });
+      }
+    },
+    [activeStream, liveGifts, currentUser, onSendLiveComment]
+  );
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -820,6 +969,19 @@ export function LiveView({
           }
         } else if (msgType === 'reaction') {
           spawnBurst(typeof msg.emoji === 'string' ? msg.emoji : '❤️');
+        } else if (msgType === 'gift' && msg.gift && typeof msg.gift === 'object') {
+          const giftEvent = msg.gift as SentLiveGiftEvent;
+          if (giftEvent.giftEmoji && giftEvent.senderName) {
+            spawnGiftAnimation(giftEvent);
+            if (activeStreamId && liveGifts) {
+              void liveGifts.fetchStreamGiftSummary(activeStreamId).then((res) => {
+                if (res) setStreamGiftSummary(res);
+              });
+              if (role === 'host') {
+                void liveGifts.refreshBalance();
+              }
+            }
+          }
         }
       };
 
@@ -1180,7 +1342,19 @@ export function LiveView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            {liveGifts && (
+              <button
+                type="button"
+                onClick={() => setRechargeOpen(true)}
+                className="min-h-[34px] px-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-mono-num font-bold inline-flex items-center gap-1 cursor-pointer"
+                title="Recharge Live Coins"
+              >
+                <Coins className="w-3.5 h-3.5 text-amber-600" />
+                <span>{liveGifts.wallet.coins.toLocaleString()}</span>
+                <Plus className="w-3 h-3 text-amber-700" />
+              </button>
+            )}
             {activeStream.status === 'live' ? (
               <span className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-bold tracking-wide inline-flex items-center gap-1">
                 <Radio className="w-3 h-3" />
@@ -1197,6 +1371,13 @@ export function LiveView({
             </span>
           </div>
         </div>
+
+        {/* Gift & Recharge Notice */}
+        {(giftNotice || liveGifts?.info) && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
+            {giftNotice || liveGifts?.info}
+          </div>
+        )}
 
         {/* Host Live Multi-Window Switcher */}
         {isHost && activeStream.status === 'live' && (
@@ -1303,6 +1484,9 @@ export function LiveView({
             </div>
           )}
 
+          {/* Server-Verified Live Gift Banners & Emoji Bursts */}
+          <LiveGiftStageOverlay banners={giftBanners} bursts={giftBursts} />
+
           {/* Floating Reactions */}
           <div className="pointer-events-none absolute right-4 bottom-20 flex flex-col items-center gap-1 z-20">
             {bursts.map((b) => (
@@ -1382,10 +1566,10 @@ export function LiveView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onOpenSendMoney(hostProfile)}
-                      className="min-h-[38px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                      onClick={() => (liveGifts ? setGiftDrawerOpen(true) : onOpenSendMoney(hostProfile))}
+                      className="min-h-[38px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
                     >
-                      <ArrowUpRight className="w-3.5 h-3.5" />
+                      <Gift className="w-3.5 h-3.5" />
                       <span>Send Gift</span>
                     </button>
                   </>
@@ -1419,6 +1603,52 @@ export function LiveView({
           </div>
         </div>
 
+        {/* Stream Gift Summary & Top Supporters Strip */}
+        {liveGifts && (isHost || (streamGiftSummary && streamGiftSummary.totalCoins > 0)) && (
+          <div className="bg-white rounded-2xl border border-slate-200/85 px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <Trophy className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-slate-900 font-mono-num">
+                  {(streamGiftSummary?.totalCoins || 0).toLocaleString()} coins gifted
+                  {isHost && liveGifts.wallet.earnedNgn > 0 && (
+                    <span className="text-emerald-700 ml-1.5">
+                      · Earned ₦{liveGifts.wallet.earnedNgn.toLocaleString('en-NG')}
+                    </span>
+                  )}
+                </p>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {streamGiftSummary && streamGiftSummary.topGifters.length > 0
+                    ? `Top supporter: ${streamGiftSummary.topGifters[0].name} (${streamGiftSummary.topGifters[0].coins.toLocaleString()}c)`
+                    : `Viewers can send gifts right inside this live room (${liveGifts.creatorSharePercent}% goes to you)`}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {!isHost && (
+                <button
+                  type="button"
+                  onClick={() => setGiftDrawerOpen(true)}
+                  className="min-h-[34px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Gift className="w-3.5 h-3.5" />
+                  <span>Gift</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setRechargeOpen(true)}
+                className="min-h-[34px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Coins className="w-3.5 h-3.5 text-amber-600" />
+                <span>Recharge</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Real-Time Live Room Chat */}
         <div className="bg-white rounded-2xl border border-slate-200/85 overflow-hidden shadow-2xs">
           <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
@@ -1437,17 +1667,32 @@ export function LiveView({
                 No comments yet. Say hello in the live room!
               </p>
             ) : (
-              liveComments.map((c) => (
-                <div key={c.id} className="flex items-start gap-2.5">
-                  <Avatar src={c.authorAvatar} name={c.authorName} size="xs" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs text-slate-800 leading-relaxed break-words">
-                      <span className="font-bold text-slate-900 mr-1.5">{c.authorName}</span>
-                      {c.text}
-                    </p>
+              liveComments.map((c) => {
+                const isGift = c.kind === 'tip';
+                return (
+                  <div
+                    key={c.id}
+                    className={`flex items-start gap-2.5 ${
+                      isGift
+                        ? 'p-2 rounded-xl bg-amber-50 border border-amber-200/90'
+                        : ''
+                    }`}
+                  >
+                    <Avatar src={c.authorAvatar} name={c.authorName} size="xs" />
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={`text-xs leading-relaxed break-words ${
+                          isGift ? 'text-amber-950 font-semibold' : 'text-slate-800'
+                        }`}
+                      >
+                        <span className="font-bold text-slate-900 mr-1.5">{c.authorName}</span>
+                        {isGift && <Gift className="w-3 h-3 text-amber-600 inline mr-1 -mt-0.5" />}
+                        {c.text}
+                      </p>
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
             <div ref={chatEndRef} />
           </div>
@@ -1480,6 +1725,58 @@ export function LiveView({
             </div>
           )}
         </div>
+
+        {/* Live Gift Drawer & Coin Recharge Modal */}
+        {liveGifts && (
+          <>
+            <LiveGiftDrawer
+              open={giftDrawerOpen}
+              hostName={activeStream.hostName}
+              gifts={liveGifts.gifts}
+              wallet={liveGifts.wallet}
+              coinValueNgn={liveGifts.coinValueNgn}
+              creatorSharePercent={liveGifts.creatorSharePercent}
+              summary={streamGiftSummary}
+              sending={liveGifts.busy}
+              onClose={() => setGiftDrawerOpen(false)}
+              onOpenRecharge={() => {
+                setGiftDrawerOpen(false);
+                setRechargeOpen(true);
+              }}
+              onSendGift={handleSendGift}
+              onOpenDirectTip={hostProfile ? () => onOpenSendMoney(hostProfile) : undefined}
+            />
+            <CoinRechargeModal
+              open={rechargeOpen}
+              initialTab={coinModalTab}
+              packs={liveGifts.packs}
+              wallet={liveGifts.wallet}
+              recharges={liveGifts.recharges}
+              payouts={liveGifts.payouts}
+              minBankPayoutNgn={liveGifts.minBankPayoutNgn}
+              coinValueNgn={liveGifts.coinValueNgn}
+              creatorSharePercent={liveGifts.creatorSharePercent}
+              paymentMode={liveGifts.paymentMode}
+              recharging={liveGifts.recharging}
+              converting={liveGifts.converting}
+              withdrawing={liveGifts.withdrawing}
+              error={liveGifts.error}
+              info={liveGifts.info}
+              onClose={() => setRechargeOpen(false)}
+              onSelectPack={async (packId) => {
+                await liveGifts.startCoinRecharge(packId);
+              }}
+              onVerifyRef={liveGifts.verifyCoinRechargeRef}
+              onRefresh={() => void liveGifts.refreshBalance()}
+              onConvertEarnings={liveGifts.convertEarningsToCoins}
+              onWithdrawEarnings={liveGifts.withdrawEarningsToBank}
+              onFetchBanks={liveGifts.fetchPayoutBanks}
+              onResolveBank={liveGifts.resolvePayoutBank}
+              onFetchLeaderboard={liveGifts.fetchLeaderboard}
+              onOpenWallet={onOpenWallet}
+            />
+          </>
+        )}
       </div>
     );
   }
@@ -1507,7 +1804,83 @@ export function LiveView({
             {activeLiveList.length} Live Now
           </span>
         </div>
+
+        {/* Live Coins Balance & Recharge Strip */}
+        {liveGifts && (
+          <div className="mt-4 pt-3.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-4 flex-wrap">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                  <Coins className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-[11px] text-slate-500">Live Coin Balance</p>
+                  <p className="font-mono-num text-sm font-extrabold text-slate-900">
+                    {liveGifts.wallet.coins.toLocaleString()} coins
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Gift className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-[11px] text-slate-500">Creator Gift Earnings</p>
+                  <p className="font-mono-num text-sm font-extrabold text-emerald-800">
+                    ₦{liveGifts.wallet.earnedNgn.toLocaleString('en-NG')}
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  setCoinModalTab('leaderboard');
+                  setRechargeOpen(true);
+                }}
+                className="min-h-[40px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+              >
+                <Trophy className="w-3.5 h-3.5 text-amber-500" />
+                <span>Leaders</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCoinModalTab('cashout');
+                  setRechargeOpen(true);
+                }}
+                className="min-h-[40px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>Cash Out</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCoinModalTab('recharge');
+                  setRechargeOpen(true);
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Recharge Coins</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
+      {liveGifts?.info && (
+        <div className="px-4 py-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
+          {liveGifts.info}
+        </div>
+      )}
+      {liveGifts?.error && !rechargeOpen && (
+        <div className="px-4 py-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+          {liveGifts.error}
+        </div>
+      )}
 
       {/* Go Live Studio OR Dual Eligibility Gate */}
       {isEligible ? (
@@ -1915,6 +2288,38 @@ export function LiveView({
             ))}
           </div>
         </div>
+      )}
+
+      {liveGifts && (
+        <CoinRechargeModal
+          open={rechargeOpen}
+          initialTab={coinModalTab}
+          packs={liveGifts.packs}
+          wallet={liveGifts.wallet}
+          recharges={liveGifts.recharges}
+          payouts={liveGifts.payouts}
+          minBankPayoutNgn={liveGifts.minBankPayoutNgn}
+          coinValueNgn={liveGifts.coinValueNgn}
+          creatorSharePercent={liveGifts.creatorSharePercent}
+          paymentMode={liveGifts.paymentMode}
+          recharging={liveGifts.recharging}
+          converting={liveGifts.converting}
+          withdrawing={liveGifts.withdrawing}
+          error={liveGifts.error}
+          info={liveGifts.info}
+          onClose={() => setRechargeOpen(false)}
+          onSelectPack={async (packId) => {
+            await liveGifts.startCoinRecharge(packId);
+          }}
+          onVerifyRef={liveGifts.verifyCoinRechargeRef}
+          onRefresh={() => void liveGifts.refreshBalance()}
+          onConvertEarnings={liveGifts.convertEarningsToCoins}
+          onWithdrawEarnings={liveGifts.withdrawEarningsToBank}
+          onFetchBanks={liveGifts.fetchPayoutBanks}
+          onResolveBank={liveGifts.resolvePayoutBank}
+          onFetchLeaderboard={liveGifts.fetchLeaderboard}
+          onOpenWallet={onOpenWallet}
+        />
       )}
     </div>
   );

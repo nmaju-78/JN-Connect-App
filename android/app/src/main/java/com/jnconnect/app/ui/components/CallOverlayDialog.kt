@@ -237,9 +237,13 @@ fun CallOverlayDialog(
                     "callId" to session.callId,
                     "conversationId" to session.conversationId,
                     "mode" to session.mode,
+                    "callMode" to session.mode,
                     "fromName" to currentUser.displayName,
+                    "callerName" to currentUser.displayName,
                     "fromHandle" to currentUser.handle,
-                    "fromAvatar" to currentUser.avatarUrl
+                    "callerHandle" to currentUser.handle,
+                    "fromAvatar" to currentUser.avatarUrl,
+                    "callerAvatar" to currentUser.avatarUrl
                 )
             )
         } else if (session.acceptedInitially) {
@@ -249,7 +253,8 @@ fun CallOverlayDialog(
                     "targetUid" to session.peerUid,
                     "callId" to session.callId,
                     "conversationId" to session.conversationId,
-                    "mode" to session.mode
+                    "mode" to session.mode,
+                    "callMode" to session.mode
                 )
             )
             chatSocket.sendCallSignal(
@@ -258,7 +263,9 @@ fun CallOverlayDialog(
                     "targetUid" to session.peerUid,
                     "callId" to session.callId,
                     "micOn" to micOn,
-                    "cameraOn" to cameraOn
+                    "audioEnabled" to micOn,
+                    "cameraOn" to cameraOn,
+                    "videoEnabled" to cameraOn
                 )
             )
         }
@@ -290,7 +297,9 @@ fun CallOverlayDialog(
                     "targetUid" to session.peerUid,
                     "callId" to session.callId,
                     "micOn" to micOn,
-                    "cameraOn" to cameraOn
+                    "audioEnabled" to micOn,
+                    "cameraOn" to cameraOn,
+                    "videoEnabled" to cameraOn
                 )
             )
         }

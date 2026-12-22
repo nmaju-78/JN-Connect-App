@@ -1244,9 +1244,773 @@ async function deletePersistedMediaFromFirestore(filename: string, idToken: stri
 const LIVE_MIN_FOLLOWERS = 2000;
 const LIVE_MIN_ACCOUNT_DAYS = 210;
 const OWNER_LIVE_EMAIL = 'nmaju78@gmail.com';
+const PRO_SUBSCRIPTIONS_FILE = path.join(UPLOAD_DIR, '.jn-pro-subscriptions.json');
+
+export type ProPlanId = 'free' | 'monthly' | 'yearly' | 'owner';
+
+interface ProPlanCatalogItem {
+  id: 'monthly' | 'yearly';
+  name: string;
+  priceNgn: number;
+  durationDays: number;
+  savingsLabel: string;
+  badge: string;
+}
+
+const PRO_PLANS: ProPlanCatalogItem[] = [
+  {
+    id: 'monthly',
+    name: 'JN Pro Monthly',
+    priceNgn: 2500,
+    durationDays: 30,
+    savingsLabel: 'Cancel anytime',
+    badge: 'Popular',
+  },
+  {
+    id: 'yearly',
+    name: 'JN Pro Yearly',
+    priceNgn: 25000,
+    durationDays: 365,
+    savingsLabel: 'Save ₦5,000 (2 months free)',
+    badge: 'Best Value',
+  },
+];
+
+interface StoredProSubscription {
+  uid: string;
+  plan: 'monthly' | 'yearly';
+  expiresAtMs: number;
+  paystackRef: string;
+  amountNgn: number;
+  paidAtMs: number;
+}
+
+const proSubscriptions = new Map<string, StoredProSubscription>();
+const redeemedProRefs = new Set<string>();
+const inFlightProRefs = new Set<string>();
+const dailyTransferTracker = new Map<string, { day: string; total: number }>();
+
+function loadProSubscriptions() {
+  try {
+    if (!fs.existsSync(PRO_SUBSCRIPTIONS_FILE)) return;
+    const raw = fs.readFileSync(PRO_SUBSCRIPTIONS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      subs?: Record<string, StoredProSubscription>;
+      refs?: string[];
+    };
+    if (parsed.subs && typeof parsed.subs === 'object') {
+      for (const [uid, sub] of Object.entries(parsed.subs)) {
+        if (sub && typeof sub.expiresAtMs === 'number' && (sub.plan === 'monthly' || sub.plan === 'yearly')) {
+          proSubscriptions.set(uid, sub);
+          if (sub.paystackRef) redeemedProRefs.add(sub.paystackRef);
+        }
+      }
+    }
+    if (Array.isArray(parsed.refs)) {
+      for (const r of parsed.refs) {
+        if (typeof r === 'string' && r.length >= 6) redeemedProRefs.add(r);
+      }
+    }
+  } catch {
+    // Start fresh if store file cannot be parsed
+  }
+}
+
+function saveProSubscriptions() {
+  try {
+    const subsObj: Record<string, StoredProSubscription> = {};
+    for (const [uid, sub] of proSubscriptions.entries()) {
+      subsObj[uid] = sub;
+    }
+    const payload = JSON.stringify({
+      subs: subsObj,
+      refs: Array.from(redeemedProRefs).slice(-2000),
+    });
+    const tmpPath = `${PRO_SUBSCRIPTIONS_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, payload, 'utf8');
+    fs.renameSync(tmpPath, PRO_SUBSCRIPTIONS_FILE);
+  } catch {
+    // Non-fatal persistence warning
+  }
+}
+
+loadProSubscriptions();
 
 function isOwnerLiveBypass(email: string | undefined, emailVerified: boolean): boolean {
   return Boolean(emailVerified && (email || '').trim().toLowerCase() === OWNER_LIVE_EMAIL);
+}
+
+function getProEntitlement(uid: string, email: string | undefined, emailVerified: boolean) {
+  const isOwner = isOwnerLiveBypass(email, emailVerified);
+  if (isOwner) {
+    return {
+      isPro: true,
+      isOwner: true,
+      plan: 'owner' as ProPlanId,
+      expiresAtMs: null as number | null,
+      paystackRef: '',
+      features: {
+        verifiedBadge: true,
+        instantLive: true,
+        multiLayoutLive: true,
+        brandedQrCard: true,
+        unlimitedGroupsAndPolls: true,
+        highTransferLimit: true,
+        adFreeFeed: true,
+      },
+      limits: {
+        dailyBankTransferNgn: 1_000_000,
+        maxGroupMembers: 50,
+        maxGroupsCreated: 50,
+      },
+    };
+  }
+  const sub = proSubscriptions.get(uid);
+  const active = Boolean(sub && sub.expiresAtMs > Date.now());
+  return {
+    isPro: active,
+    isOwner: false,
+    plan: (active && sub ? sub.plan : 'free') as ProPlanId,
+    expiresAtMs: active && sub ? sub.expiresAtMs : null,
+    paystackRef: active && sub ? sub.paystackRef : '',
+    features: {
+      verifiedBadge: active,
+      instantLive: active,
+      multiLayoutLive: active,
+      brandedQrCard: active,
+      unlimitedGroupsAndPolls: active,
+      highTransferLimit: active,
+      adFreeFeed: active,
+    },
+    limits: {
+      dailyBankTransferNgn: active ? 1_000_000 : 100_000,
+      maxGroupMembers: active ? 50 : 3,
+      maxGroupsCreated: active ? 50 : 1,
+    },
+  };
+}
+
+// --- Advertising & Monetization Engine (Server-Verified & Owner-Controlled) ---
+const MONETIZATION_FILE = path.join(UPLOAD_DIR, '.jn-monetization.json');
+
+type AdPackageId = 'starter' | 'growth' | 'business';
+type AdStatus = 'active' | 'paused' | 'pending_review' | 'pending_payment' | 'ended';
+type AdCtaLabel = 'Learn More' | 'Shop Now' | 'Message Us' | 'Visit Profile' | 'Upgrade to Pro' | 'Start an Ad';
+
+interface AdPackageItem {
+  id: AdPackageId;
+  name: string;
+  priceNgn: number;
+  durationDays: number;
+  maxImpressions: number;
+  description: string;
+  badge: string;
+}
+
+const AD_PACKAGES: AdPackageItem[] = [
+  {
+    id: 'starter',
+    name: 'Starter Boost',
+    priceNgn: 1500,
+    durationDays: 3,
+    maxImpressions: 2500,
+    description: 'Boost a post or offer into the main feed for 3 days.',
+    badge: 'Quick Boost',
+  },
+  {
+    id: 'growth',
+    name: 'Growth Campaign',
+    priceNgn: 5000,
+    durationDays: 7,
+    maxImpressions: 10000,
+    description: 'Weekly sponsored reach across For You and Trending feeds.',
+    badge: 'Most Popular',
+  },
+  {
+    id: 'business',
+    name: 'Business Spotlight',
+    priceNgn: 15000,
+    durationDays: 30,
+    maxImpressions: 40000,
+    description: '30-day priority placement for shops, creators, and brands.',
+    badge: 'Best Reach',
+  },
+];
+
+interface AdCampaign {
+  id: string;
+  ownerUid: string;
+  sponsorName: string;
+  sponsorHandle: string;
+  sponsorAvatar: string;
+  headline: string;
+  body: string;
+  imageUrl: string;
+  ctaLabel: AdCtaLabel;
+  targetUrl: string;
+  packageId: AdPackageId | 'house';
+  sourcePostId?: string;
+  amountPaidNgn: number;
+  paystackRef: string;
+  maxImpressions: number;
+  impressions: number;
+  clicks: number;
+  status: AdStatus;
+  isHouseAd: boolean;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+interface PendingAdDraft {
+  reference: string;
+  ownerUid: string;
+  packageId: AdPackageId;
+  sponsorName: string;
+  sponsorHandle: string;
+  sponsorAvatar: string;
+  headline: string;
+  body: string;
+  imageUrl: string;
+  ctaLabel: AdCtaLabel;
+  targetUrl: string;
+  sourcePostId?: string;
+  amountNgn: number;
+  createdAtMs: number;
+}
+
+interface MonetizationSettings {
+  adsEnabled: boolean;
+  adsFrequency: number;
+  adsenseClientId: string;
+  adsenseSlotId: string;
+  allowSelfServeAds: boolean;
+}
+
+const DEFAULT_MONETIZATION_SETTINGS: MonetizationSettings = {
+  adsEnabled: true,
+  adsFrequency: 3,
+  adsenseClientId: '',
+  adsenseSlotId: '',
+  allowSelfServeAds: true,
+};
+
+let monetizationSettings: MonetizationSettings = { ...DEFAULT_MONETIZATION_SETTINGS };
+const adCampaigns = new Map<string, AdCampaign>();
+const pendingAdDrafts = new Map<string, PendingAdDraft>();
+const redeemedAdRefs = new Set<string>();
+const inFlightAdRefs = new Set<string>();
+const adImpressionDedupe = new Map<string, number>();
+
+const ALLOWED_AD_CTAS = new Set<AdCtaLabel>([
+  'Learn More',
+  'Shop Now',
+  'Message Us',
+  'Visit Profile',
+  'Upgrade to Pro',
+  'Start an Ad',
+]);
+
+function isSafeAdTargetUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (!value || value.length > 500) return false;
+  if (/^app:(pro|ads|friends|wallet|live|pages|reels|messages|feed)$/.test(value)) return true;
+  if (/^app:profile:[a-zA-Z0-9_-]{2,128}$/.test(value)) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function isSafeAdImageUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return true;
+  if (value.length > 1000) return false;
+  if (/^\/src\/assets\/images\/[a-zA-Z0-9_.-]+\.(jpg|jpeg|png|webp)$/.test(value)) return true;
+  if (/^\/api\/media\/[a-zA-Z0-9_.-]+$/.test(value)) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isValidAdsenseClientId(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed === '' || /^ca-pub-\d{10,20}$/.test(trimmed);
+}
+
+function isValidAdsenseSlotId(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed === '' || /^\d{6,16}$/.test(trimmed);
+}
+
+function cleanAdText(raw: unknown, maxLen: number): string {
+  return String(raw || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function seedDefaultHouseAds() {
+  const now = Date.now();
+  const oneYear = 365 * 86_400_000;
+  const housePro: AdCampaign = {
+    id: 'house_jn_pro',
+    ownerUid: 'house',
+    sponsorName: 'JN CONNECT Pro',
+    sponsorHandle: 'jnconnect',
+    sponsorAvatar: '/icon.svg',
+    headline: 'Go Ad-Free & Unlock Verified Pro Features',
+    body: 'Remove sponsored posts, go Live instantly without waiting, display a Verified Pro badge, and unlock ₦1,000,000 daily bank transfer limits.',
+    imageUrl: '/src/assets/images/ad_business_spotlight_1797938461336.jpg',
+    ctaLabel: 'Upgrade to Pro',
+    targetUrl: 'app:pro',
+    packageId: 'house',
+    amountPaidNgn: 0,
+    paystackRef: '',
+    maxImpressions: 1_000_000,
+    impressions: 0,
+    clicks: 0,
+    status: 'active',
+    isHouseAd: true,
+    createdAtMs: now,
+    expiresAtMs: now + oneYear,
+  };
+  const houseAdvertise: AdCampaign = {
+    id: 'house_advertise_here',
+    ownerUid: 'house',
+    sponsorName: 'JN CONNECT Ads',
+    sponsorHandle: 'jnads',
+    sponsorAvatar: '/icon.svg',
+    headline: 'Advertise Your Business or Boost a Post Today',
+    body: 'Reach real people in Lagos, Abuja, and beyond right inside the feed. Launch a sponsored campaign starting from ₦1,500.',
+    imageUrl: '/src/assets/images/feed_rooftop_night_1797938458937.jpg',
+    ctaLabel: 'Start an Ad',
+    targetUrl: 'app:ads',
+    packageId: 'house',
+    amountPaidNgn: 0,
+    paystackRef: '',
+    maxImpressions: 1_000_000,
+    impressions: 0,
+    clicks: 0,
+    status: 'active',
+    isHouseAd: true,
+    createdAtMs: now - 1000,
+    expiresAtMs: now + oneYear,
+  };
+  adCampaigns.set(housePro.id, housePro);
+  adCampaigns.set(houseAdvertise.id, houseAdvertise);
+}
+
+function loadMonetizationStore() {
+  try {
+    if (!fs.existsSync(MONETIZATION_FILE)) {
+      seedDefaultHouseAds();
+      saveMonetizationStore();
+      return;
+    }
+    const raw = fs.readFileSync(MONETIZATION_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      settings?: Partial<MonetizationSettings>;
+      campaigns?: AdCampaign[];
+      pending?: PendingAdDraft[];
+      redeemedRefs?: string[];
+      initialized?: boolean;
+    };
+    if (parsed.settings && typeof parsed.settings === 'object') {
+      const freq = Number(parsed.settings.adsFrequency);
+      const clientId = String(parsed.settings.adsenseClientId || '');
+      const slotId = String(parsed.settings.adsenseSlotId || '');
+      monetizationSettings = {
+        adsEnabled: parsed.settings.adsEnabled !== false,
+        adsFrequency: Number.isFinite(freq) ? Math.min(8, Math.max(2, Math.round(freq))) : 3,
+        adsenseClientId: isValidAdsenseClientId(clientId) ? clientId : '',
+        adsenseSlotId: isValidAdsenseSlotId(slotId) ? slotId : '',
+        allowSelfServeAds: parsed.settings.allowSelfServeAds !== false,
+      };
+    }
+    if (Array.isArray(parsed.campaigns)) {
+      for (const c of parsed.campaigns) {
+        if (c && typeof c.id === 'string' && typeof c.headline === 'string') {
+          adCampaigns.set(c.id, c);
+        }
+      }
+    }
+    if (Array.isArray(parsed.pending)) {
+      for (const d of parsed.pending) {
+        if (d && typeof d.reference === 'string' && typeof d.ownerUid === 'string') {
+          pendingAdDrafts.set(d.reference, d);
+        }
+      }
+    }
+    if (Array.isArray(parsed.redeemedRefs)) {
+      for (const r of parsed.redeemedRefs) {
+        if (typeof r === 'string' && r.length >= 6) redeemedAdRefs.add(r);
+      }
+    }
+    if (!parsed.initialized && adCampaigns.size === 0) {
+      seedDefaultHouseAds();
+      saveMonetizationStore();
+    }
+  } catch {
+    if (adCampaigns.size === 0) seedDefaultHouseAds();
+  }
+}
+
+function saveMonetizationStore() {
+  try {
+    const payload = JSON.stringify({
+      initialized: true,
+      settings: monetizationSettings,
+      campaigns: Array.from(adCampaigns.values()).slice(-500),
+      pending: Array.from(pendingAdDrafts.values()).slice(-200),
+      redeemedRefs: Array.from(redeemedAdRefs).slice(-2000),
+    });
+    const tmpPath = `${MONETIZATION_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, payload, 'utf8');
+    fs.renameSync(tmpPath, MONETIZATION_FILE);
+  } catch {
+    // Non-fatal persistence warning
+  }
+}
+
+loadMonetizationStore();
+
+// --- Live Coins, Recharge & Virtual Gifts Engine (Server-Verified & Atomic) ---
+const LIVE_GIFTS_FILE = path.join(UPLOAD_DIR, '.jn-live-gifts.json');
+const LIVE_COIN_VALUE_NGN = 10;
+const CREATOR_GIFT_SHARE_RATE = 0.8; // 80% creator, 20% platform fee
+
+interface LiveGiftCatalogItem {
+  id: string;
+  name: string;
+  emoji: string;
+  coins: number;
+  priceNgn: number;
+  tier: 'classic' | 'premium' | 'luxury';
+  accent: string;
+}
+
+interface CoinRechargePack {
+  id: string;
+  coins: number;
+  bonusCoins: number;
+  totalCoins: number;
+  priceNgn: number;
+  badge: string;
+}
+
+const LIVE_GIFTS_CATALOG: LiveGiftCatalogItem[] = [
+  { id: 'rose', name: 'Rose', emoji: '🌹', coins: 5, priceNgn: 50, tier: 'classic', accent: 'rose' },
+  { id: 'coffee', name: 'Coffee', emoji: '☕', coins: 10, priceNgn: 100, tier: 'classic', accent: 'amber' },
+  { id: 'fire', name: 'Fire', emoji: '🔥', coins: 25, priceNgn: 250, tier: 'classic', accent: 'orange' },
+  { id: 'applause', name: 'Applause', emoji: '👏', coins: 50, priceNgn: 500, tier: 'classic', accent: 'emerald' },
+  { id: 'diamond', name: 'Diamond', emoji: '💎', coins: 100, priceNgn: 1000, tier: 'premium', accent: 'sky' },
+  { id: 'sports_car', name: 'Sports Car', emoji: '🏎️', coins: 250, priceNgn: 2500, tier: 'premium', accent: 'indigo' },
+  { id: 'crown', name: 'Royal Crown', emoji: '👑', coins: 500, priceNgn: 5000, tier: 'luxury', accent: 'amber' },
+  { id: 'rocket', name: 'Rocket', emoji: '🚀', coins: 1000, priceNgn: 10000, tier: 'luxury', accent: 'rose' },
+];
+
+const COIN_RECHARGE_PACKS: CoinRechargePack[] = [
+  { id: 'pack_50', coins: 50, bonusCoins: 0, totalCoins: 50, priceNgn: 500, badge: '' },
+  { id: 'pack_100', coins: 100, bonusCoins: 0, totalCoins: 100, priceNgn: 1000, badge: 'Starter' },
+  { id: 'pack_250', coins: 250, bonusCoins: 0, totalCoins: 250, priceNgn: 2500, badge: 'Popular' },
+  { id: 'pack_500', coins: 500, bonusCoins: 0, totalCoins: 500, priceNgn: 5000, badge: 'Best Value' },
+  { id: 'pack_1000', coins: 1000, bonusCoins: 0, totalCoins: 1000, priceNgn: 10000, badge: 'Creator Pack' },
+  { id: 'pack_2500', coins: 2500, bonusCoins: 0, totalCoins: 2500, priceNgn: 25000, badge: 'VIP' },
+];
+
+interface LiveCoinWalletRecord {
+  uid: string;
+  coins: number;
+  earnedCoins: number;
+  earnedNgn: number;
+  totalSentCoins: number;
+  totalRechargedCoins: number;
+  totalRechargedNgn: number;
+  updatedAtMs: number;
+}
+
+interface PendingCoinOrder {
+  reference: string;
+  uid: string;
+  packId: string;
+  coins: number;
+  amountNgn: number;
+  createdAtMs: number;
+}
+
+interface CoinRechargeRecord {
+  id: string;
+  uid: string;
+  packId: string;
+  coins: number;
+  amountNgn: number;
+  reference: string;
+  createdAtMs: number;
+}
+
+interface LiveGiftEventRecord {
+  id: string;
+  streamId: string;
+  hostUid: string;
+  hostName: string;
+  senderUid: string;
+  senderName: string;
+  senderHandle: string;
+  senderAvatar: string;
+  giftId: string;
+  giftName: string;
+  giftEmoji: string;
+  giftTier: 'classic' | 'premium' | 'luxury';
+  quantity: number;
+  coinsTotal: number;
+  grossNgn: number;
+  creatorNgn: number;
+  platformFeeNgn: number;
+  createdAtMs: number;
+}
+
+const MIN_GIFT_PAYOUT_NGN = 500;
+
+interface LiveGiftPayoutRecord {
+  id: string;
+  uid: string;
+  kind: 'bank_transfer' | 'coin_swap';
+  amountNgn: number;
+  coinsDebited: number;
+  coinsCredited: number;
+  bankCode: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  reference: string;
+  status: 'completed' | 'pending' | 'failed';
+  error: string;
+  createdAtMs: number;
+}
+
+const SAFE_LIVE_ID = /^[a-zA-Z0-9_-]{3,128}$/;
+
+const liveCoinWallets = new Map<string, LiveCoinWalletRecord>();
+const pendingCoinOrders = new Map<string, PendingCoinOrder>();
+const redeemedCoinRefs = new Set<string>();
+const inFlightCoinRefs = new Set<string>();
+const inFlightGiftPayoutUids = new Set<string>();
+const liveCoinRecharges: CoinRechargeRecord[] = [];
+const liveGiftEvents: LiveGiftEventRecord[] = [];
+const liveGiftPayouts: LiveGiftPayoutRecord[] = [];
+
+let broadcastLiveGiftToRoom: (streamId: string, payload: Record<string, unknown>) => void = () => {};
+
+function getOrCreateCoinWallet(uid: string): LiveCoinWalletRecord {
+  let wallet = liveCoinWallets.get(uid);
+  if (!wallet) {
+    wallet = {
+      uid,
+      coins: 0,
+      earnedCoins: 0,
+      earnedNgn: 0,
+      totalSentCoins: 0,
+      totalRechargedCoins: 0,
+      totalRechargedNgn: 0,
+      updatedAtMs: Date.now(),
+    };
+    liveCoinWallets.set(uid, wallet);
+  }
+  return wallet;
+}
+
+function loadLiveGiftsStore() {
+  try {
+    if (!fs.existsSync(LIVE_GIFTS_FILE)) return;
+    const raw = fs.readFileSync(LIVE_GIFTS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      wallets?: LiveCoinWalletRecord[];
+      pendingOrders?: PendingCoinOrder[];
+      redeemedRefs?: string[];
+      recharges?: CoinRechargeRecord[];
+      gifts?: LiveGiftEventRecord[];
+      payouts?: LiveGiftPayoutRecord[];
+    };
+    if (Array.isArray(parsed.wallets)) {
+      for (const w of parsed.wallets) {
+        if (w && typeof w.uid === 'string' && Number.isFinite(w.coins)) {
+          liveCoinWallets.set(w.uid, {
+            uid: w.uid,
+            coins: Math.max(0, Math.floor(Number(w.coins) || 0)),
+            earnedCoins: Math.max(0, Math.floor(Number(w.earnedCoins) || 0)),
+            earnedNgn: Math.max(0, Number(w.earnedNgn) || 0),
+            totalSentCoins: Math.max(0, Math.floor(Number(w.totalSentCoins) || 0)),
+            totalRechargedCoins: Math.max(0, Math.floor(Number(w.totalRechargedCoins) || 0)),
+            totalRechargedNgn: Math.max(0, Number(w.totalRechargedNgn) || 0),
+            updatedAtMs: Number(w.updatedAtMs) || Date.now(),
+          });
+        }
+      }
+    }
+    if (Array.isArray(parsed.pendingOrders)) {
+      for (const o of parsed.pendingOrders) {
+        if (o && typeof o.reference === 'string' && typeof o.uid === 'string') {
+          pendingCoinOrders.set(o.reference, o);
+        }
+      }
+    }
+    if (Array.isArray(parsed.redeemedRefs)) {
+      for (const r of parsed.redeemedRefs) {
+        if (typeof r === 'string' && r.length >= 6) redeemedCoinRefs.add(r);
+      }
+    }
+    if (Array.isArray(parsed.recharges)) {
+      liveCoinRecharges.push(...parsed.recharges.filter((r) => r && typeof r.uid === 'string').slice(-2000));
+    }
+    if (Array.isArray(parsed.gifts)) {
+      liveGiftEvents.push(...parsed.gifts.filter((g) => g && typeof g.streamId === 'string').slice(-5000));
+    }
+    if (Array.isArray(parsed.payouts)) {
+      liveGiftPayouts.push(...parsed.payouts.filter((p) => p && typeof p.uid === 'string').slice(-2000));
+    }
+  } catch {
+    // Non-fatal store load warning
+  }
+}
+
+function saveLiveGiftsStore() {
+  try {
+    const payload = JSON.stringify({
+      wallets: Array.from(liveCoinWallets.values()).slice(-5000),
+      pendingOrders: Array.from(pendingCoinOrders.values()).slice(-1000),
+      redeemedRefs: Array.from(redeemedCoinRefs).slice(-5000),
+      recharges: liveCoinRecharges.slice(-2000),
+      gifts: liveGiftEvents.slice(-5000),
+      payouts: liveGiftPayouts.slice(-2000),
+    });
+    const tmpPath = `${LIVE_GIFTS_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, payload, 'utf8');
+    fs.renameSync(tmpPath, LIVE_GIFTS_FILE);
+  } catch {
+    // Non-fatal persistence warning
+  }
+}
+
+function summarizeStreamGifts(streamId: string) {
+  const matches = liveGiftEvents.filter((g) => g.streamId === streamId);
+  let totalCoins = 0;
+  let totalNgn = 0;
+  const senderTotals = new Map<
+    string,
+    { uid: string; name: string; handle: string; avatar: string; coins: number; giftsCount: number }
+  >();
+  for (const g of matches) {
+    totalCoins += g.coinsTotal;
+    totalNgn += g.grossNgn;
+    const prev = senderTotals.get(g.senderUid);
+    if (prev) {
+      prev.coins += g.coinsTotal;
+      prev.giftsCount += g.quantity;
+    } else {
+      senderTotals.set(g.senderUid, {
+        uid: g.senderUid,
+        name: g.senderName,
+        handle: g.senderHandle,
+        avatar: g.senderAvatar,
+        coins: g.coinsTotal,
+        giftsCount: g.quantity,
+      });
+    }
+  }
+  const topGifters = Array.from(senderTotals.values())
+    .sort((a, b) => b.coins - a.coins)
+    .slice(0, 10);
+  const recentGifts = matches.slice(-15).reverse();
+  return { totalCoins, totalNgn, giftsCount: matches.length, topGifters, recentGifts };
+}
+
+function computeLiveGiftLeaderboard(range: 'week' | 'all') {
+  const cutoffMs = range === 'week' ? Date.now() - 7 * 24 * 60 * 60 * 1000 : 0;
+  const filtered = cutoffMs > 0 ? liveGiftEvents.filter((g) => g.createdAtMs >= cutoffMs) : liveGiftEvents;
+  const creatorMap = new Map<
+    string,
+    { uid: string; name: string; handle: string; avatar: string; coins: number; amountNgn: number; giftsCount: number }
+  >();
+  const gifterMap = new Map<
+    string,
+    { uid: string; name: string; handle: string; avatar: string; coins: number; amountNgn: number; giftsCount: number }
+  >();
+  for (const g of filtered) {
+    const prevCreator = creatorMap.get(g.hostUid);
+    if (prevCreator) {
+      prevCreator.coins += g.coinsTotal;
+      prevCreator.amountNgn = Number((prevCreator.amountNgn + g.creatorNgn).toFixed(2));
+      prevCreator.giftsCount += g.quantity;
+    } else {
+      creatorMap.set(g.hostUid, {
+        uid: g.hostUid,
+        name: g.hostName,
+        handle: '',
+        avatar: '',
+        coins: g.coinsTotal,
+        amountNgn: Number(g.creatorNgn.toFixed(2)),
+        giftsCount: g.quantity,
+      });
+    }
+    const prevGifter = gifterMap.get(g.senderUid);
+    if (prevGifter) {
+      prevGifter.coins += g.coinsTotal;
+      prevGifter.amountNgn = Number((prevGifter.amountNgn + g.grossNgn).toFixed(2));
+      prevGifter.giftsCount += g.quantity;
+    } else {
+      gifterMap.set(g.senderUid, {
+        uid: g.senderUid,
+        name: g.senderName,
+        handle: g.senderHandle,
+        avatar: g.senderAvatar,
+        coins: g.coinsTotal,
+        amountNgn: Number(g.grossNgn.toFixed(2)),
+        giftsCount: g.quantity,
+      });
+    }
+  }
+  return {
+    range,
+    topCreators: Array.from(creatorMap.values())
+      .sort((a, b) => b.coins - a.coins)
+      .slice(0, 15),
+    topGifters: Array.from(gifterMap.values())
+      .sort((a, b) => b.coins - a.coins)
+      .slice(0, 15),
+  };
+}
+
+loadLiveGiftsStore();
+
+function toPublicAdCampaign(c: AdCampaign) {
+  return {
+    id: c.id,
+    sponsorName: c.sponsorName,
+    sponsorHandle: c.sponsorHandle,
+    sponsorAvatar: c.sponsorAvatar,
+    headline: c.headline,
+    body: c.body,
+    imageUrl: c.imageUrl,
+    ctaLabel: c.ctaLabel,
+    targetUrl: c.targetUrl,
+    isHouseAd: c.isHouseAd,
+    sourcePostId: c.sourcePostId || '',
+  };
+}
+
+function getActiveDailyTransferTotal(uid: string): number {
+  const today = new Date().toISOString().slice(0, 10);
+  const entry = dailyTransferTracker.get(uid);
+  if (!entry || entry.day !== today) return 0;
+  return entry.total;
+}
+
+function recordDailyTransferTotal(uid: string, amount: number) {
+  const today = new Date().toISOString().slice(0, 10);
+  const current = getActiveDailyTransferTotal(uid);
+  dailyTransferTracker.set(uid, { day: today, total: Number((current + amount).toFixed(2)) });
 }
 
 function getIdTokenAuthTimeSec(idToken: string): number | null {
@@ -1267,7 +2031,8 @@ function getIdTokenAuthTimeSec(idToken: string): number | null {
 function computeLiveEligibility(
   followersCount: number,
   createdAtMs: number | null,
-  ownerBypass = false
+  ownerBypass = false,
+  proBypass = false
 ) {
   const safeFollowers = Math.max(0, Math.floor(followersCount || 0));
   const accountAgeDays =
@@ -1285,7 +2050,8 @@ function computeLiveEligibility(
     eligibleByFollowers,
     eligibleByAge,
     ownerBypass,
-    eligible: ownerBypass || eligibleByFollowers || eligibleByAge,
+    proBypass,
+    eligible: ownerBypass || proBypass || eligibleByFollowers || eligibleByAge,
   };
 }
 
@@ -2214,6 +2980,12 @@ async function startServer() {
   app.use('/api/wallet/paystack', createRateLimiter('wallet_paystack', 30, 60_000));
   app.use('/api/wallet/bank', createRateLimiter('wallet_bank', 30, 60_000));
   app.use('/api/wallet/bank-receive', createRateLimiter('wallet_bank_recv', 30, 60_000));
+  app.use('/api/wallet/transfer', createRateLimiter('wallet_transfer_status', 30, 60_000));
+  app.use('/api/subscription', createRateLimiter('subscription', 30, 60_000));
+  app.use('/api/ads', createRateLimiter('ads', 120, 60_000));
+  app.use('/api/owner', createRateLimiter('owner', 60, 60_000));
+  app.use('/api/live/coins', createRateLimiter('live_coins', 45, 60_000));
+  app.use('/api/live/gifts', createRateLimiter('live_gifts', 90, 60_000));
   app.use('/api/upload/chunk', createRateLimiter('upload_chunk', 320, 60_000));
   app.use('/api/upload/init', createRateLimiter('upload_init', 40, 60_000));
   app.use('/api/upload/complete', createRateLimiter('upload_complete', 40, 60_000));
@@ -2231,14 +3003,1693 @@ async function startServer() {
       return;
     }
     const ownerBypass = isOwnerLiveBypass(authUser.email, authUser.emailVerified);
+    const entitlement = getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified);
     const docRes = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
     const followersCount = readFirestoreNumber(docRes.fields, 'followersCount') ?? 0;
     const createdAtMs = readFirestoreTimestampMs(docRes.fields, 'createdAt');
-    const eligibility = computeLiveEligibility(followersCount, createdAtMs, ownerBypass);
+    const eligibility = computeLiveEligibility(followersCount, createdAtMs, ownerBypass, entitlement.isPro && !ownerBypass);
     res.json({
       ok: true,
       ...eligibility,
     });
+  });
+
+  app.get('/api/wallet/bank/mode', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const ps = getPaystackConfig();
+    const entitlement = getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified);
+    const dailyUsed = getActiveDailyTransferTotal(authUser.uid);
+    res.json({
+      ok: true,
+      mode: ps.mode,
+      isLive: ps.mode === 'live',
+      isTestMode: ps.isTestMode,
+      dailyBankTransferLimit: entitlement.limits.dailyBankTransferNgn,
+      dailyBankTransferUsed: dailyUsed,
+      isPro: entitlement.isPro,
+      isOwner: entitlement.isOwner,
+    });
+  });
+
+  app.get('/api/wallet/transfer/status/:reference', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const reference = (req.params.reference || '').trim();
+    if (!SAFE_PAYSTACK_REF.test(reference)) {
+      res.status(400).json({ ok: false, error: 'Invalid transfer reference.' });
+      return;
+    }
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
+      res.status(503).json({ ok: false, error: 'Paystack is not configured on the server.' });
+      return;
+    }
+    try {
+      const resp = await fetch(
+        `https://api.paystack.co/transfer/verify/${encodeURIComponent(reference)}`,
+        { headers: { Authorization: `Bearer ${ps.secretKey}` } }
+      );
+      const json = (await resp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: { status?: string; reference?: string; amount?: number; reason?: string; updated_at?: string };
+      };
+      if (!resp.ok || !json.status || !json.data) {
+        res.status(400).json({ ok: false, error: json.message || 'Unable to verify transfer status.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        reference: json.data.reference || reference,
+        status: (json.data.status || 'pending').toLowerCase(),
+        amountNgn: typeof json.data.amount === 'number' ? Number((json.data.amount / 100).toFixed(2)) : 0,
+        reason: json.data.reason || '',
+        updatedAt: json.data.updated_at || '',
+        isLive: ps.mode === 'live',
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Could not reach Paystack to verify transfer status.' });
+    }
+  });
+
+  // JN Pro Subscription Endpoints (Owner nmaju78@gmail.com always unlocked free; others pay via Paystack)
+  app.get('/api/subscription/plans', (_req: Request, res: Response) => {
+    const ps = getPaystackConfig();
+    res.json({
+      ok: true,
+      currency: 'NGN',
+      paymentMode: ps.mode,
+      plans: PRO_PLANS,
+      featureList: [
+        { id: 'verifiedBadge', title: 'Verified Pro Badge', description: 'Emerald verified badge across feed, profile, comments, chat, and Find Friends.' },
+        { id: 'instantLive', title: 'Instant Go Live', description: 'Bypass the 2,000-follower and 7-month wait to broadcast live right away.' },
+        { id: 'multiLayoutLive', title: 'Multi-Layout Live Broadcasts', description: 'Unlock split-screen, game PiP, and multi-grid layouts during live streams.' },
+        { id: 'brandedQrCard', title: 'Custom Branded QR Payment Card', description: 'Unlock signature emerald-obsidian QR payment cards for fast Naira receiving.' },
+        { id: 'unlimitedGroupsAndPolls', title: 'Unlimited Group Chats & Live Polls', description: 'Create unlimited groups up to 50 members and post interactive polls.' },
+        { id: 'highTransferLimit', title: '₦1,000,000 Daily Bank Transfer Limit', description: 'Upgrade from the ₦100,000 free daily bank payout limit to ₦1,000,000/day.' },
+        { id: 'adFreeFeed', title: 'Ad-Free Feed Experience', description: 'Browse posts, reels, and photos cleanly without sponsored ads.' },
+      ],
+    });
+  });
+
+  app.get('/api/subscription/status', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const entitlement = getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified);
+    const ps = getPaystackConfig();
+    res.json({
+      ok: true,
+      ...entitlement,
+      paymentMode: ps.mode,
+      dailyBankTransferUsed: getActiveDailyTransferTotal(authUser.uid),
+    });
+  });
+
+  app.get('/api/subscription/pro-badges', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const now = Date.now();
+    const proUids: string[] = [];
+    for (const [uid, sub] of proSubscriptions.entries()) {
+      if (sub.expiresAtMs > now) {
+        proUids.push(uid);
+      }
+    }
+    if (isOwnerLiveBypass(authUser.email, authUser.emailVerified) && !proUids.includes(authUser.uid)) {
+      proUids.push(authUser.uid);
+    }
+    res.json({
+      ok: true,
+      ownerEmailHint: 'owner',
+      proUids,
+      selfIsOwner: isOwnerLiveBypass(authUser.email, authUser.emailVerified),
+    });
+  });
+
+  app.post('/api/subscription/initialize', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Please sign in first.' });
+      return;
+    }
+    if (isOwnerLiveBypass(authUser.email, authUser.emailVerified)) {
+      res.status(200).json({
+        ok: true,
+        alreadyOwner: true,
+        message: 'As the app owner, JN Pro is already unlocked permanently for free on your account.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as { plan?: string; callbackUrl?: string; platform?: string };
+    const planItem = PRO_PLANS.find((p) => p.id === body.plan);
+    if (!planItem) {
+      res.status(400).json({ ok: false, error: 'Select monthly or yearly JN Pro plan.' });
+      return;
+    }
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
+      res.status(503).json({
+        ok: false,
+        error: 'Paystack checkout is not configured on the server yet. Please configure PAYSTACK_SECRET_KEY in Secrets.',
+      });
+      return;
+    }
+    const reference = `JNPRO_${planItem.id.toUpperCase()}_${Date.now().toString(36).toUpperCase()}_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const baseCb = resolveCallbackUrl(body.callbackUrl, req, body.platform);
+    let callbackUrl = baseCb;
+    try {
+      const parsedCb = new URL(baseCb);
+      parsedCb.searchParams.set('tab', 'pro');
+      parsedCb.searchParams.set('subRef', reference);
+      callbackUrl = parsedCb.toString();
+    } catch {
+      callbackUrl = baseCb;
+    }
+    try {
+      const psResp = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ps.secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: authUser.email || `${authUser.uid}@jnconnect.app`,
+          amount: Math.round(planItem.priceNgn * 100),
+          currency: 'NGN',
+          reference,
+          callback_url: callbackUrl,
+          metadata: {
+            uid: authUser.uid,
+            plan: planItem.id,
+            source: 'jn_pro_subscription',
+          },
+        }),
+      });
+      const psJson = (await psResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: { authorization_url?: string; reference?: string };
+      };
+      if (!psResp.ok || !psJson.status || !psJson.data?.authorization_url) {
+        res.status(502).json({
+          ok: false,
+          error: psJson.message || 'Could not start Paystack subscription checkout.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        reference: psJson.data.reference || reference,
+        authorizationUrl: psJson.data.authorization_url,
+        plan: planItem.id,
+        amountNgn: planItem.priceNgn,
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to reach Paystack checkout service.' });
+    }
+  });
+
+  app.post('/api/subscription/verify', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body || {}) as { reference?: string };
+    const reference = (body.reference || '').trim();
+    if (!SAFE_PAYSTACK_REF.test(reference)) {
+      res.status(400).json({ ok: false, error: 'Enter a valid Paystack subscription reference.' });
+      return;
+    }
+    if (redeemedProRefs.has(reference)) {
+      const existing = proSubscriptions.get(authUser.uid);
+      if (existing && existing.paystackRef === reference) {
+        res.json({ ok: true, alreadyActive: true, ...getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified) });
+        return;
+      }
+      res.status(409).json({ ok: false, error: 'This subscription payment reference was already redeemed.' });
+      return;
+    }
+    if (inFlightProRefs.has(reference)) {
+      res.status(409).json({ ok: false, error: 'Verification is already in progress.' });
+      return;
+    }
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
+      res.status(503).json({ ok: false, error: 'Paystack is not configured on the server.' });
+      return;
+    }
+    inFlightProRefs.add(reference);
+    try {
+      const psResp = await fetch(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+        { headers: { Authorization: `Bearer ${ps.secretKey}` } }
+      );
+      const psJson = (await psResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: {
+          status?: string;
+          amount?: number;
+          currency?: string;
+          reference?: string;
+          metadata?: { uid?: string; plan?: string; source?: string };
+        };
+      };
+      if (!psResp.ok || !psJson.status || !psJson.data) {
+        res.status(400).json({ ok: false, error: psJson.message || 'Paystack could not verify this subscription payment.' });
+        return;
+      }
+      const d = psJson.data;
+      if (d.status !== 'success') {
+        res.status(400).json({ ok: false, error: `Subscription payment status is "${d.status || 'unconfirmed'}".` });
+        return;
+      }
+      if (String(d.currency || '').toUpperCase() !== 'NGN') {
+        res.status(400).json({ ok: false, error: 'Subscription must be paid in Nigerian Naira (NGN).' });
+        return;
+      }
+      if (d.metadata?.source !== 'jn_pro_subscription' || String(d.metadata?.uid || '') !== authUser.uid) {
+        res.status(403).json({ ok: false, error: 'This payment reference does not belong to your JN Pro subscription.' });
+        return;
+      }
+      const planItem = PRO_PLANS.find((p) => p.id === d.metadata?.plan);
+      if (!planItem) {
+        res.status(400).json({ ok: false, error: 'Unknown subscription plan on payment record.' });
+        return;
+      }
+      const paidKobo = Number(d.amount || 0);
+      if (paidKobo < Math.round(planItem.priceNgn * 100)) {
+        res.status(400).json({ ok: false, error: 'Paid amount is lower than the selected JN Pro plan price.' });
+        return;
+      }
+      const now = Date.now();
+      const current = proSubscriptions.get(authUser.uid);
+      const baseMs = current && current.expiresAtMs > now ? current.expiresAtMs : now;
+      const expiresAtMs = baseMs + planItem.durationDays * 86_400_000;
+      proSubscriptions.set(authUser.uid, {
+        uid: authUser.uid,
+        plan: planItem.id,
+        expiresAtMs,
+        paystackRef: d.reference || reference,
+        amountNgn: Number((paidKobo / 100).toFixed(2)),
+        paidAtMs: now,
+      });
+      redeemedProRefs.add(reference);
+      if (d.reference) redeemedProRefs.add(d.reference);
+      saveProSubscriptions();
+      res.json({
+        ok: true,
+        activated: true,
+        ...getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified),
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to verify subscription payment with Paystack right now.' });
+    } finally {
+      inFlightProRefs.delete(reference);
+    }
+  });
+
+  // --- Advertising & Monetization Endpoints ---
+  app.get('/api/ads/packages', (_req: Request, res: Response) => {
+    const ps = getPaystackConfig();
+    res.json({
+      ok: true,
+      currency: 'NGN',
+      paymentMode: ps.mode,
+      allowSelfServeAds: monetizationSettings.allowSelfServeAds,
+      packages: AD_PACKAGES,
+    });
+  });
+
+  app.get('/api/ads/config', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      adsEnabled: monetizationSettings.adsEnabled,
+      adsFrequency: monetizationSettings.adsFrequency,
+      adsenseClientId: monetizationSettings.adsenseClientId,
+      adsenseSlotId: monetizationSettings.adsenseSlotId,
+      allowSelfServeAds: monetizationSettings.allowSelfServeAds,
+    });
+  });
+
+  app.get('/api/ads/feed', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const entitlement = getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified);
+    const previewMode = String(req.query.preview || '') === '1' && entitlement.isOwner;
+    if (!monetizationSettings.adsEnabled && !previewMode) {
+      res.json({
+        ok: true,
+        adFree: false,
+        adsEnabled: false,
+        adsFrequency: monetizationSettings.adsFrequency,
+        adsenseClientId: monetizationSettings.adsenseClientId,
+        adsenseSlotId: monetizationSettings.adsenseSlotId,
+        ads: [],
+      });
+      return;
+    }
+    if (entitlement.features.adFreeFeed && !previewMode) {
+      res.json({
+        ok: true,
+        adFree: true,
+        adsEnabled: monetizationSettings.adsEnabled,
+        adsFrequency: monetizationSettings.adsFrequency,
+        adsenseClientId: '',
+        adsenseSlotId: '',
+        ads: [],
+      });
+      return;
+    }
+    const now = Date.now();
+    const eligible = Array.from(adCampaigns.values())
+      .filter(
+        (c) =>
+          c.status === 'active' &&
+          c.expiresAtMs > now &&
+          c.impressions < c.maxImpressions &&
+          isSafeAdTargetUrl(c.targetUrl) &&
+          isSafeAdImageUrl(c.imageUrl)
+      )
+      .sort((a, b) => {
+        if (a.isHouseAd !== b.isHouseAd) return a.isHouseAd ? 1 : -1;
+        return b.createdAtMs - a.createdAtMs;
+      })
+      .slice(0, 12)
+      .map(toPublicAdCampaign);
+
+    res.json({
+      ok: true,
+      adFree: false,
+      adsEnabled: monetizationSettings.adsEnabled,
+      adsFrequency: monetizationSettings.adsFrequency,
+      adsenseClientId: monetizationSettings.adsenseClientId,
+      adsenseSlotId: monetizationSettings.adsenseSlotId,
+      ads: eligible,
+    });
+  });
+
+  app.post('/api/ads/:adId/impression', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const adId = String(req.params.adId || '').trim();
+    const campaign = adCampaigns.get(adId);
+    if (!campaign || campaign.status !== 'active') {
+      res.status(404).json({ ok: false });
+      return;
+    }
+    const now = Date.now();
+    const dedupeKey = `${authUser.uid}:${adId}`;
+    const lastSeen = adImpressionDedupe.get(dedupeKey) || 0;
+    if (now - lastSeen >= 60_000) {
+      adImpressionDedupe.set(dedupeKey, now);
+      if (adImpressionDedupe.size > 5000) {
+        for (const [k, t] of adImpressionDedupe.entries()) {
+          if (now - t > 120_000) adImpressionDedupe.delete(k);
+        }
+      }
+      campaign.impressions += 1;
+      if (!campaign.isHouseAd && campaign.impressions >= campaign.maxImpressions) {
+        campaign.status = 'ended';
+      }
+      saveMonetizationStore();
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/ads/:adId/click', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const adId = String(req.params.adId || '').trim();
+    const campaign = adCampaigns.get(adId);
+    if (!campaign || campaign.status !== 'active' || !isSafeAdTargetUrl(campaign.targetUrl)) {
+      res.status(404).json({ ok: false });
+      return;
+    }
+    campaign.clicks += 1;
+    saveMonetizationStore();
+    res.json({ ok: true, targetUrl: campaign.targetUrl });
+  });
+
+  app.get('/api/ads/mine', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const mine = Array.from(adCampaigns.values())
+      .filter((c) => c.ownerUid === authUser.uid)
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .map((c) => ({
+        ...c,
+        ctr: c.impressions > 0 ? Number(((c.clicks / c.impressions) * 100).toFixed(2)) : 0,
+      }));
+    res.json({ ok: true, campaigns: mine });
+  });
+
+  app.post('/api/ads/initialize', express.json({ limit: '16kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Please sign in first.' });
+      return;
+    }
+    const isOwner = isOwnerLiveBypass(authUser.email, authUser.emailVerified);
+    if (!monetizationSettings.allowSelfServeAds && !isOwner) {
+      res.status(403).json({ ok: false, error: 'Self-serve advertising is currently paused by the app owner.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      packageId?: string;
+      sponsorName?: string;
+      sponsorHandle?: string;
+      sponsorAvatar?: string;
+      headline?: string;
+      body?: string;
+      imageUrl?: string;
+      ctaLabel?: string;
+      targetUrl?: string;
+      sourcePostId?: string;
+      callbackUrl?: string;
+      platform?: string;
+    };
+    const pkg = AD_PACKAGES.find((p) => p.id === body.packageId);
+    if (!pkg) {
+      res.status(400).json({ ok: false, error: 'Choose Starter Boost, Growth Campaign, or Business Spotlight.' });
+      return;
+    }
+    const headline = cleanAdText(body.headline, 90);
+    const adBody = cleanAdText(body.body, 280);
+    const sponsorName = cleanAdText(body.sponsorName, 50) || 'Sponsored Creator';
+    const sponsorHandle = cleanAdText(body.sponsorHandle, 28).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'sponsor';
+    const sponsorAvatarRaw = String(body.sponsorAvatar || '').trim();
+    const sponsorAvatar = sponsorAvatarRaw && isSafeAdImageUrl(sponsorAvatarRaw) ? sponsorAvatarRaw : '/icon.svg';
+    const imageUrl = String(body.imageUrl || '').trim();
+    const ctaLabelRaw = cleanAdText(body.ctaLabel, 24) as AdCtaLabel;
+    const ctaLabel: AdCtaLabel = ALLOWED_AD_CTAS.has(ctaLabelRaw) ? ctaLabelRaw : 'Learn More';
+    const targetUrl = String(body.targetUrl || '').trim();
+    const sourcePostId = cleanAdText(body.sourcePostId, 128).replace(/[^a-zA-Z0-9_-]/g, '');
+
+    if (headline.length < 4) {
+      res.status(400).json({ ok: false, error: 'Ad headline must be at least 4 characters.' });
+      return;
+    }
+    if (adBody.length < 8) {
+      res.status(400).json({ ok: false, error: 'Ad description must be at least 8 characters.' });
+      return;
+    }
+    if (!isSafeAdTargetUrl(targetUrl)) {
+      res.status(400).json({ ok: false, error: 'Enter a valid https:// destination link or in-app destination.' });
+      return;
+    }
+    if (!isSafeAdImageUrl(imageUrl)) {
+      res.status(400).json({ ok: false, error: 'Ad image must be an https:// image URL or uploaded app media.' });
+      return;
+    }
+
+    if (isOwner) {
+      const now = Date.now();
+      const id = `ad_owner_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const campaign: AdCampaign = {
+        id,
+        ownerUid: authUser.uid,
+        sponsorName,
+        sponsorHandle,
+        sponsorAvatar,
+        headline,
+        body: adBody,
+        imageUrl,
+        ctaLabel,
+        targetUrl,
+        packageId: pkg.id,
+        sourcePostId: sourcePostId || undefined,
+        amountPaidNgn: 0,
+        paystackRef: '',
+        maxImpressions: pkg.maxImpressions,
+        impressions: 0,
+        clicks: 0,
+        status: 'active',
+        isHouseAd: true,
+        createdAtMs: now,
+        expiresAtMs: now + pkg.durationDays * 86_400_000,
+      };
+      adCampaigns.set(id, campaign);
+      saveMonetizationStore();
+      res.json({
+        ok: true,
+        publishedFree: true,
+        message: 'As the app owner, your campaign is live immediately at no cost.',
+        campaign,
+      });
+      return;
+    }
+
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
+      res.status(503).json({
+        ok: false,
+        error: 'Paystack checkout is not configured yet. Set PAYSTACK_SECRET_KEY in Secrets to accept ad payments.',
+      });
+      return;
+    }
+
+    const reference = `JNAD_${pkg.id.toUpperCase()}_${Date.now().toString(36).toUpperCase()}_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const baseCb = resolveCallbackUrl(body.callbackUrl, req, body.platform);
+    let callbackUrl = baseCb;
+    try {
+      const parsedCb = new URL(baseCb);
+      parsedCb.searchParams.set('tab', 'pro');
+      parsedCb.searchParams.set('adRef', reference);
+      callbackUrl = parsedCb.toString();
+    } catch {
+      callbackUrl = baseCb;
+    }
+
+    pendingAdDrafts.set(reference, {
+      reference,
+      ownerUid: authUser.uid,
+      packageId: pkg.id,
+      sponsorName,
+      sponsorHandle,
+      sponsorAvatar,
+      headline,
+      body: adBody,
+      imageUrl,
+      ctaLabel,
+      targetUrl,
+      sourcePostId: sourcePostId || undefined,
+      amountNgn: pkg.priceNgn,
+      createdAtMs: Date.now(),
+    });
+    saveMonetizationStore();
+
+    try {
+      const psResp = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ps.secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: authUser.email || `${authUser.uid}@jnconnect.app`,
+          amount: Math.round(pkg.priceNgn * 100),
+          currency: 'NGN',
+          reference,
+          callback_url: callbackUrl,
+          metadata: {
+            uid: authUser.uid,
+            packageId: pkg.id,
+            source: 'jn_ad_campaign',
+          },
+        }),
+      });
+      const psJson = (await psResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: { authorization_url?: string; reference?: string };
+      };
+      if (!psResp.ok || !psJson.status || !psJson.data?.authorization_url) {
+        pendingAdDrafts.delete(reference);
+        saveMonetizationStore();
+        res.status(502).json({
+          ok: false,
+          error: psJson.message || 'Could not initialize Paystack ad payment.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        reference: psJson.data.reference || reference,
+        authorizationUrl: psJson.data.authorization_url,
+        amountNgn: pkg.priceNgn,
+      });
+    } catch {
+      pendingAdDrafts.delete(reference);
+      saveMonetizationStore();
+      res.status(502).json({ ok: false, error: 'Unable to reach Paystack checkout service.' });
+    }
+  });
+
+  app.post('/api/ads/verify', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body || {}) as { reference?: string };
+    const reference = String(body.reference || '').trim();
+    if (!SAFE_PAYSTACK_REF.test(reference)) {
+      res.status(400).json({ ok: false, error: 'Enter a valid Paystack ad payment reference.' });
+      return;
+    }
+    if (redeemedAdRefs.has(reference)) {
+      const existing = Array.from(adCampaigns.values()).find(
+        (c) => c.paystackRef === reference && c.ownerUid === authUser.uid
+      );
+      if (existing) {
+        res.json({ ok: true, alreadyActive: true, campaign: existing });
+        return;
+      }
+      res.status(409).json({ ok: false, error: 'This ad payment reference was already redeemed.' });
+      return;
+    }
+    if (inFlightAdRefs.has(reference)) {
+      res.status(409).json({ ok: false, error: 'Verification is already in progress.' });
+      return;
+    }
+    const ps = getPaystackConfig();
+    if (!ps.secretKey) {
+      res.status(503).json({ ok: false, error: 'Paystack is not configured on the server.' });
+      return;
+    }
+    inFlightAdRefs.add(reference);
+    try {
+      const psResp = await fetch(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+        { headers: { Authorization: `Bearer ${ps.secretKey}` } }
+      );
+      const psJson = (await psResp.json().catch(() => ({}))) as {
+        status?: boolean;
+        message?: string;
+        data?: {
+          status?: string;
+          amount?: number;
+          currency?: string;
+          reference?: string;
+          metadata?: { uid?: string; packageId?: string; source?: string };
+        };
+      };
+      if (!psResp.ok || !psJson.status || !psJson.data) {
+        res.status(400).json({ ok: false, error: psJson.message || 'Paystack could not verify this ad payment.' });
+        return;
+      }
+      const d = psJson.data;
+      if (d.status !== 'success') {
+        res.status(400).json({ ok: false, error: `Ad payment status is "${d.status || 'unconfirmed'}".` });
+        return;
+      }
+      if (String(d.currency || '').toUpperCase() !== 'NGN') {
+        res.status(400).json({ ok: false, error: 'Ad campaigns must be paid in Nigerian Naira (NGN).' });
+        return;
+      }
+      if (d.metadata?.source !== 'jn_ad_campaign' || String(d.metadata?.uid || '') !== authUser.uid) {
+        res.status(403).json({ ok: false, error: 'This payment reference does not belong to your ad campaign.' });
+        return;
+      }
+      const pkg = AD_PACKAGES.find((p) => p.id === d.metadata?.packageId);
+      if (!pkg) {
+        res.status(400).json({ ok: false, error: 'Unknown ad package on payment record.' });
+        return;
+      }
+      const paidKobo = Number(d.amount || 0);
+      if (paidKobo < Math.round(pkg.priceNgn * 100)) {
+        res.status(400).json({ ok: false, error: 'Paid amount is below the selected ad package price.' });
+        return;
+      }
+      const draft = pendingAdDrafts.get(reference) || pendingAdDrafts.get(d.reference || '');
+      const now = Date.now();
+      const id = `ad_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const campaign: AdCampaign = {
+        id,
+        ownerUid: authUser.uid,
+        sponsorName: draft?.sponsorName || 'Sponsored Advertiser',
+        sponsorHandle: draft?.sponsorHandle || 'sponsor',
+        sponsorAvatar: draft?.sponsorAvatar || '/icon.svg',
+        headline: draft?.headline || `${pkg.name} Campaign`,
+        body: draft?.body || 'Promoted on JN CONNECT.',
+        imageUrl: draft?.imageUrl || '',
+        ctaLabel: draft?.ctaLabel || 'Learn More',
+        targetUrl: draft?.targetUrl || 'app:feed',
+        packageId: pkg.id,
+        sourcePostId: draft?.sourcePostId,
+        amountPaidNgn: Number((paidKobo / 100).toFixed(2)),
+        paystackRef: d.reference || reference,
+        maxImpressions: pkg.maxImpressions,
+        impressions: 0,
+        clicks: 0,
+        status: 'active',
+        isHouseAd: false,
+        createdAtMs: now,
+        expiresAtMs: now + pkg.durationDays * 86_400_000,
+      };
+      adCampaigns.set(id, campaign);
+      pendingAdDrafts.delete(reference);
+      if (d.reference) pendingAdDrafts.delete(d.reference);
+      redeemedAdRefs.add(reference);
+      if (d.reference) redeemedAdRefs.add(d.reference);
+      saveMonetizationStore();
+      res.json({ ok: true, activated: true, campaign });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to verify ad payment with Paystack right now.' });
+    } finally {
+      inFlightAdRefs.delete(reference);
+    }
+  });
+
+  // --- Owner-Only Revenue & Ad Manager Endpoints (nmaju78@gmail.com only) ---
+  app.get('/api/owner/revenue-dashboard', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (!isOwnerLiveBypass(authUser.email, authUser.emailVerified)) {
+      res.status(403).json({ ok: false, error: 'Owner access required.' });
+      return;
+    }
+    const now = Date.now();
+    const subs = Array.from(proSubscriptions.values());
+    const activeSubs = subs.filter((s) => s.expiresAtMs > now);
+    const subscriptionRevenueNgn = subs.reduce((sum, s) => sum + Number(s.amountNgn || 0), 0);
+    const monthlySubsCount = activeSubs.filter((s) => s.plan === 'monthly').length;
+    const yearlySubsCount = activeSubs.filter((s) => s.plan === 'yearly').length;
+    const mrrEstimateNgn = monthlySubsCount * 2500 + Math.round((yearlySubsCount * 25000) / 12);
+
+    const campaigns = Array.from(adCampaigns.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+    const adRevenueNgn = campaigns.reduce((sum, c) => sum + Number(c.amountPaidNgn || 0), 0);
+    const activeAdsCount = campaigns.filter((c) => c.status === 'active' && c.expiresAtMs > now).length;
+    const totalImpressions = campaigns.reduce((sum, c) => sum + Number(c.impressions || 0), 0);
+    const totalClicks = campaigns.reduce((sum, c) => sum + Number(c.clicks || 0), 0);
+    const avgCtr = totalImpressions > 0 ? Number(((totalClicks / totalImpressions) * 100).toFixed(2)) : 0;
+
+    const totalGiftFeeRevenueNgn = Number(
+      liveGiftEvents.reduce((sum, g) => sum + Number(g.platformFeeNgn || 0), 0).toFixed(2)
+    );
+    const totalGiftsCoins = liveGiftEvents.reduce((sum, g) => sum + Number(g.coinsTotal || 0), 0);
+
+    const recentTransactions = [
+      ...subs.map((s) => ({
+        id: `sub_${s.paystackRef || s.uid}`,
+        kind: 'subscription' as const,
+        label: `JN Pro ${s.plan === 'yearly' ? 'Yearly' : 'Monthly'}`,
+        amountNgn: Number(s.amountNgn || 0),
+        reference: s.paystackRef || '',
+        createdAtMs: s.paidAtMs || 0,
+      })),
+      ...campaigns
+        .filter((c) => c.amountPaidNgn > 0)
+        .map((c) => ({
+          id: `ad_${c.id}`,
+          kind: 'advertising' as const,
+          label: `Ad: ${c.sponsorName} (${c.packageId})`,
+          amountNgn: Number(c.amountPaidNgn || 0),
+          reference: c.paystackRef || '',
+          createdAtMs: c.createdAtMs || 0,
+        })),
+      ...liveGiftEvents.slice(-20).map((g) => ({
+        id: `gift_${g.id}`,
+        kind: 'live_gift' as const,
+        label: `Gift fee: ${g.giftEmoji} ${g.giftName} ×${g.quantity}`,
+        amountNgn: Number(g.platformFeeNgn || 0),
+        reference: g.id,
+        createdAtMs: g.createdAtMs || 0,
+      })),
+    ]
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .slice(0, 25);
+
+    const ps = getPaystackConfig();
+    res.json({
+      ok: true,
+      paymentMode: ps.mode,
+      summary: {
+        totalRevenueNgn: Number((subscriptionRevenueNgn + adRevenueNgn + totalGiftFeeRevenueNgn).toFixed(2)),
+        subscriptionRevenueNgn,
+        adRevenueNgn,
+        liveGiftFeeRevenueNgn: totalGiftFeeRevenueNgn,
+        totalGiftsCoins,
+        activeSubscribers: activeSubs.length,
+        monthlySubscribers: monthlySubsCount,
+        yearlySubscribers: yearlySubsCount,
+        mrrEstimateNgn,
+        activeAdsCount,
+        totalImpressions,
+        totalClicks,
+        avgCtr,
+      },
+      settings: monetizationSettings,
+      campaigns: campaigns.map((c) => ({
+        ...c,
+        ctr: c.impressions > 0 ? Number(((c.clicks / c.impressions) * 100).toFixed(2)) : 0,
+      })),
+      recentTransactions,
+    });
+  });
+
+  // --- Live Gifts & Coin Recharge API (Paystack-Verified, Atomic) ---
+  app.get('/api/live/gifts/catalog', (_req: Request, res: Response) => {
+    const ps = getPaystackConfig();
+    res.json({
+      ok: true,
+      coinValueNgn: LIVE_COIN_VALUE_NGN,
+      creatorSharePercent: Math.round(CREATOR_GIFT_SHARE_RATE * 100),
+      paymentMode: ps.mode,
+      gifts: LIVE_GIFTS_CATALOG,
+      packs: COIN_RECHARGE_PACKS,
+    });
+  });
+
+  app.get('/api/live/coins/balance', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const wallet = getOrCreateCoinWallet(authUser.uid);
+    const recharges = liveCoinRecharges
+      .filter((r) => r.uid === authUser.uid)
+      .slice(-15)
+      .reverse();
+    const payouts = liveGiftPayouts
+      .filter((p) => p.uid === authUser.uid)
+      .slice(-15)
+      .reverse();
+    const recentSent = liveGiftEvents
+      .filter((g) => g.senderUid === authUser.uid)
+      .slice(-10)
+      .reverse();
+    const recentReceived = liveGiftEvents
+      .filter((g) => g.hostUid === authUser.uid)
+      .slice(-10)
+      .reverse();
+    res.json({
+      ok: true,
+      wallet,
+      recharges,
+      payouts,
+      recentSent,
+      recentReceived,
+      minBankPayoutNgn: MIN_GIFT_PAYOUT_NGN,
+      paymentMode: getPaystackConfig().mode,
+    });
+  });
+
+  app.get('/api/live/gifts/leaderboard', (req: Request, res: Response) => {
+    const rawRange = String(req.query.range || 'week').toLowerCase();
+    const range: 'week' | 'all' = rawRange === 'all' ? 'all' : 'week';
+    res.json({ ok: true, ...computeLiveGiftLeaderboard(range) });
+  });
+
+  // Instant atomic conversion of creator gift earnings (earnedNgn) into Live Coins
+  app.post(
+    '/api/live/coins/convert',
+    express.json({ limit: '8kb' }),
+    stripPrototypePollution,
+    async (req: Request, res: Response) => {
+      const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+      if (!authUser) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      if (inFlightGiftPayoutUids.has(authUser.uid)) {
+        res.status(409).json({ ok: false, error: 'Another cash-out request is already processing.' });
+        return;
+      }
+      const body = (req.body || {}) as { amountNgn?: number };
+      const rawAmount = Number(body.amountNgn);
+      const amountNgn = Number.isFinite(rawAmount) ? Math.floor(rawAmount) : 0;
+      const convertibleCoins = Math.floor(amountNgn / LIVE_COIN_VALUE_NGN);
+      const exactNgn = convertibleCoins * LIVE_COIN_VALUE_NGN;
+
+      if (convertibleCoins < 1 || exactNgn < LIVE_COIN_VALUE_NGN) {
+        res.status(400).json({
+          ok: false,
+          error: `Enter at least ₦${LIVE_COIN_VALUE_NGN} to convert into Live Coins.`,
+        });
+        return;
+      }
+
+      inFlightGiftPayoutUids.add(authUser.uid);
+      try {
+        const wallet = getOrCreateCoinWallet(authUser.uid);
+        if (wallet.earnedNgn < exactNgn) {
+          res.status(400).json({
+            ok: false,
+            error: `Insufficient gift earnings. You have ₦${Math.floor(wallet.earnedNgn).toLocaleString('en-NG')} available.`,
+          });
+          return;
+        }
+        const prevEarnedNgn = Math.max(wallet.earnedNgn, exactNgn);
+        const coinsDebited = Math.min(
+          wallet.earnedCoins,
+          Math.max(0, Math.round(wallet.earnedCoins * (exactNgn / prevEarnedNgn)))
+        );
+        const now = Date.now();
+        wallet.earnedNgn = Number(Math.max(0, wallet.earnedNgn - exactNgn).toFixed(2));
+        wallet.earnedCoins = Math.max(0, wallet.earnedCoins - coinsDebited);
+        wallet.coins += convertibleCoins;
+        wallet.updatedAtMs = now;
+
+        const payout: LiveGiftPayoutRecord = {
+          id: `gsw_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+          uid: authUser.uid,
+          kind: 'coin_swap',
+          amountNgn: exactNgn,
+          coinsDebited,
+          coinsCredited: convertibleCoins,
+          bankCode: '',
+          bankName: 'JN Live Coins',
+          accountNumber: '',
+          accountName: '',
+          reference: `JNSWAP_${now.toString(36).toUpperCase()}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          status: 'completed',
+          error: '',
+          createdAtMs: now,
+        };
+        liveGiftPayouts.push(payout);
+        saveLiveGiftsStore();
+
+        res.json({
+          ok: true,
+          payout,
+          wallet,
+          convertedNgn: exactNgn,
+          creditedCoins: convertibleCoins,
+        });
+      } finally {
+        inFlightGiftPayoutUids.delete(authUser.uid);
+      }
+    }
+  );
+
+  // Real Nigerian bank payout of creator gift earnings via Paystack Transfer API
+  app.post(
+    '/api/live/coins/withdraw',
+    express.json({ limit: '8kb' }),
+    stripPrototypePollution,
+    async (req: Request, res: Response) => {
+      const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+      if (!authUser) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      if (inFlightGiftPayoutUids.has(authUser.uid)) {
+        res.status(409).json({ ok: false, error: 'Another withdrawal is already processing. Please wait.' });
+        return;
+      }
+      const body = (req.body || {}) as {
+        amountNgn?: number;
+        bankCode?: string;
+        bankName?: string;
+        accountNumber?: string;
+        accountName?: string;
+      };
+      const rawAmount = Number(body.amountNgn);
+      const amountNgn = Number.isFinite(rawAmount) ? Math.floor(rawAmount) : 0;
+      const bankCode = String(body.bankCode || '').trim();
+      const bankName = cleanAdText(body.bankName, 60) || 'Nigerian Bank';
+      const accountNumber = String(body.accountNumber || '').replace(/\D/g, '');
+      const accountName = cleanAdText(body.accountName, 80);
+
+      if (amountNgn < MIN_GIFT_PAYOUT_NGN) {
+        res.status(400).json({
+          ok: false,
+          error: `Minimum bank withdrawal is ₦${MIN_GIFT_PAYOUT_NGN.toLocaleString('en-NG')}.`,
+        });
+        return;
+      }
+      if (amountNgn > 500_000) {
+        res.status(400).json({
+          ok: false,
+          error: 'Maximum single gift withdrawal is ₦500,000.',
+        });
+        return;
+      }
+      if (!/^[a-zA-Z0-9_-]{2,16}$/.test(bankCode)) {
+        res.status(400).json({ ok: false, error: 'Select a valid Nigerian bank.' });
+        return;
+      }
+      if (!/^\d{10}$/.test(accountNumber)) {
+        res.status(400).json({ ok: false, error: 'Enter a valid 10-digit NUBAN account number.' });
+        return;
+      }
+      if (accountName.length < 2) {
+        res.status(400).json({ ok: false, error: 'Verify the bank account name before withdrawing.' });
+        return;
+      }
+
+      const ps = getPaystackConfig();
+      if (!ps.secretKey) {
+        res.status(503).json({
+          ok: false,
+          error: 'Paystack bank payouts are not configured on the server yet.',
+        });
+        return;
+      }
+
+      inFlightGiftPayoutUids.add(authUser.uid);
+      const wallet = getOrCreateCoinWallet(authUser.uid);
+      if (wallet.earnedNgn < amountNgn) {
+        inFlightGiftPayoutUids.delete(authUser.uid);
+        res.status(400).json({
+          ok: false,
+          error: `Insufficient gift earnings. You have ₦${Math.floor(wallet.earnedNgn).toLocaleString('en-NG')} available.`,
+        });
+        return;
+      }
+
+      // Debit-before-network atomic reservation to prevent double-withdrawal
+      const prevEarnedNgn = Math.max(wallet.earnedNgn, amountNgn);
+      const coinsReserved = Math.min(
+        wallet.earnedCoins,
+        Math.max(0, Math.round(wallet.earnedCoins * (amountNgn / prevEarnedNgn)))
+      );
+      const now = Date.now();
+      const reference = `JNPO_${now.toString(36).toUpperCase()}_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      wallet.earnedNgn = Number(Math.max(0, wallet.earnedNgn - amountNgn).toFixed(2));
+      wallet.earnedCoins = Math.max(0, wallet.earnedCoins - coinsReserved);
+      wallet.updatedAtMs = now;
+
+      const payoutRecord: LiveGiftPayoutRecord = {
+        id: `gpo_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        uid: authUser.uid,
+        kind: 'bank_transfer',
+        amountNgn,
+        coinsDebited: coinsReserved,
+        coinsCredited: 0,
+        bankCode,
+        bankName,
+        accountNumber,
+        accountName,
+        reference,
+        status: 'pending',
+        error: '',
+        createdAtMs: now,
+      };
+      liveGiftPayouts.push(payoutRecord);
+      saveLiveGiftsStore();
+
+      const refundReservation = (reason: string) => {
+        wallet.earnedNgn = Number((wallet.earnedNgn + amountNgn).toFixed(2));
+        wallet.earnedCoins += coinsReserved;
+        wallet.updatedAtMs = Date.now();
+        payoutRecord.status = 'failed';
+        payoutRecord.error = reason.slice(0, 220);
+        saveLiveGiftsStore();
+      };
+
+      try {
+        const recResp = await fetch('https://api.paystack.co/transferrecipient', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ps.secretKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            type: 'nuban',
+            name: accountName,
+            account_number: accountNumber,
+            bank_code: bankCode,
+            currency: 'NGN',
+          }),
+        });
+        const recJson = (await recResp.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { recipient_code?: string; details?: { account_name?: string } };
+        };
+        if (!recResp.ok || !recJson.status || !recJson.data?.recipient_code) {
+          const msg = recJson.message || 'Could not verify bank payout recipient with Paystack.';
+          refundReservation(msg);
+          res.status(400).json({ ok: false, error: msg, wallet, payout: payoutRecord });
+          return;
+        }
+        const resolvedName = recJson.data.details?.account_name || accountName;
+        payoutRecord.accountName = cleanAdText(resolvedName, 80) || accountName;
+
+        const trfResp = await fetch('https://api.paystack.co/transfer', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ps.secretKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            source: 'balance',
+            amount: Math.round(amountNgn * 100),
+            recipient: recJson.data.recipient_code,
+            reason: `JN Connect creator gift payout (${reference})`,
+            reference,
+          }),
+        });
+        const trfJson = (await trfResp.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { status?: string; reference?: string };
+        };
+        const trfStatus = String(trfJson.data?.status || '').toLowerCase();
+        const accepted = new Set(['success', 'pending', 'received']);
+        if (!trfResp.ok || !trfJson.status || !accepted.has(trfStatus)) {
+          const msg =
+            trfStatus === 'otp'
+              ? 'Paystack Transfer OTP is enabled. Disable transfer OTP in Paystack Dashboard Settings -> Preferences to enable instant payouts.'
+              : trfJson.message || `Paystack transfer could not be completed (${trfStatus || 'unconfirmed'}). Earnings were restored.`;
+          refundReservation(msg);
+          res.status(402).json({ ok: false, error: msg, wallet, payout: payoutRecord });
+          return;
+        }
+
+        payoutRecord.reference = trfJson.data?.reference || reference;
+        payoutRecord.status = trfStatus === 'success' ? 'completed' : 'pending';
+        saveLiveGiftsStore();
+
+        res.json({
+          ok: true,
+          payout: payoutRecord,
+          wallet,
+        });
+      } catch {
+        const msg = 'Network error reaching Paystack payout service. Your earnings were restored.';
+        refundReservation(msg);
+        res.status(502).json({ ok: false, error: msg, wallet, payout: payoutRecord });
+      } finally {
+        inFlightGiftPayoutUids.delete(authUser.uid);
+      }
+    }
+  );
+
+  app.post(
+    '/api/live/coins/recharge/initialize',
+    express.json({ limit: '8kb' }),
+    stripPrototypePollution,
+    async (req: Request, res: Response) => {
+      const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+      if (!authUser) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const body = (req.body || {}) as { packId?: string; callbackUrl?: string; platform?: string };
+      const packId = String(body.packId || '').trim();
+      const pack = COIN_RECHARGE_PACKS.find((p) => p.id === packId);
+      if (!pack) {
+        res.status(400).json({ ok: false, error: 'Select a valid coin recharge pack.' });
+        return;
+      }
+      const ps = getPaystackConfig();
+      if (!ps.secretKey) {
+        res.status(503).json({
+          ok: false,
+          error: 'Paystack checkout is not configured on the server yet.',
+        });
+        return;
+      }
+
+      const reference = `JNC_${pack.totalCoins}_${Date.now().toString(36).toUpperCase()}_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const baseCb = resolveCallbackUrl(body.callbackUrl, req, body.platform);
+      let callbackUrl = baseCb;
+      try {
+        const parsedCb = new URL(baseCb);
+        parsedCb.searchParams.set('tab', 'live');
+        parsedCb.searchParams.set('coinRef', reference);
+        callbackUrl = parsedCb.toString();
+      } catch {
+        callbackUrl = baseCb;
+      }
+
+      pendingCoinOrders.set(reference, {
+        reference,
+        uid: authUser.uid,
+        packId: pack.id,
+        coins: pack.totalCoins,
+        amountNgn: pack.priceNgn,
+        createdAtMs: Date.now(),
+      });
+      saveLiveGiftsStore();
+
+      try {
+        const psResp = await fetch('https://api.paystack.co/transaction/initialize', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ps.secretKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            email: authUser.email || `${authUser.uid}@jnconnect.app`,
+            amount: Math.round(pack.priceNgn * 100),
+            currency: 'NGN',
+            reference,
+            callback_url: callbackUrl,
+            metadata: {
+              uid: authUser.uid,
+              packId: pack.id,
+              coins: pack.totalCoins,
+              source: 'jn_live_coins',
+            },
+          }),
+        });
+        const psJson = (await psResp.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { authorization_url?: string; reference?: string };
+        };
+        if (!psResp.ok || !psJson.status || !psJson.data?.authorization_url) {
+          pendingCoinOrders.delete(reference);
+          saveLiveGiftsStore();
+          res.status(502).json({
+            ok: false,
+            error: psJson.message || 'Could not initialize Paystack coin recharge.',
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          reference: psJson.data.reference || reference,
+          authorizationUrl: psJson.data.authorization_url,
+          coins: pack.totalCoins,
+          amountNgn: pack.priceNgn,
+        });
+      } catch {
+        pendingCoinOrders.delete(reference);
+        saveLiveGiftsStore();
+        res.status(502).json({ ok: false, error: 'Unable to reach Paystack checkout service.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/live/coins/recharge/verify',
+    express.json({ limit: '8kb' }),
+    stripPrototypePollution,
+    async (req: Request, res: Response) => {
+      const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+      if (!authUser) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const body = (req.body || {}) as { reference?: string };
+      const reference = String(body.reference || '').trim();
+      if (!SAFE_PAYSTACK_REF.test(reference)) {
+        res.status(400).json({ ok: false, error: 'Enter a valid Paystack coin recharge reference.' });
+        return;
+      }
+      if (redeemedCoinRefs.has(reference)) {
+        const existing = liveCoinRecharges.find(
+          (r) => r.reference === reference && r.uid === authUser.uid
+        );
+        if (existing) {
+          res.json({
+            ok: true,
+            alreadyCredited: true,
+            creditedCoins: existing.coins,
+            wallet: getOrCreateCoinWallet(authUser.uid),
+          });
+          return;
+        }
+        res.status(409).json({ ok: false, error: 'This recharge reference was already redeemed.' });
+        return;
+      }
+      if (inFlightCoinRefs.has(reference)) {
+        res.status(409).json({ ok: false, error: 'Verification is already in progress.' });
+        return;
+      }
+      const ps = getPaystackConfig();
+      if (!ps.secretKey) {
+        res.status(503).json({ ok: false, error: 'Paystack is not configured on the server.' });
+        return;
+      }
+
+      inFlightCoinRefs.add(reference);
+      try {
+        const psResp = await fetch(
+          `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+          { headers: { Authorization: `Bearer ${ps.secretKey}` } }
+        );
+        const psJson = (await psResp.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: {
+            status?: string;
+            amount?: number;
+            currency?: string;
+            reference?: string;
+            metadata?: { uid?: string; packId?: string; source?: string };
+          };
+        };
+        if (!psResp.ok || !psJson.status || !psJson.data) {
+          res.status(400).json({ ok: false, error: psJson.message || 'Paystack could not verify this recharge.' });
+          return;
+        }
+        const d = psJson.data;
+        if (d.status !== 'success') {
+          res.status(400).json({ ok: false, error: `Recharge status is "${d.status || 'unconfirmed'}".` });
+          return;
+        }
+        if (String(d.currency || '').toUpperCase() !== 'NGN') {
+          res.status(400).json({ ok: false, error: 'Coin recharges must be paid in Nigerian Naira (NGN).' });
+          return;
+        }
+        if (d.metadata?.source !== 'jn_live_coins' || String(d.metadata?.uid || '') !== authUser.uid) {
+          res.status(403).json({ ok: false, error: 'This payment reference does not belong to your coin recharge.' });
+          return;
+        }
+        const pack = COIN_RECHARGE_PACKS.find((p) => p.id === d.metadata?.packId);
+        if (!pack) {
+          res.status(400).json({ ok: false, error: 'Unknown coin pack on payment record.' });
+          return;
+        }
+        const paidKobo = Number(d.amount || 0);
+        if (paidKobo < Math.round(pack.priceNgn * 100)) {
+          res.status(400).json({ ok: false, error: 'Paid amount is below the selected coin pack price.' });
+          return;
+        }
+        const finalRef = d.reference || reference;
+        if (redeemedCoinRefs.has(finalRef)) {
+          res.status(409).json({ ok: false, error: 'This recharge reference was already redeemed.' });
+          return;
+        }
+
+        const now = Date.now();
+        const wallet = getOrCreateCoinWallet(authUser.uid);
+        wallet.coins += pack.totalCoins;
+        wallet.totalRechargedCoins += pack.totalCoins;
+        wallet.totalRechargedNgn = Number((wallet.totalRechargedNgn + paidKobo / 100).toFixed(2));
+        wallet.updatedAtMs = now;
+
+        const record: CoinRechargeRecord = {
+          id: `rcg_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+          uid: authUser.uid,
+          packId: pack.id,
+          coins: pack.totalCoins,
+          amountNgn: Number((paidKobo / 100).toFixed(2)),
+          reference: finalRef,
+          createdAtMs: now,
+        };
+        liveCoinRecharges.push(record);
+        redeemedCoinRefs.add(reference);
+        redeemedCoinRefs.add(finalRef);
+        pendingCoinOrders.delete(reference);
+        pendingCoinOrders.delete(finalRef);
+        saveLiveGiftsStore();
+
+        res.json({
+          ok: true,
+          creditedCoins: pack.totalCoins,
+          amountNgn: record.amountNgn,
+          wallet,
+          recharge: record,
+        });
+      } catch {
+        res.status(502).json({ ok: false, error: 'Unable to verify coin recharge with Paystack right now.' });
+      } finally {
+        inFlightCoinRefs.delete(reference);
+      }
+    }
+  );
+
+  app.get('/api/live/gifts/stream/:streamId', (req: Request, res: Response) => {
+    const streamId = String(req.params.streamId || '').trim();
+    if (!SAFE_LIVE_ID.test(streamId)) {
+      res.status(400).json({ ok: false, error: 'Invalid live stream ID.' });
+      return;
+    }
+    res.json({ ok: true, streamId, ...summarizeStreamGifts(streamId) });
+  });
+
+  app.post(
+    '/api/live/gifts/send',
+    express.json({ limit: '8kb' }),
+    stripPrototypePollution,
+    async (req: Request, res: Response) => {
+      const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+      if (!authUser) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const body = (req.body || {}) as {
+        streamId?: string;
+        hostUid?: string;
+        hostName?: string;
+        giftId?: string;
+        quantity?: number;
+        senderName?: string;
+        senderHandle?: string;
+        senderAvatar?: string;
+      };
+      const streamId = String(body.streamId || '').trim();
+      const hostUid = String(body.hostUid || '').trim();
+      const giftId = String(body.giftId || '').trim();
+      const qtyRaw = Number(body.quantity ?? 1);
+      const quantity = Number.isInteger(qtyRaw) ? Math.min(20, Math.max(1, qtyRaw)) : 1;
+
+      if (!SAFE_LIVE_ID.test(streamId) || !SAFE_LIVE_ID.test(hostUid)) {
+        res.status(400).json({ ok: false, error: 'Invalid live room details.' });
+        return;
+      }
+      if (hostUid === authUser.uid) {
+        res.status(400).json({ ok: false, error: 'You cannot send a gift to your own broadcast.' });
+        return;
+      }
+      const gift = LIVE_GIFTS_CATALOG.find((g) => g.id === giftId);
+      if (!gift) {
+        res.status(400).json({ ok: false, error: 'Selected gift does not exist.' });
+        return;
+      }
+
+      const coinsTotal = gift.coins * quantity;
+      const senderWallet = getOrCreateCoinWallet(authUser.uid);
+      if (senderWallet.coins < coinsTotal) {
+        res.status(400).json({
+          ok: false,
+          code: 'INSUFFICIENT_COINS',
+          error: `You need ${coinsTotal.toLocaleString()} coins to send ${quantity > 1 ? `${quantity}× ` : ''}${gift.name}. Please recharge first.`,
+          balance: senderWallet.coins,
+          required: coinsTotal,
+        });
+        return;
+      }
+
+      const grossNgn = coinsTotal * LIVE_COIN_VALUE_NGN;
+      const creatorNgn = Number((grossNgn * CREATOR_GIFT_SHARE_RATE).toFixed(2));
+      const platformFeeNgn = Number((grossNgn - creatorNgn).toFixed(2));
+      const now = Date.now();
+
+      const safeSenderName = cleanAdText(body.senderName, 60) || 'Viewer';
+      const safeSenderHandle =
+        cleanAdText(body.senderHandle, 30).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'viewer';
+      const rawAvatar = String(body.senderAvatar || '').trim();
+      const safeSenderAvatar =
+        rawAvatar.length <= 500 &&
+        (rawAvatar.startsWith('https://') || rawAvatar.startsWith('/api/media/') || rawAvatar === '/icon.svg')
+          ? rawAvatar
+          : '';
+      const safeHostName = cleanAdText(body.hostName, 60) || 'Creator';
+
+      // Atomic balance update
+      senderWallet.coins -= coinsTotal;
+      senderWallet.totalSentCoins += coinsTotal;
+      senderWallet.updatedAtMs = now;
+
+      const hostWallet = getOrCreateCoinWallet(hostUid);
+      hostWallet.earnedCoins += Math.round(coinsTotal * CREATOR_GIFT_SHARE_RATE);
+      hostWallet.earnedNgn = Number((hostWallet.earnedNgn + creatorNgn).toFixed(2));
+      hostWallet.updatedAtMs = now;
+
+      const event: LiveGiftEventRecord = {
+        id: `lg_${now.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+        streamId,
+        hostUid,
+        hostName: safeHostName,
+        senderUid: authUser.uid,
+        senderName: safeSenderName,
+        senderHandle: safeSenderHandle,
+        senderAvatar: safeSenderAvatar,
+        giftId: gift.id,
+        giftName: gift.name,
+        giftEmoji: gift.emoji,
+        giftTier: gift.tier,
+        quantity,
+        coinsTotal,
+        grossNgn,
+        creatorNgn,
+        platformFeeNgn,
+        createdAtMs: now,
+      };
+      liveGiftEvents.push(event);
+      saveLiveGiftsStore();
+
+      // Server-authoritative WebSocket broadcast so animations cannot be spoofed
+      broadcastLiveGiftToRoom(streamId, {
+        type: 'gift',
+        gift: event,
+      });
+
+      res.json({
+        ok: true,
+        gift: event,
+        wallet: senderWallet,
+        summary: summarizeStreamGifts(streamId),
+      });
+    }
+  );
+
+  app.post('/api/owner/ads', express.json({ limit: '16kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser || !isOwnerLiveBypass(authUser.email, authUser.emailVerified)) {
+      res.status(403).json({ ok: false, error: 'Owner access required.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      sponsorName?: string;
+      sponsorHandle?: string;
+      headline?: string;
+      body?: string;
+      imageUrl?: string;
+      ctaLabel?: string;
+      targetUrl?: string;
+      durationDays?: number;
+      maxImpressions?: number;
+      directPaymentNgn?: number;
+      isHouseAd?: boolean;
+    };
+    const headline = cleanAdText(body.headline, 90);
+    const adBody = cleanAdText(body.body, 280);
+    const sponsorName = cleanAdText(body.sponsorName, 50);
+    const sponsorHandle = cleanAdText(body.sponsorHandle, 28).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'sponsor';
+    const imageUrl = String(body.imageUrl || '').trim();
+    const targetUrl = String(body.targetUrl || '').trim();
+    const ctaRaw = cleanAdText(body.ctaLabel, 24) as AdCtaLabel;
+    const ctaLabel: AdCtaLabel = ALLOWED_AD_CTAS.has(ctaRaw) ? ctaRaw : 'Learn More';
+
+    if (sponsorName.length < 2 || headline.length < 4 || adBody.length < 8) {
+      res.status(400).json({ ok: false, error: 'Sponsor name, headline, and description are required.' });
+      return;
+    }
+    if (!isSafeAdTargetUrl(targetUrl)) {
+      res.status(400).json({ ok: false, error: 'Enter a valid https:// destination URL or app link.' });
+      return;
+    }
+    if (!isSafeAdImageUrl(imageUrl)) {
+      res.status(400).json({ ok: false, error: 'Image URL must use https:// or an app media path.' });
+      return;
+    }
+    const days = Math.min(365, Math.max(1, Math.round(Number(body.durationDays || 30))));
+    const maxImpressions = Math.min(2_000_000, Math.max(100, Math.round(Number(body.maxImpressions || 25000))));
+    const amountPaidNgn = Math.max(0, Math.min(100_000_000, Number(body.directPaymentNgn || 0)));
+    const now = Date.now();
+    const id = `ad_direct_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const campaign: AdCampaign = {
+      id,
+      ownerUid: authUser.uid,
+      sponsorName,
+      sponsorHandle,
+      sponsorAvatar: '/icon.svg',
+      headline,
+      body: adBody,
+      imageUrl,
+      ctaLabel,
+      targetUrl,
+      packageId: 'house',
+      amountPaidNgn,
+      paystackRef: amountPaidNgn > 0 ? 'DIRECT_OWNER' : '',
+      maxImpressions,
+      impressions: 0,
+      clicks: 0,
+      status: 'active',
+      isHouseAd: Boolean(body.isHouseAd && amountPaidNgn === 0),
+      createdAtMs: now,
+      expiresAtMs: now + days * 86_400_000,
+    };
+    adCampaigns.set(id, campaign);
+    saveMonetizationStore();
+    res.json({ ok: true, campaign });
+  });
+
+  app.patch('/api/owner/ads/:adId', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser || !isOwnerLiveBypass(authUser.email, authUser.emailVerified)) {
+      res.status(403).json({ ok: false, error: 'Owner access required.' });
+      return;
+    }
+    const adId = String(req.params.adId || '').trim();
+    const campaign = adCampaigns.get(adId);
+    if (!campaign) {
+      res.status(404).json({ ok: false, error: 'Ad campaign not found.' });
+      return;
+    }
+    const body = (req.body || {}) as { status?: string };
+    if (body.status && ['active', 'paused', 'ended'].includes(body.status)) {
+      campaign.status = body.status as AdStatus;
+    }
+    saveMonetizationStore();
+    res.json({ ok: true, campaign });
+  });
+
+  app.delete('/api/owner/ads/:adId', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser || !isOwnerLiveBypass(authUser.email, authUser.emailVerified)) {
+      res.status(403).json({ ok: false, error: 'Owner access required.' });
+      return;
+    }
+    const adId = String(req.params.adId || '').trim();
+    if (!adCampaigns.has(adId)) {
+      res.status(404).json({ ok: false, error: 'Ad campaign not found.' });
+      return;
+    }
+    adCampaigns.delete(adId);
+    saveMonetizationStore();
+    res.json({ ok: true });
+  });
+
+  app.patch('/api/owner/monetization-settings', express.json({ limit: '8kb' }), stripPrototypePollution, async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseAuth(extractFirebaseAuthHeader(req));
+    if (!authUser || !isOwnerLiveBypass(authUser.email, authUser.emailVerified)) {
+      res.status(403).json({ ok: false, error: 'Owner access required.' });
+      return;
+    }
+    const body = (req.body || {}) as Partial<MonetizationSettings>;
+    if (typeof body.adsEnabled === 'boolean') {
+      monetizationSettings.adsEnabled = body.adsEnabled;
+    }
+    if (typeof body.allowSelfServeAds === 'boolean') {
+      monetizationSettings.allowSelfServeAds = body.allowSelfServeAds;
+    }
+    if (body.adsFrequency !== undefined) {
+      const f = Math.round(Number(body.adsFrequency));
+      if (!Number.isFinite(f) || f < 2 || f > 8) {
+        res.status(400).json({ ok: false, error: 'Ad frequency must be between 2 and 8 posts.' });
+        return;
+      }
+      monetizationSettings.adsFrequency = f;
+    }
+    if (body.adsenseClientId !== undefined) {
+      const c = String(body.adsenseClientId || '').trim();
+      if (!isValidAdsenseClientId(c)) {
+        res.status(400).json({ ok: false, error: 'Google AdSense Publisher ID must look like ca-pub-1234567890123456.' });
+        return;
+      }
+      monetizationSettings.adsenseClientId = c;
+    }
+    if (body.adsenseSlotId !== undefined) {
+      const s = String(body.adsenseSlotId || '').trim();
+      if (!isValidAdsenseSlotId(s)) {
+        res.status(400).json({ ok: false, error: 'Google AdSense Slot ID must contain 6 to 16 digits.' });
+        return;
+      }
+      monetizationSettings.adsenseSlotId = s;
+    }
+    saveMonetizationStore();
+    res.json({ ok: true, settings: monetizationSettings });
   });
 
   app.get('/api/music/catalog', (_req: Request, res: Response) => {
@@ -3628,6 +6079,19 @@ async function startServer() {
           return;
         }
 
+        const entitlement = getProEntitlement(uid, authUser.email, authUser.emailVerified);
+        const dailyUsed = getActiveDailyTransferTotal(uid);
+        const dailyLimit = entitlement.limits.dailyBankTransferNgn;
+        if (dailyUsed + amount > dailyLimit) {
+          res.status(403).json({
+            gatewayStatus: 'failed',
+            error: entitlement.isPro
+              ? `Daily bank transfer limit of ${formatNaira(dailyLimit)} reached.`
+              : `Free accounts can transfer up to ${formatNaira(dailyLimit)} per day to banks. Upgrade to JN Pro for a ₦1,000,000 daily bank transfer limit.`,
+          });
+          return;
+        }
+
         const ps = getPaystackConfig();
         if (!ps.secretKey) {
           res.status(503).json({
@@ -3716,6 +6180,7 @@ async function startServer() {
           return;
         }
 
+        recordDailyTransferTotal(uid, amount);
         const isPendingSettlement = transferStatus === 'pending' || transferStatus === 'received';
         result = {
           ok: true,
@@ -5547,6 +8012,15 @@ async function startServer() {
     }
   };
 
+  broadcastLiveGiftToRoom = (streamId: string, payload: Record<string, unknown>) => {
+    const room = liveRooms.get(streamId);
+    if (!room) return;
+    if (room.host) safeWsSend(room.host.ws, payload);
+    for (const viewer of room.viewers.values()) {
+      safeWsSend(viewer.ws, payload);
+    }
+  };
+
   const broadcastLiveRoomState = (streamId: string) => {
     const room = liveRooms.get(streamId);
     if (!room) return;
@@ -5664,14 +8138,15 @@ async function startServer() {
             return;
           }
           const ownerBypass = isOwnerLiveBypass(authUser.email, authUser.emailVerified);
+          const entitlement = getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified);
           const profDoc = await getFirestoreDoc(`publicProfiles/${authUser.uid}`, authUser.idToken);
           const followersCount = readFirestoreNumber(profDoc.fields, 'followersCount') ?? 0;
           const createdAtMs = readFirestoreTimestampMs(profDoc.fields, 'createdAt');
-          const eligibility = computeLiveEligibility(followersCount, createdAtMs, ownerBypass);
+          const eligibility = computeLiveEligibility(followersCount, createdAtMs, ownerBypass, entitlement.isPro && !ownerBypass);
           if (!eligibility.eligible) {
             safeWsSend(ws, {
               type: 'error',
-              message: 'Going Live requires at least 2,000 followers/friends or a 7-month-old account.',
+              message: 'Going Live requires JN Pro, 2,000+ followers/friends, or a 7-month-old account.',
             });
             ws.close();
             return;
@@ -5854,6 +8329,9 @@ async function startServer() {
         for (const viewer of room.viewers.values()) {
           safeWsSend(viewer.ws, payload);
         }
+      } else if (type === 'gift') {
+        // Gifts are broadcast strictly by POST /api/live/gifts/send after payment/balance check.
+        return;
       } else if (type === 'host-ended' && joinedRole === 'host') {
         for (const viewer of room.viewers.values()) {
           safeWsSend(viewer.ws, { type: 'host-ended' });
@@ -5884,19 +8362,66 @@ async function startServer() {
     });
   });
 
+  interface PendingCallInviteRecord {
+    callId: string;
+    fromUid: string;
+    targetUid: string;
+    payload: Record<string, unknown>;
+    expiresAtMs: number;
+    unavailableTimer: NodeJS.Timeout;
+  }
+
+  const pendingCallInvitesByTarget = new Map<string, Map<string, PendingCallInviteRecord>>();
+
+  const clearPendingCallInvite = (targetUid: string, callId: string) => {
+    const map = pendingCallInvitesByTarget.get(targetUid);
+    if (!map) return;
+    const rec = map.get(callId);
+    if (rec) {
+      clearTimeout(rec.unavailableTimer);
+      map.delete(callId);
+    }
+    if (map.size === 0) pendingCallInvitesByTarget.delete(targetUid);
+  };
+
+  // Keep WebSockets alive through reverse proxies (Cloud Run / nginx idle timeout)
+  const wsAliveMap = new WeakMap<WebSocket, boolean>();
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const sockets of chatOnlineSockets.values()) {
+      for (const client of sockets) {
+        if (wsAliveMap.get(client) === false) {
+          client.terminate();
+          continue;
+        }
+        wsAliveMap.set(client, false);
+        try {
+          client.ping();
+        } catch {
+          client.terminate();
+        }
+      }
+    }
+  }, 25_000);
+  wsHeartbeatTimer.unref?.();
+
   chatWss.on('connection', (ws: WebSocket) => {
     let authedUid = '';
     let msgWindowStart = Date.now();
     let msgCountInWindow = 0;
+    wsAliveMap.set(ws, true);
+    ws.on('pong', () => {
+      wsAliveMap.set(ws, true);
+    });
 
     ws.on('message', async (raw) => {
+      wsAliveMap.set(ws, true);
       const now = Date.now();
       if (now - msgWindowStart > 2000) {
         msgWindowStart = now;
         msgCountInWindow = 0;
       }
       msgCountInWindow += 1;
-      if (msgCountInWindow > 90) {
+      if (msgCountInWindow > 120) {
         return;
       }
 
@@ -5908,6 +8433,11 @@ async function startServer() {
       }
 
       const type = typeof msg.type === 'string' ? msg.type : '';
+      if (type === 'ping') {
+        safeWsSend(ws, { type: 'pong', ts: now });
+        return;
+      }
+
       if (type === 'auth') {
         const idToken = typeof msg.idToken === 'string' ? msg.idToken.trim() : '';
         if (!idToken) {
@@ -5941,6 +8471,16 @@ async function startServer() {
         });
         if (wasOffline) {
           broadcastChatPresence();
+        }
+        // Deliver any queued call invites that arrived while reconnecting
+        const queuedCalls = pendingCallInvitesByTarget.get(authedUid);
+        if (queuedCalls && queuedCalls.size > 0) {
+          for (const [cid, rec] of Array.from(queuedCalls.entries())) {
+            if (rec.expiresAtMs > Date.now()) {
+              safeWsSend(ws, rec.payload);
+            }
+            clearPendingCallInvite(authedUid, cid);
+          }
         }
         return;
       }
@@ -5995,32 +8535,26 @@ async function startServer() {
         if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid) || !/^[a-zA-Z0-9_-]{6,80}$/.test(callId)) return;
         if (targetUid === authedUid) return;
 
-        const targetSockets = chatOnlineSockets.get(targetUid);
-        if (!targetSockets || targetSockets.size === 0) {
-          if (type === 'call-invite') {
-            const rawCallerName =
-              typeof msg.callerName === 'string' && msg.callerName.trim()
-                ? msg.callerName.trim()
-                : typeof msg.fromName === 'string' && msg.fromName.trim()
-                ? msg.fromName.trim()
-                : 'Someone';
-            const isVideoCall = msg.callMode === 'video' || msg.mode === 'video';
-            void dispatchBackgroundAlert(targetUid, {
-              type: 'call',
-              title: isVideoCall ? `Incoming Video Call` : `Incoming Voice Call`,
-              body: `${rawCallerName.slice(0, 60)} is calling you on JN CONNECT.`,
-              url: '/?tab=messages',
-              tag: `call-${callId.slice(0, 32)}`,
-            });
-            safeWsSend(ws, {
-              type: 'call-unavailable',
-              callId,
-              targetUid,
-              reason: 'offline',
-            });
-          }
-          return;
-        }
+        // Normalize BOTH Web and Android field names so cross-platform calls always match
+        const normalizedMode = msg.callMode === 'video' || msg.mode === 'video' ? 'video' : 'audio';
+        const normalizedCallerName =
+          typeof msg.callerName === 'string' && msg.callerName.trim()
+            ? msg.callerName.trim().slice(0, 60)
+            : typeof msg.fromName === 'string' && msg.fromName.trim()
+            ? msg.fromName.trim().slice(0, 60)
+            : 'JN Member';
+        const normalizedCallerHandle =
+          typeof msg.callerHandle === 'string' && msg.callerHandle.trim()
+            ? msg.callerHandle.trim().slice(0, 30)
+            : typeof msg.fromHandle === 'string' && msg.fromHandle.trim()
+            ? msg.fromHandle.trim().slice(0, 30)
+            : '';
+        const normalizedCallerAvatar =
+          typeof msg.callerAvatar === 'string' && msg.callerAvatar.trim()
+            ? msg.callerAvatar.trim().slice(0, 500)
+            : typeof msg.fromAvatar === 'string' && msg.fromAvatar.trim()
+            ? msg.fromAvatar.trim().slice(0, 500)
+            : '';
 
         let outbound: Record<string, unknown> | null = null;
         if (type === 'call-invite') {
@@ -6029,20 +8563,28 @@ async function startServer() {
             type: 'call-invite',
             callId,
             fromUid: authedUid,
-            callMode: msg.callMode === 'video' ? 'video' : 'audio',
+            callMode: normalizedMode,
+            mode: normalizedMode,
             conversationId,
-            callerName: typeof msg.callerName === 'string' ? msg.callerName.trim().slice(0, 60) : 'JN Member',
-            callerHandle: typeof msg.callerHandle === 'string' ? msg.callerHandle.trim().slice(0, 30) : '',
-            callerAvatar: typeof msg.callerAvatar === 'string' ? msg.callerAvatar.trim().slice(0, 500) : '',
+            callerName: normalizedCallerName,
+            fromName: normalizedCallerName,
+            callerHandle: normalizedCallerHandle,
+            fromHandle: normalizedCallerHandle,
+            callerAvatar: normalizedCallerAvatar,
+            fromAvatar: normalizedCallerAvatar,
           };
         } else if (type === 'call-accept') {
+          clearPendingCallInvite(authedUid, callId);
           outbound = {
             type: 'call-accept',
             callId,
             fromUid: authedUid,
-            callMode: msg.callMode === 'video' ? 'video' : 'audio',
+            callMode: normalizedMode,
+            mode: normalizedMode,
           };
         } else if (type === 'call-decline' || type === 'call-busy' || type === 'call-end') {
+          clearPendingCallInvite(targetUid, callId);
+          clearPendingCallInvite(authedUid, callId);
           outbound = {
             type,
             callId,
@@ -6064,12 +8606,16 @@ async function startServer() {
             candidate: msg.candidate,
           };
         } else if (type === 'call-media-state') {
+          const audioOn = msg.audioEnabled !== undefined ? msg.audioEnabled !== false : msg.micOn !== false;
+          const videoOn = msg.videoEnabled !== undefined ? Boolean(msg.videoEnabled) : Boolean(msg.cameraOn);
           outbound = {
             type: 'call-media-state',
             callId,
             fromUid: authedUid,
-            audioEnabled: msg.audioEnabled !== false,
-            videoEnabled: Boolean(msg.videoEnabled),
+            audioEnabled: audioOn,
+            micOn: audioOn,
+            videoEnabled: videoOn,
+            cameraOn: videoOn,
           };
         } else if (type === 'call-frame') {
           const frameData = typeof msg.data === 'string' ? msg.data : '';
@@ -6093,7 +8639,64 @@ async function startServer() {
           };
         }
 
+        const targetSockets = chatOnlineSockets.get(targetUid);
+        if (!targetSockets || targetSockets.size === 0) {
+          if (type === 'call-invite' && outbound) {
+            void dispatchBackgroundAlert(targetUid, {
+              type: 'call',
+              title: normalizedMode === 'video' ? 'Incoming Video Call' : 'Incoming Voice Call',
+              body: `${normalizedCallerName} is calling you on JN CONNECT.`,
+              url: '/?tab=messages',
+              tag: `call-${callId.slice(0, 32)}`,
+            });
+            // Grace queue for 15s so backgrounded/reconnecting peers still receive the ring
+            clearPendingCallInvite(targetUid, callId);
+            const callerUidSnapshot = authedUid;
+            const unavailableTimer = setTimeout(() => {
+              const currentMap = pendingCallInvitesByTarget.get(targetUid);
+              if (!currentMap || !currentMap.has(callId)) return;
+              clearPendingCallInvite(targetUid, callId);
+              const callerSockets = chatOnlineSockets.get(callerUidSnapshot);
+              if (callerSockets) {
+                for (const cws of callerSockets) {
+                  safeWsSend(cws, {
+                    type: 'call-unavailable',
+                    callId,
+                    targetUid,
+                    reason: 'offline',
+                  });
+                }
+              }
+            }, 15_000);
+            unavailableTimer.unref?.();
+            let targetMap = pendingCallInvitesByTarget.get(targetUid);
+            if (!targetMap) {
+              targetMap = new Map();
+              pendingCallInvitesByTarget.set(targetUid, targetMap);
+            }
+            targetMap.set(callId, {
+              callId,
+              fromUid: authedUid,
+              targetUid,
+              payload: outbound,
+              expiresAtMs: Date.now() + 20_000,
+              unavailableTimer,
+            });
+          }
+          return;
+        }
+
         if (outbound) {
+          if (type === 'call-invite') {
+            // Also wake callee's other devices via background push in case tab is hidden
+            void dispatchBackgroundAlert(targetUid, {
+              type: 'call',
+              title: normalizedMode === 'video' ? 'Incoming Video Call' : 'Incoming Voice Call',
+              body: `${normalizedCallerName} is calling you on JN CONNECT.`,
+              url: '/?tab=messages',
+              tag: `call-${callId.slice(0, 32)}`,
+            });
+          }
           for (const peerWs of targetSockets) {
             safeWsSend(peerWs, outbound);
           }

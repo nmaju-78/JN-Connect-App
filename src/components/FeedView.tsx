@@ -1,16 +1,23 @@
-import { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Bookmark,
+  Check,
+  Crown,
   Film,
+  Flame,
   Globe,
   Heart,
   ImagePlus,
+  Megaphone,
   MessageCircle,
   Radio,
   RotateCcw,
   Search,
   Send,
+  Share2,
   Trash2,
+  TrendingUp,
   Type,
   X,
 } from 'lucide-react';
@@ -18,10 +25,14 @@ import { SHOWCASE_POSTS, type ShowcasePost } from '../data/showcaseContent';
 import { useViewportVideoController } from '../hooks/useViewportVideoController';
 import { formatRelativeTime } from '../lib/validation';
 import type {
+  BoostPostDraft,
+  FeedAdItem,
+  LiveStream,
   MediaType,
   MusicSource,
   Page,
   Post,
+  PostCategory,
   PostReaction,
   PublicProfile,
   Story,
@@ -33,7 +44,9 @@ import type {
 import { Avatar } from './Avatar';
 import { MediaVideo } from './MediaVideo';
 import { MusicAudioBar } from './MusicAudioBar';
+import { ProBadge } from './ProBadge';
 import { ReactionControl, ReactionSummary } from './ReactionControl';
+import { AdSenseBannerSlot, SponsoredAdCard } from './SponsoredAdCard';
 import { StoriesBar } from './StoriesBar';
 
 interface FeedViewProps {
@@ -41,9 +54,17 @@ interface FeedViewProps {
   posts: Post[];
   profiles: PublicProfile[];
   pages?: Page[];
+  liveStreams?: LiveStream[];
   followingIds: Set<string>;
   postReactions?: Map<string, PostReaction>;
   likedPostIds: Set<string>;
+  savedPostIds?: Set<string>;
+  proUids?: Set<string>;
+  isPro?: boolean;
+  feedAds?: FeedAdItem[];
+  adsFrequency?: number;
+  adsenseClientId?: string;
+  adsenseSlotId?: string;
   stories?: Story[];
   viewedStoryIds?: Set<string>;
   loading: boolean;
@@ -53,6 +74,11 @@ interface FeedViewProps {
   onOpenCompose: (defaultType: MediaType) => void;
   onOpenLive?: () => void;
   onOpenPages?: (pageId?: string) => void;
+  onOpenFriends?: () => void;
+  onOpenPro?: () => void;
+  onOpenAdsStudio?: (draft?: BoostPostDraft) => void;
+  onAdImpression?: (adId: string) => void;
+  onAdClick?: (ad: FeedAdItem) => Promise<void>;
   onCreateStory?: (input: {
     mediaType: StoryMediaType;
     mediaUrl: string;
@@ -69,6 +95,7 @@ interface FeedViewProps {
   onSendStoryReply?: (target: PublicProfile, text: string) => Promise<void>;
   onToggleLike: (postId: string) => Promise<void>;
   onToggleReaction?: (postId: string, emoji: PostReaction) => Promise<void>;
+  onToggleSavePost?: (postId: string, category?: PostCategory) => Promise<boolean>;
   onOpenComments: (postId: string, authorName: string) => void;
   onDeletePost: (postId: string) => Promise<void>;
   onToggleFollow: (target: PublicProfile) => Promise<void>;
@@ -77,16 +104,47 @@ interface FeedViewProps {
   onViewProfile: (target: PublicProfile) => void;
 }
 
-type FeedFilter = 'all' | 'following' | 'photos' | 'videos';
+type FeedFilter = 'all' | 'trending' | 'following' | 'photos' | 'videos';
+
+const TEXT_CARD_STYLES = [
+  'bg-gradient-to-br from-emerald-700 via-teal-700 to-slate-900 text-white',
+  'bg-gradient-to-br from-slate-900 via-slate-800 to-emerald-900 text-white',
+  'bg-gradient-to-br from-amber-600 via-orange-600 to-rose-700 text-white',
+  'bg-gradient-to-br from-indigo-800 via-slate-900 to-teal-900 text-white',
+  'bg-gradient-to-br from-rose-700 via-red-700 to-slate-900 text-white',
+];
+
+function getTextCardClass(id: string): string {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  }
+  return TEXT_CARD_STYLES[hash % TEXT_CARD_STYLES.length];
+}
+
+function computeTrendingScore(post: Post): number {
+  const createdMs = post.createdAt?.toMillis?.() ?? Date.now() - 3_600_000;
+  const hoursAgo = Math.max(0, (Date.now() - createdMs) / 3_600_000);
+  const engagement = post.likesCount * 1.5 + post.commentsCount * 2.5 + 1;
+  return engagement / Math.pow(hoursAgo + 2, 0.85);
+}
 
 export function FeedView({
   currentUser,
   posts,
   profiles,
   pages = [],
+  liveStreams = [],
   followingIds,
   postReactions,
   likedPostIds,
+  savedPostIds,
+  proUids,
+  isPro = false,
+  feedAds = [],
+  adsFrequency = 3,
+  adsenseClientId = '',
+  adsenseSlotId = '',
   stories = [],
   viewedStoryIds = new Set<string>(),
   loading,
@@ -96,6 +154,11 @@ export function FeedView({
   onOpenCompose,
   onOpenLive,
   onOpenPages,
+  onOpenFriends,
+  onOpenPro,
+  onOpenAdsStudio,
+  onAdImpression,
+  onAdClick,
   onCreateStory,
   onDeleteStory,
   onMarkStoryViewed,
@@ -103,6 +166,7 @@ export function FeedView({
   onSendStoryReply,
   onToggleLike,
   onToggleReaction,
+  onToggleSavePost,
   onOpenComments,
   onDeletePost,
   onToggleFollow,
@@ -118,6 +182,9 @@ export function FeedView({
   const [showcaseDraft, setShowcaseDraft] = useState('');
   const [mediaErrorIds, setMediaErrorIds] = useState<Record<string, boolean>>({});
   const [retryVersions, setRetryVersions] = useState<Record<string, number>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [heartBurstId, setHeartBurstId] = useState<string | null>(null);
+  const lastTapRef = useRef<{ id: string; time: number }>({ id: '', time: 0 });
   const [lightboxPhoto, setLightboxPhoto] = useState<{
     url: string;
     caption: string;
@@ -143,8 +210,13 @@ export function FeedView({
     [profiles, currentUser.uid]
   );
 
+  const liveNowList = useMemo(
+    () => liveStreams.filter((s) => s.status === 'live').slice(0, 6),
+    [liveStreams]
+  );
+
   const filteredPosts = useMemo(() => {
-    return posts.filter((post) => {
+    const base = posts.filter((post) => {
       if (filter === 'following') {
         if (!followingIds.has(post.authorUid) && post.authorUid !== currentUser.uid) {
           return false;
@@ -161,6 +233,11 @@ export function FeedView({
       }
       return true;
     });
+
+    if (filter === 'trending') {
+      return [...base].sort((a, b) => computeTrendingScore(b) - computeTrendingScore(a));
+    }
+    return base;
   }, [posts, filter, followingIds, currentUser.uid, effectiveQuery]);
 
   const videoIdsKey = useMemo(
@@ -188,7 +265,58 @@ export function FeedView({
     deactivateThreshold: 0.4,
   });
 
-  const showShowcase = !effectiveQuery && (filter === 'all' || filter === 'photos');
+  const showShowcase =
+    !effectiveQuery && (filter === 'all' || filter === 'trending' || filter === 'photos');
+
+  const safeAdFreq = Math.min(8, Math.max(2, adsFrequency));
+
+  const triggerHeartBurst = (id: string) => {
+    setHeartBurstId(null);
+    requestAnimationFrame(() => setHeartBurstId(id));
+    window.setTimeout(() => {
+      setHeartBurstId((curr) => (curr === id ? null : curr));
+    }, 780);
+  };
+
+  const handlePhotoTap = (
+    id: string,
+    url: string,
+    caption: string,
+    authorName: string,
+    onDoubleLike: () => void
+  ) => {
+    const now = Date.now();
+    if (lastTapRef.current.id === id && now - lastTapRef.current.time < 290) {
+      lastTapRef.current = { id: '', time: 0 };
+      triggerHeartBurst(id);
+      onDoubleLike();
+      return;
+    }
+    lastTapRef.current = { id, time: now };
+    window.setTimeout(() => {
+      if (lastTapRef.current.id === id && lastTapRef.current.time === now) {
+        setLightboxPhoto({ url, caption, authorName });
+      }
+    }, 295);
+  };
+
+  const handleShare = async (id: string, authorName: string, caption: string) => {
+    const shareUrl = `${window.location.origin}/?tab=feed`;
+    const shareText = caption
+      ? `${authorName} on JN CONNECT: "${caption.slice(0, 110)}"`
+      : `Check out ${authorName} on JN CONNECT`;
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: 'JN CONNECT', text: shareText, url: shareUrl });
+        return;
+      }
+      await navigator.clipboard.writeText(`${shareText} — ${shareUrl}`);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((c) => (c === id ? null : c)), 1800);
+    } catch {
+      // Cancelled or clipboard blocked
+    }
+  };
 
   const toggleShowcaseLike = (id: string) => {
     setShowcaseLikes((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -203,6 +331,22 @@ export function FeedView({
     }));
     setShowcaseDraft('');
     setActiveShowcaseInput(null);
+  };
+
+  const renderAdSlot = (adIndex: number, keySuffix: string) => {
+    if (feedAds.length === 0 || !onAdImpression || !onAdClick) return null;
+    const ad = feedAds[adIndex % feedAds.length];
+    if (!ad) return null;
+    return (
+      <SponsoredAdCard
+        key={`ad_${ad.id}_${keySuffix}`}
+        ad={ad}
+        onImpression={onAdImpression}
+        onClickAd={onAdClick}
+        onOpenPro={() => onOpenPro?.()}
+        onOpenAdsStudio={() => onOpenAdsStudio?.()}
+      />
+    );
   };
 
   const firstName = currentUser.displayName.split(' ')[0] || 'friend';
@@ -242,13 +386,11 @@ export function FeedView({
         <button
           type="button"
           onClick={() =>
-            setLightboxPhoto({
-              url: item.mediaUrl,
-              caption: item.caption,
-              authorName: item.authorName,
+            handlePhotoTap(item.id, item.mediaUrl, item.caption, item.authorName, () => {
+              if (!liked) toggleShowcaseLike(item.id);
             })
           }
-          className="block bg-slate-100 aspect-[4/3] w-full overflow-hidden cursor-pointer"
+          className="relative block bg-slate-100 aspect-[4/3] w-full overflow-hidden cursor-pointer"
         >
           <img
             src={item.mediaUrl}
@@ -256,6 +398,14 @@ export function FeedView({
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover"
           />
+          {heartBurstId === item.id && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute left-1/2 top-1/2 animate-jn-heart-burst text-white drop-shadow-lg"
+            >
+              <Heart className="w-20 h-20 fill-rose-500 text-rose-500" />
+            </span>
+          )}
         </button>
 
         <div className="px-4 py-2 flex items-center justify-between text-xs text-slate-500">
@@ -266,11 +416,11 @@ export function FeedView({
           </div>
         </div>
 
-        <div className="px-2 py-1 grid grid-cols-2 border-t border-slate-100">
+        <div className="px-2 py-1 grid grid-cols-3 border-t border-slate-100 gap-0.5">
           <button
             type="button"
             onClick={() => toggleShowcaseLike(item.id)}
-            className={`min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold transition-colors cursor-pointer ${
+            className={`min-h-[42px] rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
               liked ? 'text-rose-600 bg-rose-50/70' : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
@@ -282,10 +432,27 @@ export function FeedView({
             onClick={() =>
               setActiveShowcaseInput((prev) => (prev === item.id ? null : item.id))
             }
-            className="min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+            className="min-h-[42px] rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
           >
             <MessageCircle className="w-4 h-4" />
             <span>Comment</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleShare(item.id, item.authorName, item.caption)}
+            className="min-h-[42px] rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+          >
+            {copiedId === item.id ? (
+              <>
+                <Check className="w-4 h-4 text-emerald-600" />
+                <span className="text-emerald-700">Copied</span>
+              </>
+            ) : (
+              <>
+                <Share2 className="w-4 h-4" />
+                <span>Share</span>
+              </>
+            )}
           </button>
         </div>
 
@@ -324,6 +491,373 @@ export function FeedView({
     );
   };
 
+  let renderedCardsSinceAd = 0;
+  let adsInserted = 0;
+  const feedElements: React.ReactNode[] = [];
+
+  filteredPosts.forEach((post) => {
+    const isMine = post.authorUid === currentUser.uid;
+    const userReaction = postReactions?.get(post.id) ?? (likedPostIds.has(post.id) ? '❤️' : undefined);
+    const authorProfile =
+      profileMap.get(post.authorUid) || (isMine ? currentUser : undefined);
+    const linkedPage = post.pageId ? pageMap.get(post.pageId) : undefined;
+    const isPagePost = Boolean(post.pageId && (linkedPage || post.pageName));
+    const displayAuthorName = isPagePost
+      ? linkedPage?.name || post.pageName || post.authorName
+      : authorProfile?.displayName || post.authorName;
+    const displayAuthorHandle = isPagePost
+      ? linkedPage?.handle || post.pageHandle || post.authorHandle
+      : authorProfile?.handle || post.authorHandle;
+    const displayAuthorAvatar = isPagePost
+      ? linkedPage
+        ? linkedPage.avatarUrl
+        : post.pageAvatar || post.authorAvatar
+      : authorProfile
+      ? authorProfile.avatarUrl
+      : post.authorAvatar;
+    const isFollowing = followingIds.has(post.authorUid);
+    const hasMediaError = Boolean(mediaErrorIds[post.id]);
+    const retryVersion = retryVersions[post.id] || 0;
+    const isShortTextCard =
+      post.mediaType === 'text' && post.caption.trim().length > 0 && post.caption.trim().length <= 160;
+
+    const handleHeaderClick = () => {
+      if (isPagePost && post.pageId && onOpenPages) {
+        onOpenPages(post.pageId);
+      } else if (authorProfile) {
+        onViewProfile(authorProfile);
+      }
+    };
+
+    feedElements.push(
+      <article
+        key={post.id}
+        className="bg-white rounded-2xl border border-slate-200/85 overflow-hidden shadow-2xs"
+      >
+        <div className="p-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={handleHeaderClick}
+              className="shrink-0 cursor-pointer"
+            >
+              <Avatar src={displayAuthorAvatar} name={displayAuthorName} size="md" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleHeaderClick}
+                  className="text-sm font-bold text-slate-900 hover:underline truncate cursor-pointer text-left"
+                >
+                  {displayAuthorName}
+                </button>
+                {!isPagePost && (
+                  <ProBadge uid={post.authorUid} proUids={proUids} size="xs" />
+                )}
+                {isPagePost && (
+                  <span className="text-[11px] font-semibold text-emerald-700">Page</span>
+                )}
+                {!isPagePost && !isMine && authorProfile && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-400">
+                      ·
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void onToggleFollow(authorProfile)}
+                      className={`text-xs font-bold cursor-pointer ${
+                        isFollowing
+                          ? 'text-slate-500 hover:text-slate-700'
+                          : 'text-emerald-700 hover:underline'
+                      }`}
+                    >
+                      {isFollowing ? 'Following' : 'Follow'}
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 text-xs text-slate-500 truncate">
+                <span>@{displayAuthorHandle}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatRelativeTime(post.createdAt)}</span>
+                <span aria-hidden="true">·</span>
+                <Globe className="w-3 h-3 shrink-0" />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {isMine && onOpenAdsStudio && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenAdsStudio({
+                    sourcePostId: post.id,
+                    headline: (post.caption || `${displayAuthorName} on JN CONNECT`).slice(0, 80),
+                    body: (post.caption || 'Check out my latest post and connect with me on JN CONNECT.').slice(0, 220),
+                    imageUrl: post.mediaType === 'photo' ? post.mediaUrl : '',
+                    targetUrl: `app:profile:${currentUser.uid}`,
+                    ctaLabel: 'Visit Profile',
+                  })
+                }
+                title="Boost this post as a sponsored ad"
+                className="min-h-[36px] px-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <TrendingUp className="w-3.5 h-3.5" />
+                <span>Boost</span>
+              </button>
+            )}
+            {!isMine && authorProfile && (
+              <button
+                type="button"
+                onClick={() => onOpenSendMoney(authorProfile)}
+                aria-label={`Send money to ${displayAuthorName}`}
+                className="min-h-[38px] px-2.5 rounded-xl text-emerald-700 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                title="Send Wallet Payment"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>Pay</span>
+              </button>
+            )}
+            {isMine && (
+              <button
+                type="button"
+                onClick={() => void onDeletePost(post.id)}
+                aria-label="Delete post"
+                className="min-h-[38px] min-w-[38px] rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isShortTextCard ? (
+          <div className={`px-6 py-12 flex items-center justify-center text-center ${getTextCardClass(post.id)}`}>
+            <p className="font-display text-xl sm:text-2xl font-bold leading-snug max-w-md text-balance whitespace-pre-wrap break-words">
+              {post.caption}
+            </p>
+          </div>
+        ) : post.caption ? (
+          <p className="px-4 pb-3 text-sm sm:text-[15px] text-slate-800 leading-relaxed whitespace-pre-wrap break-words">
+            {post.caption}
+          </p>
+        ) : null}
+
+        {post.mediaType === 'photo' && post.mediaUrl && (
+          <div className="bg-slate-100 w-full max-h-[560px] overflow-hidden">
+            {hasMediaError ? (
+              <div className="py-12 px-4 text-center space-y-2">
+                <p className="text-xs text-slate-500">Photo could not be displayed.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMediaErrorIds((prev) => ({ ...prev, [post.id]: false }));
+                    setRetryVersions((prev) => ({
+                      ...prev,
+                      [post.id]: (prev[post.id] || 0) + 1,
+                    }));
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Retry loading photo
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  handlePhotoTap(
+                    post.id,
+                    post.mediaUrl,
+                    post.caption,
+                    displayAuthorName,
+                    () => {
+                      if (!userReaction) {
+                        void (onToggleReaction
+                          ? onToggleReaction(post.id, '❤️')
+                          : onToggleLike(post.id));
+                      }
+                    }
+                  )
+                }
+                className="relative block w-full bg-slate-100 cursor-pointer"
+              >
+                <img
+                  key={`${post.id}_img_${retryVersion}`}
+                  src={post.mediaUrl}
+                  alt={post.caption || `Photo by ${displayAuthorName}`}
+                  referrerPolicy="no-referrer"
+                  onError={() =>
+                    setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
+                  }
+                  className="w-full max-h-[560px] object-contain mx-auto"
+                />
+                {heartBurstId === post.id && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-1/2 top-1/2 animate-jn-heart-burst text-white drop-shadow-lg"
+                  >
+                    <Heart className="w-20 h-20 fill-rose-500 text-rose-500" />
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+        )}
+
+        {post.mediaType === 'photo' && post.musicUrl && (
+          <div className="pt-2.5">
+            <MusicAudioBar
+              musicTitle={post.musicTitle}
+              musicArtist={post.musicArtist}
+              musicUrl={post.musicUrl}
+            />
+          </div>
+        )}
+
+        {post.mediaType === 'video' && post.mediaUrl && (
+          <div ref={registerContainer(post.id)} className="w-full overflow-hidden">
+            <MediaVideo
+              postId={post.id}
+              src={post.mediaUrl}
+              videoRefCallback={registerVideo(post.id)}
+              muted={activeVideoId === post.id ? videoMuted : true}
+              controls
+              variant="feed"
+              isMine={isMine}
+              onToggleMute={toggleMute}
+              onPlay={() => handleVideoPlay(post.id)}
+              onPause={() => handleVideoPause(post.id)}
+              onVolumeChange={() => handleVideoVolumeChange(post.id)}
+              onDeletePost={isMine ? () => onDeletePost(post.id) : undefined}
+            />
+          </div>
+        )}
+
+        {/* FB-Style Counts Row */}
+        <div className="px-4 py-2 flex items-center justify-between text-xs text-slate-500">
+          <ReactionSummary
+            likesCount={post.likesCount}
+            reactionCounts={post.reactionCounts}
+            userReaction={userReaction}
+          />
+          <button
+            type="button"
+            onClick={() => onOpenComments(post.id, displayAuthorName)}
+            className="font-mono-num hover:underline cursor-pointer"
+          >
+            {post.commentsCount} comments
+          </button>
+        </div>
+
+        {/* FB-Style Action Bar */}
+        <div className="px-2 py-1 flex items-center border-t border-slate-100 gap-0.5">
+          <div className="flex-1 min-w-0">
+            <ReactionControl
+              userReaction={userReaction}
+              likesCount={post.likesCount}
+              onReact={(emoji) =>
+                onToggleReaction ? onToggleReaction(post.id, emoji) : onToggleLike(post.id)
+              }
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onOpenComments(post.id, displayAuthorName)}
+            className="flex-1 min-w-0 min-h-[42px] rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+          >
+            <MessageCircle className="w-4 h-4 shrink-0" />
+            <span>Comment</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleShare(post.id, displayAuthorName, post.caption)}
+            className="flex-1 min-w-0 min-h-[42px] rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+          >
+            {copiedId === post.id ? (
+              <>
+                <Check className="w-4 h-4 shrink-0 text-emerald-600" />
+                <span className="text-emerald-700">Copied</span>
+              </>
+            ) : (
+              <>
+                <Share2 className="w-4 h-4 shrink-0" />
+                <span>Share</span>
+              </>
+            )}
+          </button>
+
+          {!isMine && authorProfile && (
+            <button
+              type="button"
+              onClick={() => onOpenChat(authorProfile)}
+              aria-label={`Message ${displayAuthorName}`}
+              title={`Message ${displayAuthorName}`}
+              className="min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition-colors cursor-pointer shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          )}
+
+          {onToggleSavePost && (
+            <button
+              type="button"
+              onClick={() => void onToggleSavePost(post.id, post.category)}
+              aria-label={savedPostIds?.has(post.id) ? 'Remove bookmark' : 'Save post'}
+              title={savedPostIds?.has(post.id) ? 'Saved' : 'Save post'}
+              className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                savedPostIds?.has(post.id)
+                  ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+              }`}
+            >
+              <Bookmark
+                className={`w-4 h-4 ${savedPostIds?.has(post.id) ? 'fill-current' : ''}`}
+              />
+            </button>
+          )}
+        </div>
+      </article>
+    );
+
+    renderedCardsSinceAd += 1;
+    if (feedAds.length > 0 && renderedCardsSinceAd >= safeAdFreq) {
+      const adNode = renderAdSlot(adsInserted, `after_${post.id}`);
+      if (adNode) {
+        feedElements.push(adNode);
+        adsInserted += 1;
+      }
+      renderedCardsSinceAd = 0;
+    }
+  });
+
+  if (showShowcase) {
+    SHOWCASE_POSTS.forEach((item, idx) => {
+      feedElements.push(renderShowcaseCard(item));
+      renderedCardsSinceAd += 1;
+      if (feedAds.length > 0 && renderedCardsSinceAd >= safeAdFreq) {
+        const adNode = renderAdSlot(adsInserted, `showcase_${idx}`);
+        if (adNode) {
+          feedElements.push(adNode);
+          adsInserted += 1;
+        }
+        renderedCardsSinceAd = 0;
+      } else if (idx === 0 && adsInserted === 0 && feedAds.length > 0) {
+        const adNode = renderAdSlot(0, `showcase_lead`);
+        if (adNode) {
+          feedElements.push(adNode);
+          adsInserted += 1;
+        }
+        renderedCardsSinceAd = 0;
+      }
+    });
+  }
+
   return (
     <div className="space-y-3.5 pb-24 lg:pb-10">
       {/* Mobile Feed Search Bar */}
@@ -351,7 +885,7 @@ export function FeedView({
         )}
       </div>
 
-      {/* FB-Style "What's on your mind?" Composer Card */}
+      {/* Composer Card */}
       <div className="bg-white rounded-2xl border border-slate-200/85 p-3.5 sm:p-4 shadow-2xs">
         <div className="flex items-center gap-3">
           <button
@@ -406,7 +940,46 @@ export function FeedView({
         </div>
       </div>
 
-      {/* Facebook-Style 24-Hour Stories Strip */}
+      {/* Live Now Strip (when broadcasts are active) */}
+      {liveNowList.length > 0 && !effectiveQuery && (
+        <div className="bg-white rounded-2xl border border-slate-200/85 p-3.5 shadow-2xs">
+          <div className="flex items-center justify-between mb-2.5">
+            <h2 className="font-display text-sm font-bold text-slate-900 flex items-center gap-1.5">
+              <Radio className="w-4 h-4 text-rose-600" />
+              <span>Live Now</span>
+            </h2>
+            <button
+              type="button"
+              onClick={() => onOpenLive?.()}
+              className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
+            >
+              Watch All
+            </button>
+          </div>
+          <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-0.5">
+            {liveNowList.map((stream) => (
+              <button
+                key={stream.id}
+                type="button"
+                onClick={() => onOpenLive?.()}
+                className="flex items-center gap-2.5 pr-3 pl-1.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200/70 shrink-0 text-left cursor-pointer transition-colors"
+              >
+                <Avatar src={stream.hostAvatar} name={stream.hostName} size="sm" />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-900 truncate max-w-[120px]">
+                    {stream.hostName}
+                  </p>
+                  <p className="text-[11px] text-rose-700 font-mono-num">
+                    {stream.viewerCount} watching
+                  </p>
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 24-Hour Stories Strip */}
       {onCreateStory && (
         <StoriesBar
           currentUser={currentUser}
@@ -427,32 +1000,47 @@ export function FeedView({
         {(
           [
             { id: 'all', label: 'For You' },
+            { id: 'trending', label: 'Trending', icon: Flame },
             { id: 'following', label: 'Following' },
             { id: 'photos', label: 'Photos' },
-            { id: 'videos', label: 'Reels & Video' },
-          ] as Array<{ id: FeedFilter; label: string }>
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setFilter(tab.id)}
-            className={`flex-1 min-h-[38px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-              filter === tab.id
-                ? 'bg-emerald-600 text-white shadow-2xs'
-                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
+            { id: 'videos', label: 'Reels' },
+          ] as Array<{ id: FeedFilter; label: string; icon?: typeof Flame }>
+        ).map((tab) => {
+          const Icon = tab.icon;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setFilter(tab.id)}
+              className={`flex-1 min-h-[38px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                filter === tab.id
+                  ? 'bg-emerald-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              {Icon && <Icon className="w-3.5 h-3.5 shrink-0" />}
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
       </div>
 
-      {/* Mobile People You May Know Strip */}
+      {/* Mobile Add Friends Strip */}
       {discoverPeople.length > 0 && !effectiveQuery && (
         <div className="lg:hidden bg-white rounded-2xl border border-slate-200/85 p-3.5 shadow-2xs">
           <div className="flex items-center justify-between mb-2.5">
-            <h2 className="font-display text-sm font-bold text-slate-900">People You May Know</h2>
-            <span className="text-xs text-slate-400 font-mono-num">{discoverPeople.length}</span>
+            <h2 className="font-display text-sm font-bold text-slate-900">Add Friends</h2>
+            {onOpenFriends ? (
+              <button
+                type="button"
+                onClick={onOpenFriends}
+                className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+              >
+                See All ({discoverPeople.length})
+              </button>
+            ) : (
+              <span className="text-xs text-slate-400 font-mono-num">{discoverPeople.length}</span>
+            )}
           </div>
           <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
             {discoverPeople.map((person) => {
@@ -480,11 +1068,11 @@ export function FeedView({
                     onClick={() => void onToggleFollow(person)}
                     className={`mt-2.5 w-full min-h-[36px] rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                       isFollowing
-                        ? 'bg-slate-200 text-slate-800'
-                        : 'bg-emerald-600 text-white'
+                        ? 'bg-slate-200 text-slate-800 hover:bg-rose-100 hover:text-rose-700'
+                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
                     }`}
                   >
-                    {isFollowing ? 'Following' : 'Follow'}
+                    {isFollowing ? 'Unfollow' : 'Follow'}
                   </button>
                 </div>
               );
@@ -493,12 +1081,12 @@ export function FeedView({
         </div>
       )}
 
-      {/* Live Firestore Posts */}
+      {/* Feed Stream */}
       {loading ? (
         <div className="bg-white rounded-2xl border border-slate-200/85 p-8 text-center">
           <p className="text-sm text-slate-500">Loading your feed...</p>
         </div>
-      ) : filteredPosts.length === 0 && !showShowcase ? (
+      ) : feedElements.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200/85 p-8 text-center">
           <p className="font-display text-base font-bold text-slate-900">
             {effectiveQuery ? 'No matching posts found' : 'Nothing here yet'}
@@ -532,266 +1120,53 @@ export function FeedView({
           )}
         </div>
       ) : (
-        filteredPosts.map((post) => {
-          const isMine = post.authorUid === currentUser.uid;
-          const userReaction = postReactions?.get(post.id) ?? (likedPostIds.has(post.id) ? '❤️' : undefined);
-          const authorProfile =
-            profileMap.get(post.authorUid) || (isMine ? currentUser : undefined);
-          const linkedPage = post.pageId ? pageMap.get(post.pageId) : undefined;
-          const isPagePost = Boolean(post.pageId && (linkedPage || post.pageName));
-          const displayAuthorName = isPagePost
-            ? linkedPage?.name || post.pageName || post.authorName
-            : authorProfile?.displayName || post.authorName;
-          const displayAuthorHandle = isPagePost
-            ? linkedPage?.handle || post.pageHandle || post.authorHandle
-            : authorProfile?.handle || post.authorHandle;
-          const displayAuthorAvatar = isPagePost
-            ? linkedPage
-              ? linkedPage.avatarUrl
-              : post.pageAvatar || post.authorAvatar
-            : authorProfile
-            ? authorProfile.avatarUrl
-            : post.authorAvatar;
-          const isFollowing = followingIds.has(post.authorUid);
-          const hasMediaError = Boolean(mediaErrorIds[post.id]);
-          const retryVersion = retryVersions[post.id] || 0;
-
-          const handleHeaderClick = () => {
-            if (isPagePost && post.pageId && onOpenPages) {
-              onOpenPages(post.pageId);
-            } else if (authorProfile) {
-              onViewProfile(authorProfile);
-            }
-          };
-
-          return (
-            <article
-              key={post.id}
-              className="bg-white rounded-2xl border border-slate-200/85 overflow-hidden shadow-2xs"
-            >
-              <div className="p-4 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <button
-                    type="button"
-                    onClick={handleHeaderClick}
-                    className="shrink-0 cursor-pointer"
-                  >
-                    <Avatar src={displayAuthorAvatar} name={displayAuthorName} size="md" />
-                  </button>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={handleHeaderClick}
-                        className="text-sm font-bold text-slate-900 hover:underline truncate cursor-pointer text-left"
-                      >
-                        {displayAuthorName}
-                      </button>
-                      {isPagePost && (
-                        <span className="text-[11px] font-semibold text-emerald-700">Page</span>
-                      )}
-                      {!isPagePost && !isMine && authorProfile && (
-                        <>
-                          <span aria-hidden="true" className="text-slate-400">
-                            ·
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void onToggleFollow(authorProfile)}
-                            className={`text-xs font-bold cursor-pointer ${
-                              isFollowing
-                                ? 'text-slate-500 hover:text-slate-700'
-                                : 'text-emerald-700 hover:underline'
-                            }`}
-                          >
-                            {isFollowing ? 'Following' : 'Follow'}
-                          </button>
-                        </>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 text-xs text-slate-500 truncate">
-                      <span>@{displayAuthorHandle}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{formatRelativeTime(post.createdAt)}</span>
-                      <span aria-hidden="true">·</span>
-                      <Globe className="w-3 h-3 shrink-0" />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1 shrink-0">
-                  {!isMine && authorProfile && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenSendMoney(authorProfile)}
-                      aria-label={`Send money to ${displayAuthorName}`}
-                      className="min-h-[38px] px-2.5 rounded-xl text-emerald-700 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                      title="Send Wallet Payment"
-                    >
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                      <span>Pay</span>
-                    </button>
-                  )}
-                  {isMine && (
-                    <button
-                      type="button"
-                      onClick={() => void onDeletePost(post.id)}
-                      aria-label="Delete post"
-                      className="min-h-[38px] min-w-[38px] rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center cursor-pointer transition-colors"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {post.caption && (
-                <p
-                  className={`px-4 pb-3 whitespace-pre-wrap break-words ${
-                    post.mediaType === 'text' && post.caption.length <= 140
-                      ? 'text-[17px] sm:text-lg text-slate-900 leading-snug'
-                      : 'text-sm sm:text-[15px] text-slate-800 leading-relaxed'
-                  }`}
-                >
-                  {post.caption}
-                </p>
-              )}
-
-              {post.mediaType === 'photo' && post.mediaUrl && (
-                <div className="bg-slate-100 w-full max-h-[560px] overflow-hidden">
-                  {hasMediaError ? (
-                    <div className="py-12 px-4 text-center space-y-2">
-                      <p className="text-xs text-slate-500">Photo could not be displayed.</p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMediaErrorIds((prev) => ({ ...prev, [post.id]: false }));
-                          setRetryVersions((prev) => ({
-                            ...prev,
-                            [post.id]: (prev[post.id] || 0) + 1,
-                          }));
-                        }}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        Retry loading photo
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setLightboxPhoto({
-                          url: post.mediaUrl,
-                          caption: post.caption,
-                          authorName: displayAuthorName,
-                        })
-                      }
-                      className="block w-full bg-slate-100 cursor-pointer"
-                    >
-                      <img
-                        key={`${post.id}_img_${retryVersion}`}
-                        src={post.mediaUrl}
-                        alt={post.caption || `Photo by ${displayAuthorName}`}
-                        referrerPolicy="no-referrer"
-                        onError={() =>
-                          setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
-                        }
-                        className="w-full max-h-[560px] object-contain mx-auto"
-                      />
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {post.mediaType === 'photo' && post.musicUrl && (
-                <div className="pt-2.5">
-                  <MusicAudioBar
-                    musicTitle={post.musicTitle}
-                    musicArtist={post.musicArtist}
-                    musicUrl={post.musicUrl}
-                  />
-                </div>
-              )}
-
-              {post.mediaType === 'video' && post.mediaUrl && (
-                <div ref={registerContainer(post.id)} className="w-full overflow-hidden">
-                  <MediaVideo
-                    postId={post.id}
-                    src={post.mediaUrl}
-                    videoRefCallback={registerVideo(post.id)}
-                    muted={activeVideoId === post.id ? videoMuted : true}
-                    controls
-                    variant="feed"
-                    isMine={isMine}
-                    onToggleMute={toggleMute}
-                    onPlay={() => handleVideoPlay(post.id)}
-                    onPause={() => handleVideoPause(post.id)}
-                    onVolumeChange={() => handleVideoVolumeChange(post.id)}
-                    onDeletePost={isMine ? () => onDeletePost(post.id) : undefined}
-                  />
-                </div>
-              )}
-
-              {/* FB-Style Counts Row */}
-              <div className="px-4 py-2 flex items-center justify-between text-xs text-slate-500">
-                <ReactionSummary
-                  likesCount={post.likesCount}
-                  reactionCounts={post.reactionCounts}
-                  userReaction={userReaction}
-                />
-                <button
-                  type="button"
-                  onClick={() => onOpenComments(post.id, displayAuthorName)}
-                  className="font-mono-num hover:underline cursor-pointer"
-                >
-                  {post.commentsCount} comments
-                </button>
-              </div>
-
-              {/* FB-Style Action Bar */}
-              <div
-                className={`px-2 py-1 grid border-t border-slate-100 ${
-                  !isMine && authorProfile ? 'grid-cols-3' : 'grid-cols-2'
-                }`}
-              >
-                <ReactionControl
-                  userReaction={userReaction}
-                  likesCount={post.likesCount}
-                  onReact={(emoji) =>
-                    onToggleReaction ? onToggleReaction(post.id, emoji) : onToggleLike(post.id)
-                  }
-                />
-
-                <button
-                  type="button"
-                  onClick={() => onOpenComments(post.id, displayAuthorName)}
-                  className="min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
-                >
-                  <MessageCircle className="w-4 h-4" />
-                  <span>Comment</span>
-                </button>
-
-                {!isMine && authorProfile && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenChat(authorProfile)}
-                    className="min-h-[42px] rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>Message</span>
-                  </button>
-                )}
-              </div>
-            </article>
-          );
-        })
+        feedElements
       )}
 
-      {/* Curated Community Showcase */}
-      {showShowcase && SHOWCASE_POSTS.map(renderShowcaseCard)}
+      {/* Optional Google AdSense Slot (only renders when owner adds real Publisher & Slot IDs) */}
+      {!isPro && adsenseClientId && adsenseSlotId && (
+        <AdSenseBannerSlot clientId={adsenseClientId} slotId={adsenseSlotId} />
+      )}
 
-      {/* Facebook-style Full-Screen Photo Lightbox */}
+      {/* Clean Monetization Footer CTA inside Feed */}
+      {(onOpenAdsStudio || (onOpenPro && !isPro)) && !effectiveQuery && (
+        <div className="bg-white rounded-2xl border border-slate-200/85 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              {isPro ? 'Promote your post or business' : 'Grow your reach or browse ad-free'}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {isPro
+                ? 'Launch sponsored ads in the feed starting from ₦1,500.'
+                : 'Advertise from ₦1,500 or upgrade to JN Pro to remove sponsored posts.'}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenAdsStudio && (
+              <button
+                type="button"
+                onClick={() => onOpenAdsStudio()}
+                className="min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Megaphone className="w-3.5 h-3.5" />
+                <span>Advertise</span>
+              </button>
+            )}
+            {onOpenPro && !isPro && (
+              <button
+                type="button"
+                onClick={onOpenPro}
+                className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Crown className="w-3.5 h-3.5 text-amber-400" />
+                <span>Go Pro</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Photo Lightbox */}
       {lightboxPhoto && (
         <div
           className="fixed inset-0 z-50 bg-black/92 backdrop-blur-xs flex flex-col justify-between p-4 pb-safe"

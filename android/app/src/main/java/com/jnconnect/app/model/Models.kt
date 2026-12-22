@@ -5,6 +5,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 
 enum class AppTab(val label: String) {
     FEED("Feed"),
+    FRIENDS("Add Friends"),
     PAGES("Pages"),
     LIVE("Live"),
     REELS("Reels"),
@@ -760,3 +761,171 @@ data class ActiveCallSession(
     val conversationId: String,
     val acceptedInitially: Boolean = false
 )
+
+data class LiveGiftItem(
+    val id: String,
+    val name: String,
+    val emoji: String,
+    val coins: Int,
+    val priceNgn: Double,
+    val tier: String = "classic",
+    val accent: String = "emerald"
+)
+
+data class CoinRechargePack(
+    val id: String,
+    val coins: Int,
+    val bonusCoins: Int = 0,
+    val totalCoins: Int,
+    val priceNgn: Double,
+    val badge: String = ""
+)
+
+data class LiveGiftCatalog(
+    val coinValueNgn: Int = 10,
+    val creatorSharePercent: Int = 80,
+    val paymentMode: String = "unconfigured",
+    val gifts: List<LiveGiftItem> = emptyList(),
+    val packs: List<CoinRechargePack> = emptyList()
+)
+
+data class LiveCoinWallet(
+    val uid: String = "",
+    val coins: Int = 0,
+    val earnedCoins: Int = 0,
+    val earnedNgn: Double = 0.0,
+    val totalSentCoins: Int = 0,
+    val totalRechargedCoins: Int = 0,
+    val totalRechargedNgn: Double = 0.0,
+    val updatedAtMs: Long = 0L
+)
+
+data class LiveCoinRechargeRecord(
+    val id: String,
+    val uid: String,
+    val packId: String,
+    val coins: Int,
+    val amountNgn: Double,
+    val reference: String,
+    val createdAtMs: Long = 0L
+)
+
+data class LiveGiftPayoutRecord(
+    val id: String = "",
+    val uid: String = "",
+    val kind: String = "bank_transfer",
+    val amountNgn: Double = 0.0,
+    val coinsDebited: Int = 0,
+    val coinsCredited: Int = 0,
+    val bankCode: String = "",
+    val bankName: String = "",
+    val accountNumber: String = "",
+    val accountName: String = "",
+    val reference: String = "",
+    val status: String = "pending",
+    val error: String = "",
+    val createdAtMs: Long = 0L
+)
+
+data class LiveCoinBalanceResult(
+    val wallet: LiveCoinWallet = LiveCoinWallet(),
+    val recharges: List<LiveCoinRechargeRecord> = emptyList(),
+    val payouts: List<LiveGiftPayoutRecord> = emptyList(),
+    val minBankPayoutNgn: Int = 500,
+    val paymentMode: String = "unconfigured"
+)
+
+data class GiftConvertResult(
+    val ok: Boolean,
+    val convertedNgn: Double = 0.0,
+    val creditedCoins: Int = 0,
+    val wallet: LiveCoinWallet? = null,
+    val payout: LiveGiftPayoutRecord? = null,
+    val error: String? = null
+)
+
+data class GiftWithdrawResult(
+    val ok: Boolean,
+    val wallet: LiveCoinWallet? = null,
+    val payout: LiveGiftPayoutRecord? = null,
+    val error: String? = null
+)
+
+data class LiveLeaderboardEntry(
+    val uid: String = "",
+    val name: String = "",
+    val handle: String = "",
+    val avatar: String = "",
+    val coins: Int = 0,
+    val amountNgn: Double = 0.0,
+    val giftsCount: Int = 0
+)
+
+data class LiveGiftLeaderboard(
+    val range: String = "week",
+    val topCreators: List<LiveLeaderboardEntry> = emptyList(),
+    val topGifters: List<LiveLeaderboardEntry> = emptyList()
+)
+
+data class CoinRechargeInitResult(
+    val reference: String,
+    val authorizationUrl: String,
+    val coins: Int,
+    val amountNgn: Double
+)
+
+data class CoinRechargeVerifyResult(
+    val ok: Boolean,
+    val alreadyCredited: Boolean = false,
+    val creditedCoins: Int = 0,
+    val amountNgn: Double = 0.0,
+    val wallet: LiveCoinWallet = LiveCoinWallet(),
+    val error: String? = null
+)
+
+data class SentLiveGiftEvent(
+    val id: String,
+    val streamId: String,
+    val hostUid: String,
+    val hostName: String,
+    val senderUid: String,
+    val senderName: String,
+    val senderHandle: String,
+    val senderAvatar: String,
+    val giftId: String,
+    val giftName: String,
+    val giftEmoji: String,
+    val giftTier: String = "classic",
+    val quantity: Int = 1,
+    val coinsTotal: Int = 0,
+    val grossNgn: Double = 0.0,
+    val creatorNgn: Double = 0.0,
+    val platformFeeNgn: Double = 0.0,
+    val createdAtMs: Long = 0L
+)
+
+data class LiveTopGifter(
+    val uid: String,
+    val name: String,
+    val handle: String,
+    val avatar: String,
+    val coins: Int,
+    val giftsCount: Int
+)
+
+data class LiveStreamGiftSummary(
+    val totalCoins: Int = 0,
+    val totalNgn: Double = 0.0,
+    val giftsCount: Int = 0,
+    val topGifters: List<LiveTopGifter> = emptyList()
+)
+
+data class SendLiveGiftResult(
+    val ok: Boolean,
+    val insufficientCoins: Boolean = false,
+    val gift: SentLiveGiftEvent? = null,
+    val wallet: LiveCoinWallet? = null,
+    val summary: LiveStreamGiftSummary? = null,
+    val error: String? = null
+)
+

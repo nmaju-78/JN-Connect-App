@@ -72,6 +72,7 @@ data class JnUiState(
     val selectedPageId: String? = null,
     val selectedChatTarget: PublicProfile? = null,
     val pendingPaystackRef: String? = null,
+    val pendingCoinRef: String? = null,
     val globalSoundOn: Boolean = false,
     val authError: String? = null,
     val authInfo: String? = null,
@@ -412,13 +413,20 @@ class JnViewModel(
     }
 
     fun handlePaystackDeepLink(reference: String?) {
-        if (!reference.isNullOrBlank()) {
+        if (reference.isNullOrBlank()) return
+        if (reference.startsWith("JNC_", ignoreCase = true)) {
+            _state.update { it.copy(pendingCoinRef = reference, activeTab = AppTab.LIVE) }
+        } else {
             _state.update { it.copy(pendingPaystackRef = reference, activeTab = AppTab.WALLET) }
         }
     }
 
     fun clearPendingPaystackRef() {
         _state.update { it.copy(pendingPaystackRef = null) }
+    }
+
+    fun clearPendingCoinRef() {
+        _state.update { it.copy(pendingCoinRef = null) }
     }
 
     fun setAuthError(msg: String?) {
@@ -781,9 +789,14 @@ class JnViewModel(
         repository.likeLiveStream(streamId)
     }
 
-    suspend fun sendLiveComment(streamId: String, text: String) {
+    suspend fun sendLiveComment(
+        streamId: String,
+        text: String,
+        kind: String = "chat",
+        tipAmount: Double = 0.0
+    ) {
         val me = _state.value.profile ?: return
-        repository.sendLiveComment(streamId, me, text)
+        repository.sendLiveComment(streamId, me, text, kind, tipAmount)
     }
 
     suspend fun createStory(

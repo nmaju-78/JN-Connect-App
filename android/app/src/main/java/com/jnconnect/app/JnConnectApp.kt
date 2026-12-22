@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Videocam
@@ -61,6 +62,7 @@ import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.ui.components.CallOverlayDialog
 import com.jnconnect.app.ui.components.UserAvatar
 import com.jnconnect.app.util.Validation
+import com.jnconnect.app.ui.screens.AddFriendsScreen
 import com.jnconnect.app.ui.screens.AuthPortalScreen
 import com.jnconnect.app.ui.screens.CommentsBottomSheet
 import com.jnconnect.app.ui.screens.JnOpeningLogoScreen
@@ -96,6 +98,7 @@ fun JnConnectRoot(
     onSendPhoneOtp: (e164Phone: String, isResend: Boolean) -> Unit
 ) {
     val state by viewModel.state.collectAsState()
+    val onlineUids by viewModel.chatSocket.onlineUids.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -262,6 +265,14 @@ fun JnConnectRoot(
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { viewModel.selectTab(AppTab.FRIENDS) }) {
+                            Icon(
+                                imageVector = Icons.Default.PersonAdd,
+                                contentDescription = "Add Friends",
+                                tint = if (state.activeTab == AppTab.FRIENDS) Emerald600 else Slate500
+                            )
+                        }
+
                         IconButton(onClick = { viewModel.openPages(null) }) {
                             Icon(
                                 imageVector = Icons.Default.Flag,
@@ -342,10 +353,30 @@ fun JnConnectRoot(
                     },
                     onOpenLive = { viewModel.selectTab(AppTab.LIVE) },
                     onOpenPages = { pageId -> viewModel.openPages(pageId) },
+                    onOpenFriends = { viewModel.selectTab(AppTab.FRIENDS) },
                     onToggleLike = { post -> scope.launch { viewModel.toggleLike(post) } },
                     onToggleReaction = { post, emoji -> scope.launch { viewModel.toggleReaction(post, emoji) } },
                     onOpenComments = { post -> commentsPost = post },
                     onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } },
+                    onToggleFollow = { target -> scope.launch { viewModel.toggleFollow(target) } },
+                    onOpenChat = { target -> viewModel.openChatWith(target) },
+                    onOpenSendMoney = { target ->
+                        walletInitialMode = WalletMode.TRANSFER
+                        walletInitialRecipient = target
+                        viewModel.selectTab(AppTab.WALLET)
+                    },
+                    onViewProfile = { target ->
+                        openCreatePageInProfile = false
+                        viewModel.openProfile(target)
+                    }
+                )
+
+                AppTab.FRIENDS -> AddFriendsScreen(
+                    currentUser = profile,
+                    profiles = state.profiles,
+                    followingIds = state.followingIds,
+                    blockedUids = blockedUids,
+                    onlineUids = onlineUids,
                     onToggleFollow = { target -> scope.launch { viewModel.toggleFollow(target) } },
                     onOpenChat = { target -> viewModel.openChatWith(target) },
                     onOpenSendMoney = { target ->
@@ -407,18 +438,21 @@ fun JnConnectRoot(
                     onJoinViewer = { id -> viewModel.joinLiveViewer(id) },
                     onLeaveViewer = { id -> viewModel.leaveLiveViewer(id) },
                     onLikeLive = { id -> viewModel.likeLiveStream(id) },
-                    onSendLiveComment = { id, text -> viewModel.sendLiveComment(id, text) },
+                    onSendLiveComment = { id, text, kind, tipAmount -> viewModel.sendLiveComment(id, text, kind, tipAmount) },
                     onToggleFollow = { target -> scope.launch { viewModel.toggleFollow(target) } },
                     onOpenSendMoney = { target ->
                         walletInitialMode = WalletMode.TRANSFER
                         walletInitialRecipient = target
                         viewModel.selectTab(AppTab.WALLET)
                     },
+                    onOpenWallet = { viewModel.selectTab(AppTab.WALLET) },
                     onViewProfile = { target -> viewModel.openProfile(target) },
                     onOpenComposeVideo = {
                         composeDefaultType = "video"
                         composeOpen = true
-                    }
+                    },
+                    pendingCoinRef = state.pendingCoinRef,
+                    onClearPendingCoinRef = { viewModel.clearPendingCoinRef() }
                 )
 
                 AppTab.REELS -> Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {

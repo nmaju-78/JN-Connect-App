@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Crown,
   ExternalLink,
   Eye,
   EyeOff,
@@ -18,6 +19,7 @@ import {
   QrCode,
   Receipt,
   RefreshCw,
+  ScanLine,
   Search,
   ShieldCheck,
   Smartphone,
@@ -48,6 +50,7 @@ import type {
   WalletProcessInput,
   WalletReceiptResult,
 } from '../hooks/useSocialData';
+import { auth } from '../firebase';
 import {
   deriveAccountNumber,
   formatCurrency,
@@ -63,6 +66,7 @@ import type {
   WalletTransaction,
 } from '../types';
 import { Avatar } from './Avatar';
+import { QrPaymentModal, type ParsedQrPayPayload } from './QrPaymentModal';
 
 interface PaystackPopupInstance {
   resumeTransaction: (
@@ -149,6 +153,9 @@ interface WalletViewProps {
   onCheckBankReceiveDeposits: () => Promise<BankTransferCheckRef[]>;
   onExecuteTransaction: (input: WalletProcessInput) => Promise<WalletReceiptResult>;
   onVerifyBiometric?: () => Promise<string>;
+  isPro?: boolean;
+  dailyBankTransferLimit?: number;
+  onOpenPro?: () => void;
 }
 
 function makeIdempotencyKey(): string {
@@ -193,8 +200,21 @@ export function WalletView({
   onCheckBankReceiveDeposits,
   onExecuteTransaction,
   onVerifyBiometric,
+  isPro = false,
+  dailyBankTransferLimit,
+  onOpenPro,
 }: WalletViewProps) {
   const [walletUnlocked, setWalletUnlocked] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [qrModalMode, setQrModalMode] = useState<'show' | 'scan'>('show');
+  const [bankModeInfo, setBankModeInfo] = useState<{
+    mode: 'live' | 'test' | 'unconfigured';
+    dailyLimitNgn: number;
+    dailyUsedNgn: number;
+    isPro: boolean;
+    isOwner: boolean;
+  } | null>(null);
+  const [checkingTransferRef, setCheckingTransferRef] = useState<string | null>(null);
   const [gatePin, setGatePin] = useState('');
   const [gateConfirmPin, setGateConfirmPin] = useState('');
   const [gateLoginPassword, setGateLoginPassword] = useState('');
@@ -304,6 +324,31 @@ export function WalletView({
       active = false;
     };
   }, [onGetNigerianBanks]);
+
+  // Load live bank transfer mode & daily limit once unlocked
+  useEffect(() => {
+    if (!walletUnlocked) return;
+    let active = true;
+    const loadBankMode = async () => {
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (!token) return;
+        const res = await fetch('/api/wallet/bank/mode', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok && active) {
+          const data = await res.json();
+          setBankModeInfo(data);
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+    void loadBankMode();
+    return () => {
+      active = false;
+    };
+  }, [walletUnlocked, completedReceipt]);
 
   // Load Dedicated Virtual Account details whenever Receive modal opens
   useEffect(() => {
@@ -499,6 +544,57 @@ export function WalletView({
       setActionError(err instanceof Error ? err.message : 'Unable to verify Nigerian bank account.');
     } finally {
       setResolvingBankAccount(false);
+    }
+  };
+
+  const handleCheckBankTransferStatus = async (reference: string) => {
+    const cleanRef = reference.trim();
+    if (!cleanRef) return;
+    setCheckingTransferRef(cleanRef);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Sign in required.');
+      const res = await fetch(`/api/wallet/transfer/status/${encodeURIComponent(cleanRef)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not verify transfer status.');
+      setBannerStatus({
+        tone: data.status === 'success' ? 'success' : data.status === 'failed' || data.status === 'reversed' ? 'error' : 'warning',
+        text: `Bank transfer ${cleanRef}: ${String(data.status || 'pending').toUpperCase()}${data.message ? ` — ${data.message}` : ''}`,
+      });
+    } catch (err) {
+      setBannerStatus({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Unable to check bank transfer status.',
+      });
+    } finally {
+      setCheckingTransferRef(null);
+    }
+  };
+
+  const handleQrScanResult = (payload: ParsedQrPayPayload) => {
+    setQrModalOpen(false);
+    const byUid = payload.uid ? profiles.find((p) => p.uid === payload.uid) : undefined;
+    const byHandle = payload.handle
+      ? profiles.find((p) => p.handle.toLowerCase() === payload.handle!.toLowerCase())
+      : undefined;
+    const matched = byUid || byHandle || null;
+    if (matched && matched.uid === currentUser.uid) {
+      setBannerStatus({ tone: 'warning', text: 'That is your own JN CONNECT QR payment card.' });
+      return;
+    }
+    openModal('transfer', matched);
+    if (!matched) {
+      const query = payload.handle ? `@${payload.handle}` : payload.accountNumber || '';
+      setRecipientQuery(query);
+      if (query) {
+        void onLookupRecipient(query)
+          .then((found) => {
+            if (found) setConfirmedRecipient(found);
+          })
+          .catch(() => undefined);
+      }
     }
   };
 
@@ -1335,8 +1431,8 @@ export function WalletView({
         </div>
       </div>
 
-      {/* Primary Money Actions (Add via Paystack, Send, Receive, To Any Bank) */}
-      <div className="bg-white rounded-3xl border border-slate-200/85 p-3 sm:p-4 shadow-xs">
+      {/* Primary Money Actions (Add via Paystack, Send, Receive, To Any Bank, QR Card, Scan QR) */}
+      <div className="bg-white rounded-3xl border border-slate-200/85 p-3 sm:p-4 shadow-xs space-y-3">
         <div className="grid grid-cols-4 gap-2">
           <WalletGridButton
             icon={Plus}
@@ -1363,6 +1459,83 @@ export function WalletView({
             onClick={() => openModal('withdrawal')}
           />
         </div>
+
+        {/* QR Payment Card & Live Bank Transfer Status Strip */}
+        <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => {
+              setQrModalMode('show');
+              setQrModalOpen(true);
+            }}
+            className="min-h-[42px] px-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <QrCode className="w-4 h-4 text-emerald-400" />
+            <span>My QR Card</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setQrModalMode('scan');
+              setQrModalOpen(true);
+            }}
+            className="min-h-[42px] px-3 rounded-2xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <ScanLine className="w-4 h-4" />
+            <span>Scan to Pay</span>
+          </button>
+        </div>
+
+        {(() => {
+          const mode = bankModeInfo?.mode || providerStatus?.paystackMode || 'unconfigured';
+          const limitNgn = bankModeInfo?.dailyLimitNgn || dailyBankTransferLimit || (isPro ? 1_000_000 : 100_000);
+          const usedNgn = bankModeInfo?.dailyUsedNgn || 0;
+          const pct = Math.min(100, Math.round((usedNgn / Math.max(1, limitNgn)) * 100));
+          return (
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-slate-700 flex items-center gap-1.5">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      mode === 'live'
+                        ? 'bg-emerald-500'
+                        : mode === 'test'
+                        ? 'bg-amber-500'
+                        : 'bg-slate-400'
+                    }`}
+                  />
+                  <span>
+                    {mode === 'live'
+                      ? 'Live Bank Transfers Active'
+                      : mode === 'test'
+                      ? 'Bank Transfer Test Mode'
+                      : 'Bank Transfers Not Configured'}
+                  </span>
+                </span>
+                {!isPro && onOpenPro && (
+                  <button
+                    type="button"
+                    onClick={onOpenPro}
+                    className="font-bold text-amber-700 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <Crown className="w-3 h-3" />
+                    <span>Upgrade Limit</span>
+                  </button>
+                )}
+              </div>
+              <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-600 rounded-full transition-all"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono-num">
+                <span>Used today: {formatCurrency(usedNgn)}</span>
+                <span>Limit: {formatCurrency(limitNgn)}/day</span>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Nigerian Bills & Utilities Grid */}
@@ -1561,6 +1734,24 @@ export function WalletView({
                           <RefreshCw className="w-3.5 h-3.5" />
                         )}
                         <span>Verify Paystack Status</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {tx.type === 'withdrawal' && txStatus === 'pending' && tx.reference && (
+                    <div className="mt-2 pl-13 flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingTransferRef === tx.reference}
+                        onClick={() => void handleCheckBankTransferStatus(tx.reference || '')}
+                        className="min-h-[34px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        {checkingTransferRef === tx.reference ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>Check Bank Transfer Status</span>
                       </button>
                     </div>
                   )}
@@ -2559,6 +2750,17 @@ export function WalletView({
           }}
         />
       )}
+
+      {/* QR Code Payment Card & Scanner */}
+      <QrPaymentModal
+        open={qrModalOpen}
+        initialMode={qrModalMode}
+        profile={currentUser}
+        isPro={isPro}
+        onClose={() => setQrModalOpen(false)}
+        onScanResult={handleQrScanResult}
+        onOpenPro={onOpenPro}
+      />
     </div>
   );
 }

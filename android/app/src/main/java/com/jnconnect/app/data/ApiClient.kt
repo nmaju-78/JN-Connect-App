@@ -16,11 +16,29 @@ import com.jnconnect.app.model.BankResolveResult
 import com.jnconnect.app.model.BankTransferCheckRef
 import com.jnconnect.app.model.BiometricEnrollPayload
 import com.jnconnect.app.model.ChatMediaItem
+import com.jnconnect.app.model.CoinRechargeInitResult
+import com.jnconnect.app.model.CoinRechargePack
+import com.jnconnect.app.model.CoinRechargeVerifyResult
+import com.jnconnect.app.model.GiftConvertResult
+import com.jnconnect.app.model.GiftWithdrawResult
+import com.jnconnect.app.model.LiveCoinBalanceResult
+import com.jnconnect.app.model.LiveCoinRechargeRecord
+import com.jnconnect.app.model.LiveCoinWallet
 import com.jnconnect.app.model.LiveEligibilityResponse
+import com.jnconnect.app.model.LiveGiftCatalog
+import com.jnconnect.app.model.LiveGiftItem
+import com.jnconnect.app.model.LiveGiftLeaderboard
+import com.jnconnect.app.model.LiveGiftPayoutRecord
+import com.jnconnect.app.model.LiveLeaderboardEntry
+import com.jnconnect.app.model.LiveStreamGiftSummary
+import com.jnconnect.app.model.LiveTopGifter
 import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
 import com.jnconnect.app.model.ProviderStatus
+import com.jnconnect.app.model.PublicProfile
+import com.jnconnect.app.model.SendLiveGiftResult
+import com.jnconnect.app.model.SentLiveGiftEvent
 import com.jnconnect.app.util.Validation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1241,5 +1259,441 @@ class ApiClient(
             throw IllegalStateException("Selected image is too large even after compression.")
         }
         resultDataUrl
+    }
+
+    private fun parseCoinWalletJson(obj: JSONObject?): LiveCoinWallet {
+        if (obj == null) return LiveCoinWallet()
+        return LiveCoinWallet(
+            uid = obj.optString("uid", ""),
+            coins = obj.optInt("coins", 0).coerceAtLeast(0),
+            earnedCoins = obj.optInt("earnedCoins", 0).coerceAtLeast(0),
+            earnedNgn = obj.optDouble("earnedNgn", 0.0).coerceAtLeast(0.0),
+            totalSentCoins = obj.optInt("totalSentCoins", 0).coerceAtLeast(0),
+            totalRechargedCoins = obj.optInt("totalRechargedCoins", 0).coerceAtLeast(0),
+            totalRechargedNgn = obj.optDouble("totalRechargedNgn", 0.0).coerceAtLeast(0.0),
+            updatedAtMs = obj.optLong("updatedAtMs", 0L)
+        )
+    }
+
+    private fun parseGiftEventJson(obj: JSONObject?): SentLiveGiftEvent? {
+        if (obj == null) return null
+        val emoji = obj.optString("giftEmoji", "")
+        if (emoji.isBlank()) return null
+        return SentLiveGiftEvent(
+            id = obj.optString("id", ""),
+            streamId = obj.optString("streamId", ""),
+            hostUid = obj.optString("hostUid", ""),
+            hostName = obj.optString("hostName", ""),
+            senderUid = obj.optString("senderUid", ""),
+            senderName = obj.optString("senderName", ""),
+            senderHandle = obj.optString("senderHandle", ""),
+            senderAvatar = obj.optString("senderAvatar", ""),
+            giftId = obj.optString("giftId", ""),
+            giftName = obj.optString("giftName", ""),
+            giftEmoji = emoji,
+            giftTier = obj.optString("giftTier", "classic"),
+            quantity = obj.optInt("quantity", 1).coerceAtLeast(1),
+            coinsTotal = obj.optInt("coinsTotal", 0),
+            grossNgn = obj.optDouble("grossNgn", 0.0),
+            creatorNgn = obj.optDouble("creatorNgn", 0.0),
+            platformFeeNgn = obj.optDouble("platformFeeNgn", 0.0),
+            createdAtMs = obj.optLong("createdAtMs", 0L)
+        )
+    }
+
+    private fun parseStreamGiftSummaryJson(obj: JSONObject): LiveStreamGiftSummary {
+        val topList = mutableListOf<LiveTopGifter>()
+        val topArr = obj.optJSONArray("topGifters")
+        if (topArr != null) {
+            for (i in 0 until topArr.length()) {
+                val item = topArr.optJSONObject(i) ?: continue
+                topList.add(
+                    LiveTopGifter(
+                        uid = item.optString("uid", ""),
+                        name = item.optString("name", "Supporter"),
+                        handle = item.optString("handle", "viewer"),
+                        avatar = item.optString("avatar", ""),
+                        coins = item.optInt("coins", 0),
+                        giftsCount = item.optInt("giftsCount", 0)
+                    )
+                )
+            }
+        }
+        return LiveStreamGiftSummary(
+            totalCoins = obj.optInt("totalCoins", 0),
+            totalNgn = obj.optDouble("totalNgn", 0.0),
+            giftsCount = obj.optInt("giftsCount", 0),
+            topGifters = topList
+        )
+    }
+
+    suspend fun getLiveGiftCatalog(): LiveGiftCatalog = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/gifts/catalog")
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            val gifts = mutableListOf<LiveGiftItem>()
+            val giftsArr = json.optJSONArray("gifts")
+            if (giftsArr != null) {
+                for (i in 0 until giftsArr.length()) {
+                    val g = giftsArr.optJSONObject(i) ?: continue
+                    gifts.add(
+                        LiveGiftItem(
+                            id = g.optString("id"),
+                            name = g.optString("name"),
+                            emoji = g.optString("emoji"),
+                            coins = g.optInt("coins", 5),
+                            priceNgn = g.optDouble("priceNgn", 50.0),
+                            tier = g.optString("tier", "classic"),
+                            accent = g.optString("accent", "emerald")
+                        )
+                    )
+                }
+            }
+            val packs = mutableListOf<CoinRechargePack>()
+            val packsArr = json.optJSONArray("packs")
+            if (packsArr != null) {
+                for (i in 0 until packsArr.length()) {
+                    val p = packsArr.optJSONObject(i) ?: continue
+                    packs.add(
+                        CoinRechargePack(
+                            id = p.optString("id"),
+                            coins = p.optInt("coins", 50),
+                            bonusCoins = p.optInt("bonusCoins", 0),
+                            totalCoins = p.optInt("totalCoins", p.optInt("coins", 50)),
+                            priceNgn = p.optDouble("priceNgn", 500.0),
+                            badge = p.optString("badge", "")
+                        )
+                    )
+                }
+            }
+            LiveGiftCatalog(
+                coinValueNgn = json.optInt("coinValueNgn", 10),
+                creatorSharePercent = json.optInt("creatorSharePercent", 80),
+                paymentMode = json.optString("paymentMode", "unconfigured"),
+                gifts = gifts,
+                packs = packs
+            )
+        }
+    }
+
+    suspend fun getLiveCoinBalance(idToken: String): LiveCoinBalanceResult = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/coins/balance")
+            .header("X-Firebase-Auth", idToken)
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error").ifBlank { "Unable to load live coin balance." })
+            }
+            val recharges = mutableListOf<LiveCoinRechargeRecord>()
+            val recArr = json.optJSONArray("recharges")
+            if (recArr != null) {
+                for (i in 0 until recArr.length()) {
+                    val r = recArr.optJSONObject(i) ?: continue
+                    recharges.add(
+                        LiveCoinRechargeRecord(
+                            id = r.optString("id"),
+                            uid = r.optString("uid"),
+                            packId = r.optString("packId"),
+                            coins = r.optInt("coins", 0),
+                            amountNgn = r.optDouble("amountNgn", 0.0),
+                            reference = r.optString("reference"),
+                            createdAtMs = r.optLong("createdAtMs", 0L)
+                        )
+                    )
+                }
+            }
+            val payouts = mutableListOf<LiveGiftPayoutRecord>()
+            val payArr = json.optJSONArray("payouts")
+            if (payArr != null) {
+                for (i in 0 until payArr.length()) {
+                    val p = payArr.optJSONObject(i) ?: continue
+                    payouts.add(parseGiftPayoutJson(p))
+                }
+            }
+            LiveCoinBalanceResult(
+                wallet = parseCoinWalletJson(json.optJSONObject("wallet")),
+                recharges = recharges,
+                payouts = payouts,
+                minBankPayoutNgn = json.optInt("minBankPayoutNgn", 500).coerceAtLeast(100),
+                paymentMode = json.optString("paymentMode", "unconfigured")
+            )
+        }
+    }
+
+    suspend fun initializeCoinRecharge(
+        idToken: String,
+        packId: String
+    ): CoinRechargeInitResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("packId", packId)
+            put("platform", "android")
+            put("callbackUrl", "jnconnect://paystack-callback")
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/coins/recharge/initialize")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(
+                    json.optString("error").ifBlank { "Could not start Paystack coin recharge." }
+                )
+            }
+            CoinRechargeInitResult(
+                reference = json.getString("reference"),
+                authorizationUrl = json.getString("authorizationUrl"),
+                coins = json.optInt("coins", 0),
+                amountNgn = json.optDouble("amountNgn", 0.0)
+            )
+        }
+    }
+
+    suspend fun verifyCoinRecharge(
+        idToken: String,
+        reference: String
+    ): CoinRechargeVerifyResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("reference", reference.trim())
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/coins/recharge/verify")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                return@use CoinRechargeVerifyResult(
+                    ok = false,
+                    error = json.optString("error").ifBlank { "Unable to verify this coin recharge reference." }
+                )
+            }
+            CoinRechargeVerifyResult(
+                ok = true,
+                alreadyCredited = json.optBoolean("alreadyCredited", false),
+                creditedCoins = json.optInt("creditedCoins", 0),
+                amountNgn = json.optDouble("amountNgn", 0.0),
+                wallet = parseCoinWalletJson(json.optJSONObject("wallet"))
+            )
+        }
+    }
+
+    suspend fun getLiveStreamGiftSummary(streamId: String): LiveStreamGiftSummary = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(streamId, "UTF-8")
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/gifts/stream/$encoded")
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                return@use LiveStreamGiftSummary()
+            }
+            parseStreamGiftSummaryJson(json)
+        }
+    }
+
+    suspend fun sendLiveGift(
+        idToken: String,
+        streamId: String,
+        hostUid: String,
+        hostName: String,
+        giftId: String,
+        quantity: Int,
+        sender: PublicProfile
+    ): SendLiveGiftResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("streamId", streamId)
+            put("hostUid", hostUid)
+            put("hostName", hostName)
+            put("giftId", giftId)
+            put("quantity", quantity.coerceIn(1, 20))
+            put("senderName", sender.displayName)
+            put("senderHandle", sender.handle)
+            put("senderAvatar", sender.avatarUrl)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/gifts/send")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                return@use SendLiveGiftResult(
+                    ok = false,
+                    insufficientCoins = json.optString("code") == "INSUFFICIENT_COINS",
+                    error = json.optString("error").ifBlank { "Could not send gift right now." }
+                )
+            }
+            SendLiveGiftResult(
+                ok = true,
+                gift = parseGiftEventJson(json.optJSONObject("gift")),
+                wallet = parseCoinWalletJson(json.optJSONObject("wallet")),
+                summary = json.optJSONObject("summary")?.let { parseStreamGiftSummaryJson(it) }
+            )
+        }
+    }
+
+    private fun parseGiftPayoutJson(obj: JSONObject): LiveGiftPayoutRecord {
+        return LiveGiftPayoutRecord(
+            id = obj.optString("id", ""),
+            uid = obj.optString("uid", ""),
+            kind = obj.optString("kind", "bank_transfer"),
+            amountNgn = obj.optDouble("amountNgn", 0.0),
+            coinsDebited = obj.optInt("coinsDebited", 0),
+            coinsCredited = obj.optInt("coinsCredited", 0),
+            bankCode = obj.optString("bankCode", ""),
+            bankName = obj.optString("bankName", ""),
+            accountNumber = obj.optString("accountNumber", ""),
+            accountName = obj.optString("accountName", ""),
+            reference = obj.optString("reference", ""),
+            status = obj.optString("status", "pending"),
+            error = obj.optString("error", ""),
+            createdAtMs = obj.optLong("createdAtMs", 0L)
+        )
+    }
+
+    suspend fun getLiveGiftLeaderboard(range: String = "week"): LiveGiftLeaderboard = withContext(Dispatchers.IO) {
+        val safeRange = if (range == "all") "all" else "week"
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/gifts/leaderboard?range=$safeRange")
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                return@use LiveGiftLeaderboard(range = safeRange)
+            }
+            fun parseList(arr: JSONArray?): List<LiveLeaderboardEntry> {
+                val out = mutableListOf<LiveLeaderboardEntry>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        out.add(
+                            LiveLeaderboardEntry(
+                                uid = item.optString("uid", ""),
+                                name = item.optString("name", "Member"),
+                                handle = item.optString("handle", ""),
+                                avatar = item.optString("avatar", ""),
+                                coins = item.optInt("coins", 0),
+                                amountNgn = item.optDouble("amountNgn", 0.0),
+                                giftsCount = item.optInt("giftsCount", 0)
+                            )
+                        )
+                    }
+                }
+                return out
+            }
+            LiveGiftLeaderboard(
+                range = json.optString("range", safeRange),
+                topCreators = parseList(json.optJSONArray("topCreators")),
+                topGifters = parseList(json.optJSONArray("topGifters"))
+            )
+        }
+    }
+
+    suspend fun convertGiftEarningsToCoins(
+        idToken: String,
+        amountNgn: Int
+    ): GiftConvertResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("amountNgn", amountNgn)
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/coins/convert")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                return@use GiftConvertResult(
+                    ok = false,
+                    error = json.optString("error").ifBlank { "Could not convert gift earnings right now." }
+                )
+            }
+            GiftConvertResult(
+                ok = true,
+                convertedNgn = json.optDouble("convertedNgn", 0.0),
+                creditedCoins = json.optInt("creditedCoins", 0),
+                wallet = parseCoinWalletJson(json.optJSONObject("wallet")),
+                payout = json.optJSONObject("payout")?.let { parseGiftPayoutJson(it) }
+            )
+        }
+    }
+
+    suspend fun withdrawGiftEarningsToBank(
+        idToken: String,
+        amountNgn: Int,
+        bankCode: String,
+        bankName: String,
+        accountNumber: String,
+        accountName: String
+    ): GiftWithdrawResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("amountNgn", amountNgn)
+            put("bankCode", bankCode)
+            put("bankName", bankName)
+            put("accountNumber", accountNumber)
+            put("accountName", accountName)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/live/coins/withdraw")
+            .header("X-Firebase-Auth", idToken)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            val parsedWallet = json.optJSONObject("wallet")?.let { parseCoinWalletJson(it) }
+            val parsedPayout = json.optJSONObject("payout")?.let { parseGiftPayoutJson(it) }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                return@use GiftWithdrawResult(
+                    ok = false,
+                    wallet = parsedWallet,
+                    payout = parsedPayout,
+                    error = json.optString("error").ifBlank { "Could not initiate bank withdrawal right now." }
+                )
+            }
+            GiftWithdrawResult(
+                ok = true,
+                wallet = parsedWallet,
+                payout = parsedPayout
+            )
+        }
     }
 }

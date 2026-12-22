@@ -16,6 +16,36 @@ export interface ShowcasePost {
 
 export const SHOWCASE_POSTS: ShowcasePost[] = [
   {
+    id: 'showcase_rooftop_1',
+    authorName: 'Tunde Adeyemi',
+    authorHandle: 'tunde_lagos',
+    authorAvatar: '/src/assets/images/avatar_creator_one_1796325248010.jpg',
+    authorLocation: 'Lagos · Lekki Phase 1',
+    mediaType: 'photo',
+    mediaUrl: '/src/assets/images/feed_rooftop_night_1797938458937.jpg',
+    caption:
+      'Sunset grills, cold drinks, and the whole squad back on the rooftop. Split the bill in one tap right inside our group chat.',
+    category: 'Moment',
+    likesCount: 418,
+    commentsCount: 34,
+    timeLabel: '1h',
+  },
+  {
+    id: 'showcase_fashion_2',
+    authorName: 'Zainab Bello',
+    authorHandle: 'zainab_style',
+    authorAvatar: '/src/assets/images/avatar_creator_one_1796325248010.jpg',
+    authorLocation: 'Abuja · Maitama',
+    mediaType: 'photo',
+    mediaUrl: '/src/assets/images/feed_fashion_lookbook_1797938461764.jpg',
+    caption:
+      'New emerald linen drop is finally out for morning studio runs. DM for sizes or scan my QR card for instant pickup.',
+    category: 'Update',
+    likesCount: 362,
+    commentsCount: 27,
+    timeLabel: '3h',
+  },
+  {
     id: 'showcase_market_1',
     authorName: 'Amara Okafor',
     authorHandle: 'amara_creates',
@@ -28,7 +58,7 @@ export const SHOWCASE_POSTS: ShowcasePost[] = [
     category: 'Moment',
     likesCount: 284,
     commentsCount: 19,
-    timeLabel: '2h',
+    timeLabel: '6h',
   },
   {
     id: 'showcase_studio_2',
@@ -43,7 +73,7 @@ export const SHOWCASE_POSTS: ShowcasePost[] = [
     category: 'Update',
     likesCount: 142,
     commentsCount: 8,
-    timeLabel: '5h',
+    timeLabel: '9h',
   },
 ];
 

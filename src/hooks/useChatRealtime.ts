@@ -21,32 +21,50 @@ export interface ChatCallEvent {
   fromUid?: string;
   targetUid?: string;
   callMode?: ChatCallMode;
+  mode?: ChatCallMode;
   conversationId?: string;
   callerName?: string;
+  fromName?: string;
   callerHandle?: string;
+  fromHandle?: string;
   callerAvatar?: string;
+  fromAvatar?: string;
   reason?: string;
   sdp?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
   audioEnabled?: boolean;
+  micOn?: boolean;
   videoEnabled?: boolean;
+  cameraOn?: boolean;
   data?: string;
   sampleRate?: number;
 }
 
+type OutboundCallPayload = Record<string, unknown> & {
+  type: ChatCallEvent['type'];
+  targetUid: string;
+  callId: string;
+};
+
 export function useChatRealtime(uid: string | null) {
   const [onlineUids, setOnlineUids] = useState<Set<string>>(() => new Set());
+  const [wsConnected, setWsConnected] = useState(false);
   const [typingByConv, setTypingByConv] = useState<Record<string, boolean>>({});
   const [liveReadByConv, setLiveReadByConv] = useState<Record<string, number>>({});
 
   const wsRef = useRef<WebSocket | null>(null);
+  const authedRef = useRef(false);
   const typingTimersRef = useRef<Record<string, number>>({});
   const callListenersRef = useRef<Set<(ev: ChatCallEvent) => void>>(new Set());
+  const pendingSignalsRef = useRef<OutboundCallPayload[]>([]);
 
   useEffect(() => {
     if (!uid) {
       wsRef.current?.close();
       wsRef.current = null;
+      authedRef.current = false;
+      pendingSignalsRef.current = [];
+      setWsConnected(false);
       setOnlineUids(new Set());
       setTypingByConv({});
       setLiveReadByConv({});
@@ -55,6 +73,7 @@ export function useChatRealtime(uid: string | null) {
 
     let cancelled = false;
     let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
 
     const connect = async () => {
       const user = auth.currentUser;
@@ -63,6 +82,9 @@ export function useChatRealtime(uid: string | null) {
       try {
         idToken = await user.getIdToken();
       } catch {
+        if (!cancelled) {
+          reconnectTimer = window.setTimeout(() => void connect(), 3000);
+        }
         return;
       }
       if (!idToken || cancelled) return;
@@ -87,7 +109,24 @@ export function useChatRealtime(uid: string | null) {
             readAtMs?: number;
           };
 
-          if ((msg.type === ('auth-ok' as never) || msg.type === ('presence' as never)) && Array.isArray(msg.onlineUids)) {
+          if (msg.type === ('pong' as never)) {
+            return;
+          }
+
+          if (msg.type === ('auth-ok' as never)) {
+            authedRef.current = true;
+            setWsConnected(true);
+            if (Array.isArray(msg.onlineUids)) {
+              setOnlineUids(new Set(msg.onlineUids));
+            }
+            // Flush any queued call signals sent right before socket finished authenticating
+            const queued = pendingSignalsRef.current.splice(0, 12);
+            for (const item of queued) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify(item));
+              }
+            }
+          } else if (msg.type === ('presence' as never) && Array.isArray(msg.onlineUids)) {
             setOnlineUids(new Set(msg.onlineUids));
           } else if (msg.type === ('typing' as never) && msg.conversationId && msg.uid !== uid) {
             const convId = msg.conversationId;
@@ -107,30 +146,58 @@ export function useChatRealtime(uid: string | null) {
             const readAt = typeof msg.readAtMs === 'number' ? msg.readAtMs : Date.now();
             setLiveReadByConv((prev) => ({ ...prev, [convId]: readAt }));
           } else if (typeof msg.type === 'string' && msg.type.startsWith('call-')) {
-            callListenersRef.current.forEach((listener) => listener(msg));
+            const normalized: ChatCallEvent = {
+              ...msg,
+              callMode: msg.callMode === 'video' || msg.mode === 'video' ? 'video' : 'audio',
+              mode: msg.callMode === 'video' || msg.mode === 'video' ? 'video' : 'audio',
+              callerName: msg.callerName || msg.fromName,
+              callerHandle: msg.callerHandle || msg.fromHandle,
+              callerAvatar: msg.callerAvatar || msg.fromAvatar,
+              audioEnabled: msg.audioEnabled !== undefined ? msg.audioEnabled : msg.micOn,
+              videoEnabled: msg.videoEnabled !== undefined ? msg.videoEnabled : msg.cameraOn,
+            };
+            callListenersRef.current.forEach((listener) => listener(normalized));
           }
         } catch {
           // Ignore malformed WS payloads
         }
       };
 
+      ws.onerror = () => {
+        // Close triggers reconnect below
+      };
+
       ws.onclose = () => {
-        if (wsRef.current === ws) wsRef.current = null;
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+          authedRef.current = false;
+          setWsConnected(false);
+        }
         if (!cancelled) {
           reconnectTimer = window.setTimeout(() => {
             void connect();
-          }, 3500);
+          }, 2000);
         }
       };
     };
 
     void connect();
 
+    pingTimer = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && authedRef.current) {
+        ws.send(JSON.stringify({ type: 'ping' }));
+      }
+    }, 20_000);
+
     return () => {
       cancelled = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (pingTimer !== null) window.clearInterval(pingTimer);
       Object.values(typingTimersRef.current).forEach((t) => window.clearTimeout(t));
       typingTimersRef.current = {};
+      authedRef.current = false;
+      setWsConnected(false);
       wsRef.current?.close();
       wsRef.current = null;
     };
@@ -138,25 +205,38 @@ export function useChatRealtime(uid: string | null) {
 
   const sendTyping = useCallback((targetUid: string, conversationId: string, isTyping: boolean) => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !authedRef.current) return;
     ws.send(JSON.stringify({ type: 'typing', targetUid, conversationId, isTyping }));
   }, []);
 
   const sendReadPing = useCallback((targetUid: string, conversationId: string) => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !authedRef.current) return;
     ws.send(JSON.stringify({ type: 'read', targetUid, conversationId }));
   }, []);
 
-  const sendCallSignal = useCallback(
-    (payload: Record<string, unknown> & { type: ChatCallEvent['type']; targetUid: string; callId: string }) => {
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  const sendCallSignal = useCallback((payload: OutboundCallPayload) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN && authedRef.current) {
       ws.send(JSON.stringify(payload));
       return true;
-    },
-    []
-  );
+    }
+    // Queue important signaling events briefly while socket connects/authenticates
+    if (
+      payload.type === 'call-invite' ||
+      payload.type === 'call-accept' ||
+      payload.type === 'call-decline' ||
+      payload.type === 'call-end' ||
+      payload.type === 'call-offer' ||
+      payload.type === 'call-answer'
+    ) {
+      if (pendingSignalsRef.current.length < 16) {
+        pendingSignalsRef.current.push(payload);
+      }
+      return true;
+    }
+    return false;
+  }, []);
 
   const subscribeCallEvents = useCallback((listener: (ev: ChatCallEvent) => void) => {
     callListenersRef.current.add(listener);
@@ -167,6 +247,7 @@ export function useChatRealtime(uid: string | null) {
 
   return {
     onlineUids,
+    wsConnected,
     typingByConv,
     liveReadByConv,
     sendTyping,

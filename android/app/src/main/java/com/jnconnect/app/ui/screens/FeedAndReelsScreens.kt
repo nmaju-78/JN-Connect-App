@@ -138,6 +138,7 @@ fun FeedScreen(
     onOpenCompose: (String) -> Unit,
     onOpenLive: () -> Unit = {},
     onOpenPages: (pageId: String?) -> Unit = {},
+    onOpenFriends: () -> Unit = {},
     onToggleLike: (Post) -> Unit,
     onToggleReaction: (Post, String) -> Unit = { _, _ -> },
     onOpenComments: (Post) -> Unit,
@@ -162,6 +163,9 @@ fun FeedScreen(
                 else -> true
             }
         }
+    }
+    val discoverPeople = remember(profiles, currentUser.uid, blockedUids) {
+        profiles.filter { it.uid != currentUser.uid && it.uid !in blockedUids }
     }
     val listState = rememberLazyListState()
 
@@ -293,6 +297,100 @@ fun FeedScreen(
                         onClick = { selectedFilter = id },
                         label = { Text(label, fontSize = 12.sp) }
                     )
+                }
+            }
+        }
+
+        if (discoverPeople.isNotEmpty()) {
+            item(key = "add_friends_strip") {
+                JnCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Add Friends",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = Slate900
+                        )
+                        Text(
+                            text = "See All (${discoverPeople.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Emerald700,
+                            modifier = Modifier.clickable { onOpenFriends() }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        discoverPeople.take(12).forEach { person ->
+                            val isFollowing = person.uid in followingIds
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = Slate100,
+                                border = BorderStroke(1.dp, Slate200),
+                                modifier = Modifier.width(136.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier.clickable { onViewProfile(person) }
+                                    ) {
+                                        UserAvatar(
+                                            avatarUrl = person.avatarUrl,
+                                            name = person.displayName,
+                                            size = 48.dp
+                                        )
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = person.displayName,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            color = Slate900,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "@${person.handle}",
+                                            fontSize = 10.sp,
+                                            color = Slate500,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isFollowing) Color.White else Emerald600,
+                                        border = if (isFollowing) BorderStroke(1.dp, Slate200) else null,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onToggleFollow(person) }
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(vertical = 7.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = if (isFollowing) "Unfollow" else "Follow",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isFollowing) Rose600 else Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

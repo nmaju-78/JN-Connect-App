@@ -1,6 +1,17 @@
 import type { Timestamp } from 'firebase/firestore';
 
-export type AppTab = 'feed' | 'live' | 'pages' | 'reels' | 'wallet' | 'messages' | 'profile' | 'settings';
+export type AppTab =
+  | 'feed'
+  | 'friends'
+  | 'live'
+  | 'pages'
+  | 'reels'
+  | 'wallet'
+  | 'messages'
+  | 'notifications'
+  | 'pro'
+  | 'profile'
+  | 'settings';
 
 export type PrivacyLevel = 'public' | 'followers' | 'only_me';
 
@@ -385,3 +396,335 @@ export interface StoryView {
   reaction: StoryReaction;
   viewedAt: Timestamp;
 }
+
+export type AppNotificationType =
+  | 'like'
+  | 'comment'
+  | 'follow'
+  | 'message'
+  | 'call'
+  | 'wallet'
+  | 'group'
+  | 'pro'
+  | 'system';
+
+export interface AppNotification {
+  id: string;
+  targetUid: string;
+  actorUid: string;
+  actorName: string;
+  actorHandle: string;
+  actorAvatar: string;
+  type: AppNotificationType;
+  title: string;
+  body: string;
+  targetTab: AppTab;
+  targetRefId?: string;
+  isRead: boolean;
+  createdAt: Timestamp;
+}
+
+export interface SavedPost {
+  id: string;
+  uid: string;
+  postId: string;
+  category: PostCategory;
+  createdAt: Timestamp;
+}
+
+export type CallLogStatus = 'completed' | 'missed' | 'declined' | 'unavailable';
+
+export interface CallLogEntry {
+  id: string;
+  participantUids: string[];
+  callerUid: string;
+  calleeUid: string;
+  callerName: string;
+  callerHandle: string;
+  callerAvatar: string;
+  calleeName: string;
+  calleeHandle: string;
+  calleeAvatar: string;
+  mode: 'audio' | 'video';
+  status: CallLogStatus;
+  durationSec: number;
+  createdAt: Timestamp;
+}
+
+export interface GroupChat {
+  id: string;
+  name: string;
+  description: string;
+  avatarUrl: string;
+  creatorUid: string;
+  memberUids: string[];
+  lastMessage: string;
+  lastSenderUid: string;
+  lastSenderName: string;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export type GroupMessageType = 'text' | 'image' | 'poll' | 'system';
+
+export interface GroupMessage {
+  id: string;
+  groupId: string;
+  memberUids: string[];
+  senderUid: string;
+  senderName: string;
+  senderHandle: string;
+  senderAvatar: string;
+  messageType: GroupMessageType;
+  text: string;
+  mediaUrl?: string;
+  pollQuestion?: string;
+  pollOptions?: string[];
+  pollVotes?: Record<string, number>;
+  createdAt: Timestamp;
+}
+
+export type ProPlanId = 'free' | 'monthly' | 'yearly' | 'owner';
+
+export interface ProPlanItem {
+  id: 'monthly' | 'yearly';
+  name: string;
+  priceNgn: number;
+  durationDays: number;
+  savingsLabel: string;
+  badge: string;
+}
+
+export interface ProFeatureFlags {
+  verifiedBadge: boolean;
+  instantLive: boolean;
+  multiLayoutLive: boolean;
+  brandedQrCard: boolean;
+  unlimitedGroupsAndPolls: boolean;
+  highTransferLimit: boolean;
+  adFreeFeed?: boolean;
+}
+
+export interface SubscriptionStatus {
+  isPro: boolean;
+  isOwner: boolean;
+  plan: ProPlanId;
+  expiresAtMs: number | null;
+  paystackRef: string;
+  paymentMode: 'live' | 'test' | 'unconfigured';
+  dailyBankTransferUsed: number;
+  features: ProFeatureFlags;
+  limits: {
+    dailyBankTransferNgn: number;
+    maxGroupMembers: number;
+    maxGroupsCreated: number;
+  };
+}
+
+export type AdPackageId = 'starter' | 'growth' | 'business';
+export type AdCtaLabel =
+  | 'Learn More'
+  | 'Shop Now'
+  | 'Message Us'
+  | 'Visit Profile'
+  | 'Upgrade to Pro'
+  | 'Start an Ad';
+export type AdStatus = 'active' | 'paused' | 'pending_review' | 'pending_payment' | 'ended';
+
+export interface AdPackageItem {
+  id: AdPackageId;
+  name: string;
+  priceNgn: number;
+  durationDays: number;
+  maxImpressions: number;
+  description: string;
+  badge: string;
+}
+
+export interface FeedAdItem {
+  id: string;
+  sponsorName: string;
+  sponsorHandle: string;
+  sponsorAvatar: string;
+  headline: string;
+  body: string;
+  imageUrl: string;
+  ctaLabel: AdCtaLabel;
+  targetUrl: string;
+  isHouseAd: boolean;
+  sourcePostId?: string;
+}
+
+export interface AdCampaignRecord extends FeedAdItem {
+  ownerUid: string;
+  packageId: AdPackageId | 'house';
+  amountPaidNgn: number;
+  paystackRef: string;
+  maxImpressions: number;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  status: AdStatus;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface MonetizationSettings {
+  adsEnabled: boolean;
+  adsFrequency: number;
+  adsenseClientId: string;
+  adsenseSlotId: string;
+  allowSelfServeAds: boolean;
+}
+
+export interface OwnerRevenueTransaction {
+  id: string;
+  kind: 'subscription' | 'advertising' | 'live_gift';
+  label: string;
+  amountNgn: number;
+  reference: string;
+  createdAtMs: number;
+}
+
+export interface OwnerRevenueDashboard {
+  paymentMode: 'live' | 'test' | 'unconfigured';
+  summary: {
+    totalRevenueNgn: number;
+    subscriptionRevenueNgn: number;
+    adRevenueNgn: number;
+    liveGiftFeeRevenueNgn?: number;
+    totalGiftsCoins?: number;
+    activeSubscribers: number;
+    monthlySubscribers: number;
+    yearlySubscribers: number;
+    mrrEstimateNgn: number;
+    activeAdsCount: number;
+    totalImpressions: number;
+    totalClicks: number;
+    avgCtr: number;
+  };
+  settings: MonetizationSettings;
+  campaigns: AdCampaignRecord[];
+  recentTransactions: OwnerRevenueTransaction[];
+}
+
+export interface BoostPostDraft {
+  sourcePostId?: string;
+  headline: string;
+  body: string;
+  imageUrl: string;
+  targetUrl: string;
+  ctaLabel?: AdCtaLabel;
+}
+
+export interface LiveGiftItem {
+  id: string;
+  name: string;
+  emoji: string;
+  coins: number;
+  priceNgn: number;
+  tier: 'classic' | 'premium' | 'luxury';
+  accent: string;
+}
+
+export interface CoinRechargePack {
+  id: string;
+  coins: number;
+  bonusCoins: number;
+  totalCoins: number;
+  priceNgn: number;
+  badge: string;
+}
+
+export interface LiveCoinWallet {
+  uid: string;
+  coins: number;
+  earnedCoins: number;
+  earnedNgn: number;
+  totalSentCoins: number;
+  totalRechargedCoins: number;
+  totalRechargedNgn: number;
+  updatedAtMs: number;
+}
+
+export interface LiveCoinRechargeRecord {
+  id: string;
+  uid: string;
+  packId: string;
+  coins: number;
+  amountNgn: number;
+  reference: string;
+  createdAtMs: number;
+}
+
+export interface SentLiveGiftEvent {
+  id: string;
+  streamId: string;
+  hostUid: string;
+  hostName: string;
+  senderUid: string;
+  senderName: string;
+  senderHandle: string;
+  senderAvatar: string;
+  giftId: string;
+  giftName: string;
+  giftEmoji: string;
+  giftTier: 'classic' | 'premium' | 'luxury';
+  quantity: number;
+  coinsTotal: number;
+  grossNgn: number;
+  creatorNgn: number;
+  platformFeeNgn: number;
+  createdAtMs: number;
+}
+
+export interface LiveTopGifter {
+  uid: string;
+  name: string;
+  handle: string;
+  avatar: string;
+  coins: number;
+  giftsCount: number;
+}
+
+export interface LiveStreamGiftSummary {
+  totalCoins: number;
+  totalNgn: number;
+  giftsCount: number;
+  topGifters: LiveTopGifter[];
+  recentGifts: SentLiveGiftEvent[];
+}
+
+export interface LiveGiftPayoutRecord {
+  id: string;
+  uid: string;
+  kind: 'bank_transfer' | 'coin_swap';
+  amountNgn: number;
+  coinsDebited: number;
+  coinsCredited: number;
+  bankCode: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  reference: string;
+  status: 'completed' | 'pending' | 'failed';
+  error: string;
+  createdAtMs: number;
+}
+
+export interface LiveLeaderboardEntry {
+  uid: string;
+  name: string;
+  handle: string;
+  avatar: string;
+  coins: number;
+  amountNgn: number;
+  giftsCount: number;
+}
+
+export interface LiveGiftLeaderboard {
+  range: 'week' | 'all';
+  topCreators: LiveLeaderboardEntry[];
+  topGifters: LiveLeaderboardEntry[];
+}
+

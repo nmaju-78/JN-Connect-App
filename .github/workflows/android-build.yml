@@ -56,7 +56,7 @@ jobs:
           key: jnconnect-debug-keystore-v1
 
       - name: Ensure debug keystore and export SHA fingerprints
-        run: |
+        run: |cat sha-fingerprints.txt
           cd "$ANDROID_DIR"
           mkdir -p ~/.android
           if [ ! -f ~/.android/debug.keystore ]; then

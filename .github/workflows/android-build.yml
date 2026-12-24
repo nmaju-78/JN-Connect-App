@@ -1,8 +1,11 @@
-
 name: Build JN CONNECT Android APK & AAB
 
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Extract JN Connect Project"]
+    types: [completed]
+    branches: [main]
   push:
     branches: [main, master]
     paths:
@@ -12,6 +15,7 @@ on:
 
 jobs:
   build-android:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
 
     steps:
@@ -23,7 +27,7 @@ jobs:
           if [ -f "android/settings.gradle.kts" ]; then
             echo "ANDROID_DIR=$(pwd)/android" >> "$GITHUB_ENV"
           else
-            FOUND_DIR=$(find . -maxdepth 3 -name "settings.gradle.kts" -printf '%h\n' | head -n 1)
+            FOUND_DIR=$(find . -maxdepth 3 -name "settings.gradle.kts" -printf '%h\\n' | head -n 1)
             if [ -z "$FOUND_DIR" ]; then
               echo "ERROR: Could not find android/settings.gradle.kts."
               exit 1
@@ -46,8 +50,6 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '8.10.2'
 
       - name: Cache Android debug keystore
         uses: actions/cache@v6
@@ -56,7 +58,7 @@ jobs:
           key: jnconnect-debug-keystore-v1
 
       - name: Ensure debug keystore and export SHA fingerprints
-        run: |cat sha-fingerprints.txt
+        run: |
           cd "$ANDROID_DIR"
           mkdir -p ~/.android
           if [ ! -f ~/.android/debug.keystore ]; then
@@ -84,17 +86,18 @@ jobs:
           fi
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > release-upload-key.jks
-            printf 'storeFile=release-upload-key.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            printf 'storeFile=release-upload-key.jks\\nstorePassword=%s\\nkeyAlias=%s\\nkeyPassword=%s\\n' \
               "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
           fi
 
-      - name: Repair Gradle wrapper and permissions
+      - name: Verify Gradle wrapper and permissions
         run: |
           cd "$ANDROID_DIR"
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ] || [ ! -f gradlew ]; then
-            gradle wrapper --gradle-version 8.10.2 --no-daemon
+            echo "ERROR: Gradle wrapper files are missing from the Android project."
+            exit 1
           fi
-          sed -i 's/\r$//' gradlew
+          sed -i 's/\\r$//' gradlew
           chmod +x gradlew
 
       - name: Run unit tests
@@ -112,6 +115,7 @@ jobs:
         with:
           name: jn-connect-debug-apk
           path: ${{ env.ANDROID_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
       - name: Build Release AAB
         run: |
@@ -124,3 +128,4 @@ jobs:
         with:
           name: jn-connect-release-aab
           path: ${{ env.ANDROID_DIR }}/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error

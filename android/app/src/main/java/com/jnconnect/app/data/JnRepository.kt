@@ -32,6 +32,9 @@ import com.jnconnect.app.model.Conversation
 import com.jnconnect.app.model.DirectMessage
 import com.jnconnect.app.model.GiftConvertResult
 import com.jnconnect.app.model.GiftWithdrawResult
+import com.jnconnect.app.model.GroupChat
+import com.jnconnect.app.model.GroupMessage
+import com.jnconnect.app.model.JnAiMessage
 import com.jnconnect.app.model.LiveCoinBalanceResult
 import com.jnconnect.app.model.LiveComment
 import com.jnconnect.app.model.LiveGiftCatalog
@@ -39,6 +42,7 @@ import com.jnconnect.app.model.LiveGiftLeaderboard
 import com.jnconnect.app.model.LiveStream
 import com.jnconnect.app.model.LiveStreamGiftSummary
 import com.jnconnect.app.model.MusicCatalogTrack
+import com.jnconnect.app.model.PageMessageThread
 import com.jnconnect.app.model.SendLiveGiftResult
 import com.jnconnect.app.model.Page
 import com.jnconnect.app.model.PaystackInitResult
@@ -2684,7 +2688,15 @@ class JnRepository(
         val safeCover = coverUrl.take(480_000)
 
         val handleRef = db.collection("pageHandles").document(handle)
-        if (handleRef.get().await().exists()) {
+        val preCheckExists = try {
+            handleRef.get().await().exists()
+        } catch (err: Exception) {
+            if (isQuotaException(err)) {
+                throw IllegalStateException("Database daily limit reached. Please try again after quota resets.")
+            }
+            false
+        }
+        if (preCheckExists) {
             throw IllegalArgumentException("Page @handle is already taken.")
         }
 
@@ -3351,5 +3363,294 @@ class JnRepository(
     ): GiftWithdrawResult {
         val token = freshIdToken(false)
         return api.withdrawGiftEarningsToBank(token, amountNgn, bankCode, bankName, accountNumber, accountName)
+    }
+
+    // --- Group Chats (1 to 10,000 members, client-side sorting for zero composite-index blockers) ---
+
+    private fun isQuotaException(err: Throwable?): Boolean {
+        val msg = err?.message?.lowercase(Locale.US).orEmpty()
+        return msg.contains("resource_exhausted") ||
+            msg.contains("quota exceeded") ||
+            msg.contains("free daily read units") ||
+            msg.contains("free daily write units")
+    }
+
+    fun observeGroupChats(uid: String, onError: ((String) -> Unit)? = null): Flow<List<GroupChat>> = callbackFlow {
+        val reg = db.collection("groupChats")
+            .whereArrayContains("memberUids", uid)
+            .limit(100)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    val friendly = if (isQuotaException(err)) {
+                        "Database daily limit reached. Please try again after quota resets."
+                    } else {
+                        err.localizedMessage ?: "Unable to load group chats."
+                    }
+                    onError?.invoke(friendly)
+                } else if (snap != null) {
+                    onError?.invoke("")
+                    val list = snap.documents.mapNotNull { GroupChat.fromDoc(it) }
+                        .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
+                    trySend(list)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeGroupMessages(
+        groupId: String,
+        uid: String,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<GroupMessage>> = callbackFlow {
+        val reg = db.collection("groupChats").document(groupId)
+            .collection("messages")
+            .whereArrayContains("memberUids", uid)
+            .limit(100)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    val friendly = if (isQuotaException(err)) {
+                        "Database daily limit reached. Please try again after quota resets."
+                    } else {
+                        err.localizedMessage ?: "Unable to load group messages."
+                    }
+                    onError?.invoke(friendly)
+                } else if (snap != null) {
+                    onError?.invoke("")
+                    val list = snap.documents.mapNotNull { GroupMessage.fromDoc(it) }
+                        .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
+                    trySend(list)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun createGroupChat(
+        me: PublicProfile,
+        nameRaw: String,
+        descriptionRaw: String,
+        memberUids: List<String>
+    ): String {
+        val cleanName = nameRaw.trim().take(60)
+        if (cleanName.length < 2) {
+            throw IllegalArgumentException("Enter a group name (at least 2 characters).")
+        }
+        val groupId = "grp_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val uniqueMembers = (listOf(me.uid) + memberUids.filter { it.isNotBlank() }).distinct().take(10_000)
+        val createdMsg = "${me.displayName} created this group".take(400)
+        val payload = mapOf(
+            "id" to groupId,
+            "name" to cleanName,
+            "description" to descriptionRaw.trim().take(200),
+            "avatarUrl" to "",
+            "creatorUid" to me.uid,
+            "memberUids" to uniqueMembers,
+            "lastMessage" to createdMsg,
+            "lastSenderUid" to me.uid,
+            "lastSenderName" to me.displayName.take(60).ifBlank { "Member" },
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        try {
+            db.collection("groupChats").document(groupId).set(payload).await()
+        } catch (err: Exception) {
+            if (isQuotaException(err)) {
+                throw IllegalStateException("Database daily limit reached. Please try again after quota resets.")
+            }
+            throw IllegalStateException(err.message ?: "Could not create group.")
+        }
+        return groupId
+    }
+
+    suspend fun sendGroupMessage(
+        me: PublicProfile,
+        group: GroupChat,
+        textRaw: String
+    ) {
+        val cleanText = textRaw.trim().take(1000)
+        if (cleanText.isEmpty()) return
+        val msgId = "gmsg_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val safeAvatar = if (me.avatarUrl.startsWith("data:")) "" else me.avatarUrl.take(400_000)
+        val payload = mapOf(
+            "id" to msgId,
+            "groupId" to group.id,
+            "memberUids" to group.memberUids,
+            "senderUid" to me.uid,
+            "senderName" to me.displayName.take(60).ifBlank { "Member" },
+            "senderHandle" to me.handle.take(24),
+            "senderAvatar" to safeAvatar,
+            "messageType" to "text",
+            "text" to cleanText,
+            "createdAt" to FieldValue.serverTimestamp()
+        )
+        try {
+            db.collection("groupChats").document(group.id)
+                .collection("messages").document(msgId)
+                .set(payload).await()
+        } catch (err: Exception) {
+            if (isQuotaException(err)) {
+                throw IllegalStateException("Database daily limit reached. Try again after quota resets.")
+            }
+            throw IllegalStateException(err.message ?: "Could not send group message.")
+        }
+        runCatching {
+            db.collection("groupChats").document(group.id).update(
+                mapOf(
+                    "lastMessage" to cleanText.take(400),
+                    "lastSenderUid" to me.uid,
+                    "lastSenderName" to me.displayName.take(60).ifBlank { "Member" },
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+    }
+
+    suspend fun addGroupMember(
+        me: PublicProfile,
+        group: GroupChat,
+        memberUid: String
+    ) {
+        if (memberUid.isBlank() || me.uid !in group.memberUids) return
+        val next = (group.memberUids + memberUid).distinct().take(10_000)
+        try {
+            db.collection("groupChats").document(group.id).update(
+                mapOf(
+                    "memberUids" to next,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (err: Exception) {
+            if (isQuotaException(err)) {
+                throw IllegalStateException("Database daily limit reached. Try again after quota resets.")
+            }
+            throw IllegalStateException(err.message ?: "Could not add member.")
+        }
+    }
+
+    suspend fun createGroupPoll(
+        me: PublicProfile,
+        group: GroupChat,
+        questionRaw: String,
+        optionsRaw: List<String>
+    ) {
+        val question = questionRaw.trim().take(180)
+        val cleanOpts = optionsRaw.map { it.trim().take(100) }.filter { it.isNotEmpty() }.take(6)
+        if (question.isEmpty() || cleanOpts.size < 2) {
+            throw IllegalArgumentException("Enter a poll question and at least 2 options.")
+        }
+        val msgId = "gpoll_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val safeAvatar = if (me.avatarUrl.startsWith("data:")) "" else me.avatarUrl.take(400_000)
+        val payload = mapOf(
+            "id" to msgId,
+            "groupId" to group.id,
+            "memberUids" to group.memberUids,
+            "senderUid" to me.uid,
+            "senderName" to me.displayName.take(60).ifBlank { "Member" },
+            "senderHandle" to me.handle.take(24),
+            "senderAvatar" to safeAvatar,
+            "messageType" to "poll",
+            "text" to "Poll: ${question.take(160)}",
+            "pollQuestion" to question,
+            "pollOptions" to cleanOpts,
+            "pollVotes" to emptyMap<String, Int>(),
+            "createdAt" to FieldValue.serverTimestamp()
+        )
+        try {
+            db.collection("groupChats").document(group.id)
+                .collection("messages").document(msgId)
+                .set(payload).await()
+        } catch (err: Exception) {
+            if (isQuotaException(err)) {
+                throw IllegalStateException("Database daily limit reached. Try again after quota resets.")
+            }
+            throw IllegalStateException(err.message ?: "Could not create poll.")
+        }
+        runCatching {
+            db.collection("groupChats").document(group.id).update(
+                mapOf(
+                    "lastMessage" to "Poll: ${question.take(120)}",
+                    "lastSenderUid" to me.uid,
+                    "lastSenderName" to me.displayName.take(60).ifBlank { "Member" },
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+    }
+
+    suspend fun voteOnGroupPoll(
+        uid: String,
+        groupId: String,
+        message: GroupMessage,
+        optionIndex: Int
+    ) {
+        if (uid.isBlank()) return
+        runCatching {
+            db.collection("groupChats").document(groupId)
+                .collection("messages").document(message.id)
+                .update("pollVotes.$uid", optionIndex)
+                .await()
+        }
+    }
+
+    // --- Page Messaging (/api/community/pages/...) ---
+
+    suspend fun getPageThreads(pageId: String): List<PageMessageThread> {
+        val token = freshIdToken(false)
+        return try {
+            api.getPageThreads(token, pageId)
+        } catch (err: Exception) {
+            val fresh = freshIdToken(true)
+            api.getPageThreads(fresh, pageId)
+        }
+    }
+
+    suspend fun sendPageMessage(
+        page: Page,
+        me: PublicProfile,
+        text: String,
+        senderRole: String,
+        threadId: String? = null
+    ): PageMessageThread {
+        val token = freshIdToken(false)
+        return api.sendPageMessage(
+            idToken = token,
+            pageId = page.id,
+            text = text,
+            senderRole = senderRole,
+            threadId = threadId,
+            pageName = page.name,
+            pageHandle = page.handle,
+            pageAvatar = page.avatarUrl,
+            pageOwnerUid = page.ownerUid,
+            senderName = me.displayName,
+            senderHandle = me.handle,
+            senderAvatar = me.avatarUrl
+        )
+    }
+
+    suspend fun markPageThreadRead(pageId: String, threadId: String) {
+        runCatching {
+            val token = freshIdToken(false)
+            api.markPageThreadRead(token, pageId, threadId)
+        }
+    }
+
+    // --- JN AI Assistant (/api/ai/assistant) ---
+
+    suspend fun streamJnAiAssistant(
+        message: String,
+        history: List<JnAiMessage>,
+        imageDataUrl: String? = null,
+        userName: String = "",
+        onDelta: (String) -> Unit
+    ): String {
+        val token = freshIdToken(false)
+        return api.streamJnAiAssistant(
+            idToken = token,
+            message = message,
+            history = history,
+            imageDataUrl = imageDataUrl,
+            userName = userName,
+            onDelta = onDelta
+        )
     }
 }

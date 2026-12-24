@@ -48,6 +48,7 @@ type OutboundCallPayload = Record<string, unknown> & {
 
 export function useChatRealtime(uid: string | null) {
   const [onlineUids, setOnlineUids] = useState<Set<string>>(() => new Set());
+  const [lastSeenByUid, setLastSeenByUid] = useState<Record<string, number>>({});
   const [wsConnected, setWsConnected] = useState(false);
   const [typingByConv, setTypingByConv] = useState<Record<string, boolean>>({});
   const [liveReadByConv, setLiveReadByConv] = useState<Record<string, number>>({});
@@ -66,6 +67,7 @@ export function useChatRealtime(uid: string | null) {
       pendingSignalsRef.current = [];
       setWsConnected(false);
       setOnlineUids(new Set());
+      setLastSeenByUid({});
       setTypingByConv({});
       setLiveReadByConv({});
       return;
@@ -103,6 +105,7 @@ export function useChatRealtime(uid: string | null) {
         try {
           const msg = JSON.parse(String(event.data || '{}')) as ChatCallEvent & {
             onlineUids?: string[];
+            lastSeenByUid?: Record<string, number>;
             conversationId?: string;
             uid?: string;
             isTyping?: boolean;
@@ -119,6 +122,9 @@ export function useChatRealtime(uid: string | null) {
             if (Array.isArray(msg.onlineUids)) {
               setOnlineUids(new Set(msg.onlineUids));
             }
+            if (msg.lastSeenByUid && typeof msg.lastSeenByUid === 'object') {
+              setLastSeenByUid(msg.lastSeenByUid);
+            }
             // Flush any queued call signals sent right before socket finished authenticating
             const queued = pendingSignalsRef.current.splice(0, 12);
             for (const item of queued) {
@@ -128,6 +134,9 @@ export function useChatRealtime(uid: string | null) {
             }
           } else if (msg.type === ('presence' as never) && Array.isArray(msg.onlineUids)) {
             setOnlineUids(new Set(msg.onlineUids));
+            if (msg.lastSeenByUid && typeof msg.lastSeenByUid === 'object') {
+              setLastSeenByUid(msg.lastSeenByUid);
+            }
           } else if (msg.type === ('typing' as never) && msg.conversationId && msg.uid !== uid) {
             const convId = msg.conversationId;
             const isTyping = Boolean(msg.isTyping);
@@ -247,6 +256,7 @@ export function useChatRealtime(uid: string | null) {
 
   return {
     onlineUids,
+    lastSeenByUid,
     wsConnected,
     typingByConv,
     liveReadByConv,

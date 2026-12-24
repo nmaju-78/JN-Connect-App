@@ -21,8 +21,8 @@ const DEFAULT_STATUS: SubscriptionStatus = {
   },
   limits: {
     dailyBankTransferNgn: 100_000,
-    maxGroupMembers: 3,
-    maxGroupsCreated: 1,
+    maxGroupMembers: 10_000,
+    maxGroupsCreated: 10_000,
   },
 };
 

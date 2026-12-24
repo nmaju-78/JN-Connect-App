@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
@@ -136,6 +137,7 @@ fun PagesScreen(
     var editingPage by remember { mutableStateOf<Page?>(null) }
     var confirmDeleteId by remember { mutableStateOf<String?>(null) }
     var deletingPage by remember { mutableStateOf(false) }
+    var messagingPage by remember { mutableStateOf<Page?>(null) }
 
     val visiblePages = remember(pages, blockedUids, followingPageIds, currentUser.uid, filterTab, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -200,6 +202,7 @@ fun PagesScreen(
                 }
             },
             onCreatePostAsPage = { type -> onCreatePostAsPage(activePage, type) },
+            onOpenMessages = { messagingPage = activePage },
             onToggleLike = onToggleLike,
             onToggleReaction = onToggleReaction,
             onOpenComments = onOpenComments,
@@ -468,6 +471,16 @@ fun PagesScreen(
             }
         )
     }
+
+    val activeMsgPage = messagingPage
+    if (activeMsgPage != null) {
+        PageMessagesBottomSheet(
+            page = activeMsgPage,
+            currentUser = currentUser,
+            repository = repository,
+            onDismiss = { messagingPage = null }
+        )
+    }
 }
 
 @Composable
@@ -488,6 +501,7 @@ private fun PageDetailContent(
     onCancelDelete: () -> Unit,
     onConfirmDelete: () -> Unit,
     onCreatePostAsPage: (String) -> Unit,
+    onOpenMessages: () -> Unit = {},
     onToggleLike: (Post) -> Unit,
     onToggleReaction: (Post, String) -> Unit = { _, _ -> },
     onOpenComments: (Post) -> Unit,
@@ -697,12 +711,39 @@ private fun PageDetailContent(
                                     }
                                 }
                             }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = onOpenMessages,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.MailOutline, contentDescription = null, tint = Emerald700, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Page Inbox", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                            }
                         } else {
-                            JnPrimaryButton(
-                                text = if (isFollowing) "Following Page" else "Follow Page",
-                                onClick = onToggleFollow,
-                                containerColor = if (isFollowing) Slate700 else Emerald600
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    JnPrimaryButton(
+                                        text = if (isFollowing) "Following Page" else "Follow Page",
+                                        onClick = onToggleFollow,
+                                        containerColor = if (isFollowing) Slate700 else Emerald600
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenMessages,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Icon(Icons.Default.MailOutline, contentDescription = null, tint = Emerald700, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Message", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Emerald700)
+                                }
+                            }
                         }
                     }
                 }
@@ -922,8 +963,11 @@ fun PageEditorBottomSheet(
         }
         handleStatus = "checking"
         delay(350L)
-        val ok = runCatching { repository.checkPageHandleAvailable(clean, initialPage?.handle) }.getOrDefault(false)
-        handleStatus = if (ok) "available" else "taken"
+        val result = runCatching { repository.checkPageHandleAvailable(clean, initialPage?.handle) }
+        handleStatus = result.fold(
+            onSuccess = { ok -> if (ok) "available" else "taken" },
+            onFailure = { "error" }
+        )
     }
 
     ModalBottomSheet(onDismissRequest = { if (!saving) onDismiss() }) {
@@ -1052,6 +1096,7 @@ fun PageEditorBottomSheet(
                         "checking" -> "Checking availability..."
                         "available" -> "@$handle is available"
                         "taken" -> "@$handle is already taken"
+                        "error" -> "Couldn't check availability right now"
                         else -> "3–24 lowercase letters, numbers, or underscores"
                     }
                     Text(
@@ -1059,6 +1104,7 @@ fun PageEditorBottomSheet(
                         color = when (handleStatus) {
                             "available" -> Emerald700
                             "taken" -> Rose600
+                            "error" -> Color(0xFFB45309)
                             else -> Slate500
                         }
                     )

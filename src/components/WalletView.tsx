@@ -58,6 +58,8 @@ import {
   normalizeNigerianPhone,
 } from '../lib/validation';
 import type {
+  AjoCircle,
+  GroupBillSplit,
   PublicProfile,
   TransactionStatus,
   TransactionType,
@@ -65,7 +67,8 @@ import type {
   Wallet,
   WalletTransaction,
 } from '../types';
-import { Avatar } from './Avatar';
+import { AjoAndSplitPanel } from './AjoAndSplitPanel';
+import { Avatar, formatPresenceStatus } from './Avatar';
 import { QrPaymentModal, type ParsedQrPayPayload } from './QrPaymentModal';
 
 interface PaystackPopupInstance {
@@ -155,7 +158,48 @@ interface WalletViewProps {
   onVerifyBiometric?: () => Promise<string>;
   isPro?: boolean;
   dailyBankTransferLimit?: number;
+  onlineUids?: Set<string>;
+  lastSeenByUid?: Record<string, number>;
   onOpenPro?: () => void;
+  ajoCircles?: AjoCircle[];
+  billSplits?: GroupBillSplit[];
+  hasBiometric?: boolean;
+  onCreateBillSplit?: (input: {
+    groupId?: string;
+    groupName?: string;
+    title: string;
+    totalNgn: number;
+    members: Array<{ uid: string; name: string; handle: string }>;
+  }) => Promise<GroupBillSplit>;
+  onPayBillSplitShare?: (input: {
+    split: GroupBillSplit;
+    shareNgn: number;
+    creatorProfile: PublicProfile;
+    pin?: string;
+    biometricToken?: string;
+  }) => Promise<void>;
+  onCreateAjoCircle?: (input: {
+    groupId?: string;
+    groupName?: string;
+    name: string;
+    contributionNgn: number;
+    frequency: 'Daily' | 'Weekly' | 'Monthly';
+    members: Array<{ uid: string; name: string; handle: string; avatarUrl?: string }>;
+  }) => Promise<AjoCircle>;
+  onContributeAjoRound?: (input: {
+    circle: AjoCircle;
+    recipientProfile: PublicProfile;
+    pin?: string;
+    biometricToken?: string;
+  }) => Promise<void>;
+}
+
+interface RecentBankRecipient {
+  bankCode: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  lastUsedMs: number;
 }
 
 function makeIdempotencyKey(): string {
@@ -202,7 +246,16 @@ export function WalletView({
   onVerifyBiometric,
   isPro = false,
   dailyBankTransferLimit,
+  onlineUids,
+  lastSeenByUid,
   onOpenPro,
+  ajoCircles = [],
+  billSplits = [],
+  hasBiometric = false,
+  onCreateBillSplit,
+  onPayBillSplitShare,
+  onCreateAjoCircle,
+  onContributeAjoRound,
 }: WalletViewProps) {
   const [walletUnlocked, setWalletUnlocked] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
@@ -213,7 +266,12 @@ export function WalletView({
     dailyUsedNgn: number;
     isPro: boolean;
     isOwner: boolean;
+    payoutReady: boolean;
+    payoutIssue: string;
+    payoutStatusMessage: string;
+    paystackBalanceNgn?: number;
   } | null>(null);
+  const [refreshingBankMode, setRefreshingBankMode] = useState(false);
   const [checkingTransferRef, setCheckingTransferRef] = useState<string | null>(null);
   const [gatePin, setGatePin] = useState('');
   const [gateConfirmPin, setGateConfirmPin] = useState('');
@@ -268,6 +326,17 @@ export function WalletView({
   const [withdrawAccount, setWithdrawAccount] = useState('');
   const [resolvingBankAccount, setResolvingBankAccount] = useState(false);
   const [verifiedBankHolder, setVerifiedBankHolder] = useState<BankResolveResult | null>(null);
+  const lastAutoResolveKeyRef = useRef<string>('');
+  const [recentBankRecipients, setRecentBankRecipients] = useState<RecentBankRecipient[]>(() => {
+    try {
+      const raw = localStorage.getItem(`jn_recent_banks_${currentUser.uid}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as RecentBankRecipient[];
+      return Array.isArray(parsed) ? parsed.slice(0, 5) : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Receive from Other Banks state
   const [loadingBankReceive, setLoadingBankReceive] = useState(false);
@@ -325,29 +394,57 @@ export function WalletView({
     };
   }, [onGetNigerianBanks]);
 
-  // Load live bank transfer mode & daily limit once unlocked
+  const loadBankMode = async (forceRefresh = false) => {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return;
+      if (forceRefresh) setRefreshingBankMode(true);
+      const res = await fetch(`/api/wallet/bank/mode${forceRefresh ? '?refresh=1' : ''}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Firebase-Auth': token,
+        },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          mode?: 'live' | 'test' | 'unconfigured';
+          dailyBankTransferLimit?: number;
+          dailyBankTransferUsed?: number;
+          dailyLimitNgn?: number;
+          dailyUsedNgn?: number;
+          isPro?: boolean;
+          isOwner?: boolean;
+          payoutReady?: boolean;
+          payoutIssue?: string;
+          payoutStatusMessage?: string;
+          paystackBalanceNgn?: number;
+        };
+        setBankModeInfo({
+          mode: data.mode || 'unconfigured',
+          dailyLimitNgn: Number(data.dailyBankTransferLimit ?? data.dailyLimitNgn ?? 100_000),
+          dailyUsedNgn: Number(data.dailyBankTransferUsed ?? data.dailyUsedNgn ?? 0),
+          isPro: Boolean(data.isPro),
+          isOwner: Boolean(data.isOwner),
+          payoutReady: data.payoutReady !== false,
+          payoutIssue: data.payoutIssue || 'none',
+          payoutStatusMessage: data.payoutStatusMessage || '',
+          paystackBalanceNgn:
+            typeof data.paystackBalanceNgn === 'number' ? data.paystackBalanceNgn : undefined,
+        });
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      if (forceRefresh) setRefreshingBankMode(false);
+    }
+  };
+
+  // Load live bank transfer mode, Paystack readiness & daily limit once unlocked
   useEffect(() => {
     if (!walletUnlocked) return;
-    let active = true;
-    const loadBankMode = async () => {
-      try {
-        const token = await auth.currentUser?.getIdToken();
-        if (!token) return;
-        const res = await fetch('/api/wallet/bank/mode', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.ok && active) {
-          const data = await res.json();
-          setBankModeInfo(data);
-        }
-      } catch {
-        // Non-fatal
-      }
-    };
-    void loadBankMode();
-    return () => {
-      active = false;
-    };
+    void loadBankMode(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [walletUnlocked, completedReceipt]);
 
   // Load Dedicated Virtual Account details whenever Receive modal opens
@@ -484,9 +581,38 @@ export function WalletView({
   const filteredBanks = useMemo(() => {
     const q = bankSearchQuery.trim().toLowerCase();
     if (!q) return bankOptions;
-    const matches = bankOptions.filter((b) => b.name.toLowerCase().includes(q));
-    return matches.length > 0 ? matches : bankOptions;
+    return bankOptions.filter(
+      (b) => b.name.toLowerCase().includes(q) || b.code.toLowerCase().includes(q)
+    );
   }, [bankOptions, bankSearchQuery]);
+
+  // Keep withdrawBankCode synchronized with the visible filtered list so search never submits a hidden default bank code
+  useEffect(() => {
+    if (activeModal !== 'withdrawal' || filteredBanks.length === 0) return;
+    const stillVisible = filteredBanks.some((b) => b.code === withdrawBankCode);
+    if (!stillVisible) {
+      const firstMatch = filteredBanks[0];
+      setWithdrawBankCode(firstMatch.code);
+      setWithdrawBank(firstMatch.name);
+      setVerifiedBankHolder(null);
+      setActionError(null);
+    }
+  }, [activeModal, filteredBanks, withdrawBankCode]);
+
+  // Auto-resolve Nigerian NUBAN account holder name when 10 digits + bank are ready
+  useEffect(() => {
+    if (activeModal !== 'withdrawal') return;
+    const cleanAcct = withdrawAccount.replace(/\D/g, '');
+    if (cleanAcct.length !== 10 || !withdrawBankCode) return;
+    const resolveKey = `${withdrawBankCode}:${cleanAcct}`;
+    if (lastAutoResolveKeyRef.current === resolveKey) return;
+    const timer = window.setTimeout(() => {
+      lastAutoResolveKeyRef.current = resolveKey;
+      void handleResolveBankAccount(cleanAcct, withdrawBankCode, withdrawBank);
+    }, 350);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeModal, withdrawAccount, withdrawBankCode, withdrawBank]);
 
   const openModal = (mode: WalletActionMode, presetRecipient?: PublicProfile | null) => {
     setActionError(null);
@@ -497,6 +623,7 @@ export function WalletView({
     setManualVerifyRef('');
     setVerifiedBankHolder(null);
     setBankSearchQuery('');
+    lastAutoResolveKeyRef.current = '';
     setBankReceiveStatus(null);
     setUncreditedBankRefs([]);
     setIdempotencyKey(makeIdempotencyKey());
@@ -771,6 +898,10 @@ export function WalletView({
           notifyInChat,
         });
       } else if (activeModal === 'withdrawal') {
+        if (!verifiedBankHolder && providerStatus?.paystackMode === 'live') {
+          throw new Error('Verify the 10-digit bank account holder name first.');
+        }
+        const holderName = verifiedBankHolder?.accountName || currentUser.displayName;
         receipt = await onExecuteTransaction({
           idempotencyKey,
           type: 'withdrawal',
@@ -780,8 +911,29 @@ export function WalletView({
           bankName: withdrawBank,
           bankCode: withdrawBankCode,
           accountNumber: withdrawAccount,
-          accountHolderName: verifiedBankHolder?.accountName || currentUser.displayName,
+          accountHolderName: holderName,
           note: noteInput,
+        });
+        const savedEntry: RecentBankRecipient = {
+          bankCode: withdrawBankCode,
+          bankName: withdrawBank,
+          accountNumber: withdrawAccount,
+          accountName: holderName,
+          lastUsedMs: Date.now(),
+        };
+        setRecentBankRecipients((prev) => {
+          const next = [
+            savedEntry,
+            ...prev.filter(
+              (r) => !(r.bankCode === savedEntry.bankCode && r.accountNumber === savedEntry.accountNumber)
+            ),
+          ].slice(0, 5);
+          try {
+            localStorage.setItem(`jn_recent_banks_${currentUser.uid}`, JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+          return next;
         });
       } else if (activeModal === 'airtime') {
         receipt = await onExecuteTransaction({
@@ -1491,14 +1643,17 @@ export function WalletView({
           const limitNgn = bankModeInfo?.dailyLimitNgn || dailyBankTransferLimit || (isPro ? 1_000_000 : 100_000);
           const usedNgn = bankModeInfo?.dailyUsedNgn || 0;
           const pct = Math.min(100, Math.round((usedNgn / Math.max(1, limitNgn)) * 100));
+          const payoutBlocked = bankModeInfo && !bankModeInfo.payoutReady;
           return (
             <div className="rounded-2xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-semibold text-slate-700 flex items-center gap-1.5">
                   <span
                     className={`w-2 h-2 rounded-full ${
-                      mode === 'live'
+                      mode === 'live' && !payoutBlocked
                         ? 'bg-emerald-500'
+                        : mode === 'live' && payoutBlocked
+                        ? 'bg-amber-500'
                         : mode === 'test'
                         ? 'bg-amber-500'
                         : 'bg-slate-400'
@@ -1506,23 +1661,45 @@ export function WalletView({
                   />
                   <span>
                     {mode === 'live'
-                      ? 'Live Bank Transfers Active'
+                      ? payoutBlocked
+                        ? 'External Bank Payouts Paused'
+                        : 'Live Bank Transfers Active'
                       : mode === 'test'
                       ? 'Bank Transfer Test Mode'
                       : 'Bank Transfers Not Configured'}
                   </span>
                 </span>
-                {!isPro && onOpenPro && (
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={onOpenPro}
-                    className="font-bold text-amber-700 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                    disabled={refreshingBankMode}
+                    onClick={() => void loadBankMode(true)}
+                    title="Refresh live bank transfer status"
+                    className="text-slate-500 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                   >
-                    <Crown className="w-3 h-3" />
-                    <span>Upgrade Limit</span>
+                    <RefreshCw className={`w-3 h-3 ${refreshingBankMode ? 'animate-spin' : ''}`} />
                   </button>
-                )}
+                  {!isPro && onOpenPro && (
+                    <button
+                      type="button"
+                      onClick={onOpenPro}
+                      className="font-bold text-amber-700 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <Crown className="w-3 h-3" />
+                      <span>Upgrade Limit</span>
+                    </button>
+                  )}
+                </div>
               </div>
+              {bankModeInfo?.payoutStatusMessage && (payoutBlocked || bankModeInfo.isOwner) && (
+                <p
+                  className={`text-[11px] leading-relaxed ${
+                    payoutBlocked ? 'text-amber-800 font-medium' : 'text-emerald-700'
+                  }`}
+                >
+                  {bankModeInfo.payoutStatusMessage}
+                </p>
+              )}
               <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
                 <div
                   className="h-full bg-emerald-600 rounded-full transition-all"
@@ -1581,26 +1758,57 @@ export function WalletView({
             Quick Transfer to Friends
           </h2>
           <div className="flex gap-3 overflow-x-auto no-scrollbar">
-            {friends.map((person) => (
-              <button
-                key={person.uid}
-                type="button"
-                onClick={() => openModal('transfer', person)}
-                className="flex flex-col items-center gap-1.5 min-w-[68px] cursor-pointer group"
-              >
-                <Avatar
-                  src={person.avatarUrl}
-                  name={person.displayName}
-                  size="md"
-                  className="group-hover:ring-2 group-hover:ring-emerald-500 transition-all"
-                />
-                <span className="text-xs font-medium text-slate-700 truncate max-w-[68px]">
-                  {person.displayName.split(' ')[0]}
-                </span>
-              </button>
-            ))}
+            {friends.map((person) => {
+              const presenceInfo = formatPresenceStatus(person.uid, onlineUids, lastSeenByUid);
+              return (
+                <button
+                  key={person.uid}
+                  type="button"
+                  onClick={() => openModal('transfer', person)}
+                  title={presenceInfo.label}
+                  className="flex flex-col items-center gap-1.5 min-w-[68px] cursor-pointer group"
+                >
+                  <Avatar
+                    src={person.avatarUrl}
+                    name={person.displayName}
+                    size="md"
+                    presence={presenceInfo.isOnline ? 'online' : 'offline'}
+                    className="group-hover:ring-2 group-hover:ring-emerald-500 transition-all"
+                  />
+                  <span className="text-xs font-medium text-slate-700 truncate max-w-[68px]">
+                    {person.displayName.split(' ')[0]}
+                  </span>
+                  <span
+                    className={`text-[10px] leading-none ${
+                      presenceInfo.isOnline ? 'text-emerald-600 font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    {presenceInfo.shortLabel}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
+      )}
+
+      {/* Ajo Savings Circles & Bill Splitting Quick Access */}
+      {onCreateAjoCircle && onContributeAjoRound && onCreateBillSplit && onPayBillSplitShare && (
+        <AjoAndSplitPanel
+          currentUser={currentUser}
+          profiles={profiles}
+          ajoCircles={ajoCircles}
+          billSplits={billSplits}
+          pinSet={settings.pinSet}
+          hasBiometric={hasBiometric}
+          onVerifyBiometric={
+            onVerifyBiometric ? async () => (await onVerifyBiometric()) || null : undefined
+          }
+          onCreateBillSplit={onCreateBillSplit}
+          onPayBillSplitShare={onPayBillSplitShare}
+          onCreateAjoCircle={onCreateAjoCircle}
+          onContributeAjoRound={onContributeAjoRound}
+        />
       )}
 
       {/* G. Complete Transaction History (Completed, Pending, Failed, Cancelled) */}
@@ -2237,35 +2445,175 @@ export function WalletView({
                 {/* Transfer to Any Nigerian Bank */}
                 {activeModal === 'withdrawal' && (
                   <div className="space-y-3">
+                    {bankModeInfo && !bankModeInfo.payoutReady && bankModeInfo.mode === 'live' && (
+                      <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="font-bold">External Bank Payout Notice</p>
+                          <button
+                            type="button"
+                            disabled={refreshingBankMode}
+                            onClick={() => void loadBankMode(true)}
+                            className="text-[11px] font-semibold text-amber-900 underline inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${refreshingBankMode ? 'animate-spin' : ''}`} />
+                            <span>Recheck</span>
+                          </button>
+                        </div>
+                        <p className="leading-relaxed">{bankModeInfo.payoutStatusMessage}</p>
+                      </div>
+                    )}
+
+                    {wallet.balance <= 0 && (
+                      <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3 text-xs">
+                        <div>
+                          <p className="font-bold text-slate-900">Your JN Wallet is ₦0.00</p>
+                          <p className="text-slate-600">Add money to your wallet before transferring to a bank.</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openModal('topup')}
+                          className="min-h-[36px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold shrink-0 cursor-pointer"
+                        >
+                          Add Money
+                        </button>
+                      </div>
+                    )}
+
+                    {recentBankRecipients.length > 0 && (
+                      <div>
+                        <p className="text-[11px] font-semibold text-slate-500 mb-1.5">
+                          Recent Bank Recipients
+                        </p>
+                        <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
+                          {recentBankRecipients.map((rec) => (
+                            <button
+                              key={`${rec.bankCode}_${rec.accountNumber}`}
+                              type="button"
+                              onClick={() => {
+                                setBankSearchQuery('');
+                                setWithdrawBankCode(rec.bankCode);
+                                setWithdrawBank(rec.bankName);
+                                setWithdrawAccount(rec.accountNumber);
+                                lastAutoResolveKeyRef.current = `${rec.bankCode}:${rec.accountNumber}`;
+                                setVerifiedBankHolder({
+                                  accountName: rec.accountName,
+                                  accountNumber: rec.accountNumber,
+                                  bankCode: rec.bankCode,
+                                  bankName: rec.bankName,
+                                });
+                                setActionError(null);
+                              }}
+                              className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:border-emerald-500 hover:bg-emerald-50/60 text-left shrink-0 cursor-pointer transition-colors"
+                            >
+                              <p className="text-[11px] font-bold text-slate-900 truncate max-w-[140px]">
+                                {rec.accountName}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono truncate max-w-[140px]">
+                                {rec.bankName} · {rec.accountNumber}
+                              </p>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <div>
+                      <p className="text-[11px] font-semibold text-slate-500 mb-1.5">Popular Banks</p>
+                      <div className="flex flex-wrap gap-1.5 mb-2.5">
+                        {[
+                          { label: 'OPay', code: '999992' },
+                          { label: 'PalmPay', code: '999991' },
+                          { label: 'Moniepoint', code: '50515' },
+                          { label: 'Kuda', code: '50211' },
+                          { label: 'Access', code: '044' },
+                          { label: 'GTBank', code: '058' },
+                          { label: 'Zenith', code: '057' },
+                          { label: 'First Bank', code: '011' },
+                          { label: 'UBA', code: '033' },
+                        ].map((chip) => {
+                          const selected = withdrawBankCode === chip.code;
+                          const matchedBank = bankOptions.find((b) => b.code === chip.code);
+                          return (
+                            <button
+                              key={chip.code}
+                              type="button"
+                              onClick={() => {
+                                setBankSearchQuery('');
+                                setWithdrawBankCode(chip.code);
+                                setWithdrawBank(matchedBank?.name || chip.label);
+                                setVerifiedBankHolder(null);
+                                lastAutoResolveKeyRef.current = '';
+                                setActionError(null);
+                              }}
+                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border cursor-pointer transition-colors ${
+                                selected
+                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                              }`}
+                            >
+                              {chip.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Search & Select Nigerian Bank ({bankOptions.length} banks supported)
+                        All Nigerian Banks ({bankOptions.length} supported)
                       </label>
-                      <input
-                        type="text"
-                        value={bankSearchQuery}
-                        onChange={(e) => setBankSearchQuery(e.target.value)}
-                        placeholder="Filter bank (e.g. OPay, GTBank, Access, Zenith, Moniepoint)"
-                        className="w-full min-h-[40px] px-3.5 mb-2 rounded-xl border border-slate-200 bg-white text-xs"
-                      />
-                      <select
-                        value={withdrawBankCode}
-                        onChange={(e) => {
-                          const code = e.target.value;
-                          const matched = bankOptions.find((b) => b.code === code);
-                          setWithdrawBankCode(code);
-                          setWithdrawBank(matched?.name || 'Nigerian Bank');
-                          setVerifiedBankHolder(null);
-                        }}
-                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm"
-                      >
-                        {filteredBanks.map((bank) => (
-                          <option key={bank.code} value={bank.code}>
-                            {bank.name}
-                          </option>
-                        ))}
-                      </select>
+                      <div className="relative mb-2">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={bankSearchQuery}
+                          onChange={(e) => setBankSearchQuery(e.target.value)}
+                          placeholder="Search bank name (e.g. OPay, Zenith, Sterling, Jaiz)"
+                          className="w-full min-h-[40px] pl-8 pr-8 rounded-xl border border-slate-200 bg-white text-xs"
+                        />
+                        {bankSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setBankSearchQuery('')}
+                            aria-label="Clear bank filter"
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      {filteredBanks.length === 0 ? (
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                          <span>No bank matched &ldquo;{bankSearchQuery}&rdquo;.</span>
+                          <button
+                            type="button"
+                            onClick={() => setBankSearchQuery('')}
+                            className="font-semibold text-emerald-700 hover:underline cursor-pointer"
+                          >
+                            Show all
+                          </button>
+                        </div>
+                      ) : (
+                        <select
+                          value={withdrawBankCode}
+                          onChange={(e) => {
+                            const code = e.target.value;
+                            const matched = bankOptions.find((b) => b.code === code);
+                            setWithdrawBankCode(code);
+                            setWithdrawBank(matched?.name || 'Nigerian Bank');
+                            setVerifiedBankHolder(null);
+                            lastAutoResolveKeyRef.current = '';
+                            setActionError(null);
+                          }}
+                          className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm font-medium text-slate-900"
+                        >
+                          {filteredBanks.map((bank) => (
+                            <option key={bank.code} value={bank.code}>
+                              {bank.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
+
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                         10-Digit NUBAN Account Number
@@ -2281,6 +2629,8 @@ export function WalletView({
                             const digits = e.target.value.replace(/\D/g, '').slice(0, 10);
                             setWithdrawAccount(digits);
                             setVerifiedBankHolder(null);
+                            lastAutoResolveKeyRef.current = '';
+                            setActionError(null);
                           }}
                           placeholder="0123456789"
                           className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono-num text-sm"
@@ -2288,12 +2638,21 @@ export function WalletView({
                         <button
                           type="button"
                           disabled={resolvingBankAccount || withdrawAccount.length !== 10}
-                          onClick={() => void handleResolveBankAccount()}
-                          className="min-h-[44px] px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                          onClick={() => {
+                            lastAutoResolveKeyRef.current = `${withdrawBankCode}:${withdrawAccount}`;
+                            void handleResolveBankAccount();
+                          }}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60 inline-flex items-center gap-1.5"
                         >
-                          {resolvingBankAccount ? 'Verifying...' : 'Verify Name'}
+                          {resolvingBankAccount && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          <span>{resolvingBankAccount ? 'Verifying...' : 'Verify Name'}</span>
                         </button>
                       </div>
+                      {withdrawAccount.length > 0 && withdrawAccount.length < 10 && (
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Enter {10 - withdrawAccount.length} more digit(s) to auto-verify recipient name.
+                        </p>
+                      )}
                     </div>
 
                     {verifiedBankHolder && (
@@ -2306,7 +2665,7 @@ export function WalletView({
                             {verifiedBankHolder.accountName}
                           </p>
                           <p className="text-[11px] text-slate-600 font-mono">
-                            {verifiedBankHolder.bankName} · {verifiedBankHolder.accountNumber}
+                            {verifiedBankHolder.bankName || withdrawBank} · {verifiedBankHolder.accountNumber}
                           </p>
                         </div>
                         <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
@@ -2680,7 +3039,11 @@ export function WalletView({
                     submitting ||
                     biometricBusy ||
                     (activeModal !== 'topup' && !settings.pinSet && !hasBiometricEnrolled) ||
-                    (activeModal === 'transfer' && !confirmedRecipient)
+                    (activeModal === 'transfer' && !confirmedRecipient) ||
+                    (activeModal === 'withdrawal' &&
+                      (withdrawAccount.length !== 10 ||
+                        resolvingBankAccount ||
+                        (providerStatus?.paystackMode === 'live' && !verifiedBankHolder)))
                   }
                   className="w-full min-h-[48px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
                 >

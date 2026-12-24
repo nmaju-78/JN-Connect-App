@@ -10,7 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import type { PublicProfile } from '../types';
-import { Avatar } from './Avatar';
+import { Avatar, formatPresenceStatus } from './Avatar';
 import { ProBadge } from './ProBadge';
 
 interface FindFriendsViewProps {
@@ -18,6 +18,7 @@ interface FindFriendsViewProps {
   profiles: PublicProfile[];
   followingIds: Set<string>;
   onlineUids?: Set<string>;
+  lastSeenByUid?: Record<string, number>;
   proUids?: Set<string>;
   onToggleFollow: (target: PublicProfile) => Promise<void>;
   onOpenChat: (target: PublicProfile) => void;
@@ -32,6 +33,7 @@ export function FindFriendsView({
   profiles,
   followingIds,
   onlineUids,
+  lastSeenByUid,
   proUids,
   onToggleFollow,
   onOpenChat,
@@ -155,7 +157,8 @@ export function FindFriendsView({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4">
             {filtered.map((person) => {
               const isFollowing = followingIds.has(person.uid);
-              const isOnline = Boolean(onlineUids?.has(person.uid));
+              const presenceInfo = formatPresenceStatus(person.uid, onlineUids, lastSeenByUid);
+              const isOnline = presenceInfo.isOnline;
               const busy = pendingUid === person.uid;
 
               return (
@@ -168,12 +171,12 @@ export function FindFriendsView({
                     onClick={() => onViewProfile(person)}
                     className="flex items-start gap-3 text-left cursor-pointer"
                   >
-                    <div className="relative shrink-0">
-                      <Avatar src={person.avatarUrl} name={person.displayName} size="lg" />
-                      {isOnline && (
-                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-500 ring-2 ring-white" />
-                      )}
-                    </div>
+                    <Avatar
+                      src={person.avatarUrl}
+                      name={person.displayName}
+                      size="lg"
+                      presence={isOnline ? 'online' : 'offline'}
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <p className="font-display font-bold text-sm text-slate-900 truncate">
@@ -181,7 +184,22 @@ export function FindFriendsView({
                         </p>
                         <ProBadge uid={person.uid} proUids={proUids} size="xs" />
                       </div>
-                      <p className="text-xs text-slate-500 truncate">@{person.handle}</p>
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500">
+                        <span className="truncate">@{person.handle}</span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                            isOnline ? 'text-emerald-600' : 'text-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              isOnline ? 'bg-emerald-500' : 'bg-slate-300'
+                            }`}
+                          />
+                          <span>{presenceInfo.shortLabel}</span>
+                        </span>
+                      </div>
                       {person.location && (
                         <p className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5 truncate">
                           <MapPin className="w-3 h-3 shrink-0" />

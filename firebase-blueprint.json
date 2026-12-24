@@ -54,6 +54,7 @@
         "followersCount": { "type": "number" },
         "followingCount": { "type": "number" },
         "postsCount": { "type": "number" },
+        "pinnedPostId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -218,10 +219,28 @@
         "likesCount": { "type": "number" },
         "reactionCounts": { "type": "object" },
         "commentsCount": { "type": "number" },
+        "repostsCount": { "type": "number" },
+        "edited": { "type": "boolean" },
+        "pollQuestion": { "type": "string", "maxLength": 180 },
+        "pollOptions": { "type": "array" },
+        "pollCounts": { "type": "object" },
+        "repostOfId": { "type": "string", "maxLength": 128 },
+        "repostAuthorUid": { "type": "string", "maxLength": 128 },
+        "repostAuthorName": { "type": "string", "maxLength": 60 },
+        "repostAuthorHandle": { "type": "string", "maxLength": 24 },
+        "repostAuthorAvatar": { "type": "string", "maxLength": 400000 },
+        "repostCaption": { "type": "string", "maxLength": 600 },
+        "repostMediaType": { "type": "string", "enum": ["text", "photo", "video"] },
+        "repostMediaUrl": { "type": "string", "maxLength": 600000 },
         "musicTitle": { "type": "string", "maxLength": 100 },
         "musicArtist": { "type": "string", "maxLength": 80 },
         "musicUrl": { "type": "string", "maxLength": 600000 },
         "musicSource": { "type": "string", "enum": ["", "file", "online", "library"] },
+        "duetOfId": { "type": "string", "maxLength": 128 },
+        "duetMode": { "type": "string", "enum": ["", "duet", "stitch"] },
+        "duetAuthorName": { "type": "string", "maxLength": 60 },
+        "duetAuthorHandle": { "type": "string", "maxLength": 24 },
+        "duetMediaUrl": { "type": "string", "maxLength": 600000 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -254,9 +273,21 @@
       },
       "required": ["uid", "postId", "createdAt"]
     },
+    "PostPollVote": {
+      "title": "PostPollVote",
+      "description": "Per-user poll vote marker inside a post subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "optionIndex": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "postId", "optionIndex", "createdAt"]
+    },
     "PostComment": {
       "title": "PostComment",
-      "description": "User comment inside a post subcollection.",
+      "description": "User comment inside a post subcollection supporting replies and likes.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -266,9 +297,39 @@
         "authorHandle": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]{3,24}$" },
         "authorAvatar": { "type": "string", "maxLength": 400000 },
         "text": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "replyToAuthorName": { "type": "string", "maxLength": 60 },
+        "likesCount": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "postId", "authorUid", "authorName", "authorHandle", "authorAvatar", "text", "createdAt"]
+    },
+    "CommentLike": {
+      "title": "CommentLike",
+      "description": "Per-user like marker on a post comment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "commentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "commentId", "createdAt"]
+    },
+    "PostReport": {
+      "title": "PostReport",
+      "description": "User safety report submitted against a feed post.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postAuthorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "enum": ["Spam or misleading", "Harassment or hate", "Scam or fraud", "Inappropriate content", "Other"] },
+        "details": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["submitted"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "postId", "postAuthorUid", "reporterUid", "reason", "details", "status", "createdAt"]
     },
     "FollowRelation": {
       "title": "FollowRelation",
@@ -668,10 +729,10 @@
         "actorName": { "type": "string", "maxLength": 60 },
         "actorHandle": { "type": "string", "maxLength": 24 },
         "actorAvatar": { "type": "string", "maxLength": 400000 },
-        "type": { "type": "string", "enum": ["like", "comment", "follow", "message", "call", "wallet", "group", "pro", "system"] },
+        "type": { "type": "string", "enum": ["like", "comment", "follow", "message", "call", "wallet", "group", "pro", "market", "ajo", "spray", "system"] },
         "title": { "type": "string", "maxLength": 100 },
         "body": { "type": "string", "maxLength": 240 },
-        "targetTab": { "type": "string", "enum": ["feed", "live", "pages", "reels", "wallet", "messages", "profile", "settings", "friends", "notifications", "pro"] },
+        "targetTab": { "type": "string", "enum": ["feed", "explore", "market", "live", "pages", "reels", "wallet", "messages", "profile", "settings", "friends", "notifications", "rewards", "pro"] },
         "targetRefId": { "type": "string", "maxLength": 128 },
         "isRead": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -792,9 +853,21 @@
       "schema": { "$ref": "#/entities/PostLike" },
       "description": "Post like markers stored per user."
     },
+    "/posts/{postId}/pollVotes/{userId}": {
+      "schema": { "$ref": "#/entities/PostPollVote" },
+      "description": "Post poll vote markers stored per user."
+    },
     "/posts/{postId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/PostComment" },
       "description": "Comments attached to a social post or reel."
+    },
+    "/posts/{postId}/comments/{commentId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/CommentLike" },
+      "description": "Per-user likes on post comments."
+    },
+    "/postReports/{reportId}": {
+      "schema": { "$ref": "#/entities/PostReport" },
+      "description": "Safety reports filed by users against feed posts."
     },
     "/follows/{followId}": {
       "schema": { "$ref": "#/entities/FollowRelation" },

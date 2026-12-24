@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Camera,
   Check,
+  ExternalLink,
   Eye,
   EyeOff,
   Loader2,
@@ -93,6 +94,13 @@ export function AuthGate({
     loadRememberedAccounts().length > 0 ? 'login_menu' : 'register_menu'
   );
   const [isLoginPhoneFlow, setIsLoginPhoneFlow] = useState(false);
+  const [isEmbeddedPreview] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  });
 
   // Phone inputs (Nigeria +234 default)
   const [countryDialCode, setCountryDialCode] = useState('+234');
@@ -292,6 +300,24 @@ export function AuthGate({
                     ? 'Log In With Gmail / Email'
                     : 'Reset Password'}
                 </h2>
+              </div>
+            )}
+
+            {isEmbeddedPreview && (
+              <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-2 leading-relaxed">
+                <p>
+                  Running inside an embedded preview frame. Browsers often block Google sign-in popups or third-party storage here—use{' '}
+                  <span className="font-semibold">Email &amp; Password</span> below, or open the app in a full browser tab.
+                </p>
+                <a
+                  href={typeof window !== 'undefined' ? window.location.href : '/'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-1.5 w-full min-h-[36px] px-3 rounded-lg bg-amber-900 hover:bg-amber-950 text-white font-semibold text-xs transition-colors"
+                >
+                  <span>Open Preview in New Tab</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
               </div>
             )}
 

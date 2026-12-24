@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BarChart2,
   CheckCircle2,
   Film,
   Globe,
   ImagePlus,
   Loader2,
+  Plus,
   RefreshCw,
   RotateCcw,
   Type,
@@ -18,9 +20,18 @@ import {
   preparePhotoForPost,
   uploadVideoFile,
 } from '../lib/media';
+import { VALIDATION } from '../lib/validation';
 import type { MediaType, MusicSource, Page, PostCategory, PublicProfile } from '../types';
 import { Avatar } from './Avatar';
 import { MusicPicker, type MusicSelection } from './MusicPicker';
+
+export interface ComposeDuetTarget {
+  postId: string;
+  mode: 'duet' | 'stitch';
+  authorName: string;
+  authorHandle: string;
+  mediaUrl: string;
+}
 
 interface ComposeModalProps {
   open: boolean;
@@ -28,6 +39,8 @@ interface ComposeModalProps {
   currentUser?: PublicProfile | null;
   ownedPages?: Page[];
   defaultPageId?: string | null;
+  initialCaption?: string;
+  duetTarget?: ComposeDuetTarget | null;
   onClose: () => void;
   onPublish: (input: {
     caption: string;
@@ -39,7 +52,14 @@ interface ComposeModalProps {
     musicArtist?: string;
     musicUrl?: string;
     musicSource?: MusicSource;
-  }) => Promise<void>;
+    pollQuestion?: string;
+    pollOptions?: string[];
+    duetOfId?: string;
+    duetMode?: 'duet' | 'stitch';
+    duetAuthorName?: string;
+    duetAuthorHandle?: string;
+    duetMediaUrl?: string;
+  }) => Promise<string | void>;
 }
 
 export function ComposeModal({
@@ -48,14 +68,17 @@ export function ComposeModal({
   currentUser,
   ownedPages = [],
   defaultPageId = null,
+  initialCaption = '',
+  duetTarget = null,
   onClose,
   onPublish,
 }: ComposeModalProps) {
-  const [mediaType, setMediaType] = useState<MediaType>(defaultMediaType);
-  const [showMediaTray, setShowMediaTray] = useState<boolean>(defaultMediaType !== 'text');
+  const [mediaType, setMediaType] = useState<MediaType>(duetTarget ? 'video' : defaultMediaType);
+  const [showMediaTray, setShowMediaTray] = useState<boolean>(Boolean(duetTarget) || defaultMediaType !== 'text');
   const [category, setCategory] = useState<PostCategory>(
-    defaultMediaType === 'video' ? 'Reel' : defaultMediaType === 'text' ? 'Update' : 'Moment'
+    duetTarget || defaultMediaType === 'video' ? 'Reel' : defaultMediaType === 'text' ? 'Update' : 'Moment'
   );
+  const [duetMode, setDuetMode] = useState<'duet' | 'stitch'>(duetTarget?.mode || 'duet');
   const [selectedPageId, setSelectedPageId] = useState<string>(defaultPageId || '');
   const [caption, setCaption] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -68,6 +91,9 @@ export function ComposeModal({
   const [previewWarning, setPreviewWarning] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [musicSelection, setMusicSelection] = useState<MusicSelection | null>(null);
+  const [showPollBuilder, setShowPollBuilder] = useState(false);
+  const [pollQuestion, setPollQuestion] = useState('');
+  const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
 
   const anyMediaInputRef = useRef<HTMLInputElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -76,16 +102,26 @@ export function ComposeModal({
 
   useEffect(() => {
     if (open) {
-      setMediaType(defaultMediaType);
-      setShowMediaTray(defaultMediaType !== 'text');
+      const nextMediaType = duetTarget ? 'video' : defaultMediaType;
+      setMediaType(nextMediaType);
+      setShowMediaTray(Boolean(duetTarget) || nextMediaType !== 'text');
       setCategory(
-        defaultMediaType === 'video' ? 'Reel' : defaultMediaType === 'text' ? 'Update' : 'Moment'
+        nextMediaType === 'video' ? 'Reel' : nextMediaType === 'text' ? 'Update' : 'Moment'
       );
+      setDuetMode(duetTarget?.mode || 'duet');
       setSelectedPageId(defaultPageId || '');
+      if (initialCaption) {
+        setCaption(initialCaption);
+      } else if (duetTarget) {
+        setCaption(`${duetTarget.mode === 'stitch' ? 'Stitching' : 'Duet with'} @${duetTarget.authorHandle} `);
+      }
       setMusicSelection(null);
+      setShowPollBuilder(false);
+      setPollQuestion('');
+      setPollOptions(['', '']);
       setError(null);
     }
-  }, [open, defaultMediaType, defaultPageId]);
+  }, [open, defaultMediaType, defaultPageId, initialCaption, duetTarget]);
 
   // Revoke object URL only when previewUrl changes or clears
   useEffect(() => {
@@ -224,9 +260,27 @@ export function ComposeModal({
     }
   };
 
+  const handleDockPollClick = () => {
+    if (publishing) return;
+    setError(null);
+    setShowPollBuilder((prev) => {
+      const next = !prev;
+      if (!next) {
+        setPollQuestion('');
+        setPollOptions(['', '']);
+      } else {
+        setCategory('Update');
+      }
+      return next;
+    });
+  };
+
   const handleClose = () => {
     abortControllerRef.current?.abort();
     clearSelectedMedia(defaultMediaType !== 'text');
+    setShowPollBuilder(false);
+    setPollQuestion('');
+    setPollOptions(['', '']);
     onClose();
   };
 
@@ -236,18 +290,40 @@ export function ComposeModal({
       : mediaType
     : 'text';
 
-  const canSubmit = !publishing && (Boolean(caption.trim()) || Boolean(selectedFile) || Boolean(uploadedMediaUrl));
+  const cleanedPollOptions = Array.from(
+    new Set(pollOptions.map((o) => o.trim()).filter(Boolean))
+  );
+  const hasValidPoll =
+    showPollBuilder && pollQuestion.trim().length >= 3 && cleanedPollOptions.length >= 2;
+
+  const canSubmit =
+    !publishing &&
+    (Boolean(caption.trim()) ||
+      Boolean(selectedFile) ||
+      Boolean(uploadedMediaUrl) ||
+      hasValidPoll);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    if (!caption.trim() && !selectedFile && !uploadedMediaUrl) {
-      setError('Write something or add a photo/video before posting.');
+    if (showPollBuilder) {
+      if (pollQuestion.trim().length < 3) {
+        setError('Enter a poll question (at least 3 characters).');
+        return;
+      }
+      if (cleanedPollOptions.length < 2) {
+        setError('Add at least 2 unique poll options.');
+        return;
+      }
+    }
+
+    if (!caption.trim() && !selectedFile && !uploadedMediaUrl && !showPollBuilder) {
+      setError('Write something, add a photo/video, or attach a poll before posting.');
       return;
     }
 
-    if (showMediaTray && !selectedFile && !uploadedMediaUrl && !caption.trim()) {
+    if (showMediaTray && !selectedFile && !uploadedMediaUrl && !caption.trim() && !showPollBuilder) {
       setError(`Choose a ${mediaType === 'video' ? 'video' : 'photo'} or write a post.`);
       return;
     }
@@ -297,9 +373,15 @@ export function ComposeModal({
       setStatusLabel('Publishing to feed...');
       await onPublish({
         caption: caption.trim(),
-        mediaType: effectiveMediaType,
-        mediaUrl: effectiveMediaType === 'text' ? '' : finalMediaUrl,
-        category: effectiveMediaType === 'text' ? (category === 'Reel' ? 'Update' : category) : category,
+        mediaType: duetTarget ? 'video' : effectiveMediaType,
+        mediaUrl: (duetTarget ? 'video' : effectiveMediaType) === 'text' ? '' : finalMediaUrl,
+        category: duetTarget
+          ? 'Reel'
+          : effectiveMediaType === 'text'
+          ? category === 'Reel'
+            ? 'Update'
+            : category
+          : category,
         page: targetPage,
         ...(effectiveMediaType === 'photo' && musicSelection?.musicUrl
           ? {
@@ -309,10 +391,28 @@ export function ComposeModal({
               musicSource: musicSelection.musicSource,
             }
           : {}),
+        ...(showPollBuilder && hasValidPoll
+          ? {
+              pollQuestion: pollQuestion.trim(),
+              pollOptions: cleanedPollOptions.slice(0, 4),
+            }
+          : {}),
+        ...(duetTarget
+          ? {
+              duetOfId: duetTarget.postId,
+              duetMode,
+              duetAuthorName: duetTarget.authorName,
+              duetAuthorHandle: duetTarget.authorHandle,
+              duetMediaUrl: duetTarget.mediaUrl,
+            }
+          : {}),
       });
 
       setCaption('');
       setMusicSelection(null);
+      setShowPollBuilder(false);
+      setPollQuestion('');
+      setPollOptions(['', '']);
       clearSelectedMedia(false);
       onClose();
     } catch (err) {
@@ -429,6 +529,76 @@ export function ComposeModal({
                       ))}
                     </select>
                   )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Duet / Stitch Reference Banner */}
+          {duetTarget && (
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-emerald-900">
+                    {duetMode === 'duet' ? 'Duet' : 'Stitch'} with @{duetTarget.authorHandle}
+                  </p>
+                  <p className="text-[11px] text-emerald-700 truncate">
+                    Upload your reaction video to pair with {duetTarget.authorName}&apos;s reel
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 p-0.5 bg-white rounded-xl border border-emerald-200 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setDuetMode('duet')}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                      duetMode === 'duet'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Duet
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDuetMode('stitch')}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                      duetMode === 'stitch'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Stitch
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="rounded-xl overflow-hidden bg-black aspect-[9/12] relative">
+                  <video
+                    src={duetTarget.mediaUrl}
+                    muted
+                    playsInline
+                    preload="metadata"
+                    className="w-full h-full object-cover opacity-90"
+                  />
+                  <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 rounded-md bg-black/70 text-white text-[10px] font-semibold">
+                    @{duetTarget.authorHandle}
+                  </span>
+                </div>
+                <div className="rounded-xl overflow-hidden bg-slate-900 aspect-[9/12] relative flex items-center justify-center text-white/75 text-[11px] font-semibold text-center p-2">
+                  {previewUrl && mediaType === 'video' ? (
+                    <video
+                      src={previewUrl}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <span>Your video clip appears here</span>
+                  )}
+                  <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-semibold">
+                    You
+                  </span>
                 </div>
               </div>
             </div>
@@ -587,6 +757,76 @@ export function ComposeModal({
             />
           )}
 
+          {showPollBuilder && (
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-800">
+                  <BarChart2 className="w-4 h-4" />
+                  <span>Post Poll</span>
+                </div>
+                {!publishing && (
+                  <button
+                    type="button"
+                    onClick={handleDockPollClick}
+                    className="text-xs font-semibold text-slate-500 hover:text-rose-600 cursor-pointer"
+                  >
+                    Remove Poll
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                disabled={publishing}
+                maxLength={VALIDATION.POLL_QUESTION_MAX}
+                value={pollQuestion}
+                onChange={(e) => setPollQuestion(e.target.value)}
+                placeholder="Ask a question..."
+                className="w-full min-h-[40px] px-3 rounded-xl bg-white border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-emerald-600"
+              />
+              <div className="space-y-2">
+                {pollOptions.map((opt, idx) => (
+                  <div key={idx} className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      disabled={publishing}
+                      maxLength={VALIDATION.POLL_OPTION_MAX}
+                      value={opt}
+                      onChange={(e) =>
+                        setPollOptions((prev) =>
+                          prev.map((item, i) => (i === idx ? e.target.value : item))
+                        )
+                      }
+                      placeholder={`Option ${idx + 1}${idx >= 2 ? ' (optional)' : ''}`}
+                      className="flex-1 min-h-[38px] px-3 rounded-xl bg-white border border-slate-200 text-xs text-slate-900 focus:outline-none focus:border-emerald-600"
+                    />
+                    {pollOptions.length > 2 && !publishing && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPollOptions((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={`Remove option ${idx + 1}`}
+                        className="w-8 h-8 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600 flex items-center justify-center cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+              {pollOptions.length < 4 && !publishing && (
+                <button
+                  type="button"
+                  onClick={() => setPollOptions((prev) => [...prev, ''])}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add choice ({pollOptions.length}/4)</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Facebook "Add to your post" Action Dock */}
           <div className="rounded-2xl border border-slate-200 px-3.5 py-2 flex items-center justify-between gap-2 bg-white">
             <span className="text-xs sm:text-sm font-semibold text-slate-800 whitespace-nowrap">
@@ -620,6 +860,20 @@ export function ComposeModal({
               >
                 <Film className="w-5 h-5 text-rose-600 shrink-0" />
                 <span className="hidden sm:inline">Video</span>
+              </button>
+              <button
+                type="button"
+                disabled={publishing}
+                onClick={handleDockPollClick}
+                title="Add Poll"
+                className={`min-h-[40px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  showPollBuilder
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'hover:bg-slate-100 text-slate-700'
+                }`}
+              >
+                <BarChart2 className="w-5 h-5 text-amber-600 shrink-0" />
+                <span className="hidden sm:inline">Poll</span>
               </button>
               {showMediaTray && (
                 <button

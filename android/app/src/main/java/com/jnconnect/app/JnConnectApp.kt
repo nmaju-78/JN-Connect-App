@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.ChatBubble
@@ -69,6 +70,7 @@ import com.jnconnect.app.ui.screens.JnOpeningLogoScreen
 import com.jnconnect.app.ui.screens.ComposeBottomSheet
 import com.jnconnect.app.ui.screens.CreateStoryBottomSheet
 import com.jnconnect.app.ui.screens.FeedScreen
+import com.jnconnect.app.ui.screens.JnAiAssistantDialog
 import com.jnconnect.app.ui.screens.LiveScreen
 import com.jnconnect.app.ui.screens.MessagesScreen
 import com.jnconnect.app.ui.screens.PagesScreen
@@ -115,6 +117,7 @@ fun JnConnectRoot(
     var openProfileEditor by remember { mutableStateOf(false) }
     var incomingCall by remember { mutableStateOf<ChatCallEvent?>(null) }
     var activeCall by remember { mutableStateOf<ActiveCallSession?>(null) }
+    var aiAssistantOpen by remember { mutableStateOf(false) }
     val loggedCallIds = remember { mutableSetOf<String>() }
 
     val firebaseUser = state.firebaseUser
@@ -252,74 +255,113 @@ fun JnConnectRoot(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
                         text = "JN CONNECT",
                         fontWeight = FontWeight.ExtraBold,
-                        fontSize = 18.sp,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        softWrap = false,
                         color = Slate900,
                         modifier = Modifier.clickable { viewModel.selectTab(AppTab.FEED) }
                     )
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { viewModel.selectTab(AppTab.FRIENDS) }) {
-                            Icon(
-                                imageVector = Icons.Default.PersonAdd,
-                                contentDescription = "Add Friends",
-                                tint = if (state.activeTab == AppTab.FRIENDS) Emerald600 else Slate500
-                            )
-                        }
-
-                        IconButton(onClick = { viewModel.openPages(null) }) {
-                            Icon(
-                                imageVector = Icons.Default.Flag,
-                                contentDescription = "Pages",
-                                tint = if (state.activeTab == AppTab.PAGES) Emerald600 else Slate500
-                            )
-                        }
-
-                        IconButton(onClick = { viewModel.selectTab(AppTab.LIVE) }) {
-                            Icon(
-                                imageVector = Icons.Default.Sensors,
-                                contentDescription = "Live",
-                                tint = if (state.activeTab == AppTab.LIVE || activeLiveCount > 0) Color(0xFFE11D48) else Slate500
-                            )
-                        }
-
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Emerald50,
-                            modifier = Modifier.clickable { viewModel.selectTab(AppTab.WALLET) }
+                            shape = RoundedCornerShape(9.dp),
+                            color = Slate900,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clickable { aiAssistantOpen = true }
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Emerald700, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = "Wallet",
-                                    color = Emerald700,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = "JN AI Assistant",
+                                    tint = Color(0xFF34D399),
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         }
 
-                        IconButton(onClick = {
-                            settingsSection = SettingsSection.MENU
-                            viewModel.selectTab(AppTab.SETTINGS)
-                        }) {
-                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Slate500)
+                        IconButton(
+                            onClick = { viewModel.selectTab(AppTab.FRIENDS) },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PersonAdd,
+                                contentDescription = "Add Friends",
+                                tint = if (state.activeTab == AppTab.FRIENDS) Emerald600 else Slate500,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { viewModel.openPages(null) },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Flag,
+                                contentDescription = "Pages",
+                                tint = if (state.activeTab == AppTab.PAGES) Emerald600 else Slate500,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { viewModel.selectTab(AppTab.LIVE) },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Sensors,
+                                contentDescription = "Live",
+                                tint = if (state.activeTab == AppTab.LIVE || activeLiveCount > 0) Color(0xFFE11D48) else Slate500,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = Emerald50,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clickable { viewModel.selectTab(AppTab.WALLET) }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.AccountBalanceWallet,
+                                    contentDescription = "Wallet",
+                                    tint = Emerald700,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = {
+                                settingsSection = SettingsSection.MENU
+                                viewModel.selectTab(AppTab.SETTINGS)
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "Settings",
+                                tint = Slate500,
+                                modifier = Modifier.size(19.dp)
+                            )
                         }
 
                         UserAvatar(
                             avatarUrl = profile.avatarUrl,
                             name = profile.displayName,
-                            size = 32.dp,
+                            size = 30.dp,
                             modifier = Modifier.clickable { viewModel.openProfile(profile) }
                         )
                     }
@@ -856,6 +898,14 @@ fun JnConnectRoot(
                     }
                 }
             }
+        )
+    }
+
+    if (aiAssistantOpen) {
+        JnAiAssistantDialog(
+            currentUser = profile,
+            repository = viewModel.repository,
+            onDismiss = { aiAssistantOpen = false }
         )
     }
 }

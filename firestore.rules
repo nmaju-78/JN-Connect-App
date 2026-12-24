@@ -100,7 +100,7 @@ service cloud.firestore {
           'uid', 'handle', 'displayName', 'bio', 'work', 'school', 'relationshipStatus',
           'avatarUrl', 'coverUrl', 'location', 'accountNumber',
           'privacyBio', 'privacyWork', 'privacySchool', 'privacyRelationship', 'privacyLocation',
-          'isPublic', 'followersCount', 'followingCount', 'postsCount', 'createdAt', 'updatedAt'
+          'isPublic', 'followersCount', 'followingCount', 'postsCount', 'pinnedPostId', 'createdAt', 'updatedAt'
         ])
         && data.uid == userId
         && isValidId(data.uid)
@@ -119,6 +119,7 @@ service cloud.firestore {
         && (!('privacySchool' in data) || isValidPrivacyLevel(data.privacySchool))
         && (!('privacyRelationship' in data) || isValidPrivacyLevel(data.privacyRelationship))
         && (!('privacyLocation' in data) || isValidPrivacyLevel(data.privacyLocation))
+        && (!('pinnedPostId' in data) || (data.pinnedPostId is string && (data.pinnedPostId == '' || isValidId(data.pinnedPostId))))
         && data.isPublic is bool && data.isPublic == true
         && data.followersCount is number && data.followersCount >= 0
         && data.followingCount is number && data.followingCount >= 0
@@ -223,6 +224,15 @@ service cloud.firestore {
         && (!('🔥' in m) || (m['🔥'] is number && m['🔥'] >= 0));
     }
 
+    function isValidPollCountsMap(m) {
+      return m is map
+        && m.keys().hasOnly(['0', '1', '2', '3'])
+        && (!('0' in m) || (m['0'] is number && m['0'] >= 0))
+        && (!('1' in m) || (m['1'] is number && m['1'] >= 0))
+        && (!('2' in m) || (m['2'] is number && m['2'] >= 0))
+        && (!('3' in m) || (m['3'] is number && m['3'] >= 0));
+    }
+
     function isValidPost(data, postId) {
       return data.keys().hasAll([
           'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
@@ -233,8 +243,12 @@ service cloud.firestore {
           'id', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar',
           'visibility', 'mediaType', 'mediaUrl', 'caption', 'category',
           'pageId', 'pageName', 'pageHandle', 'pageAvatar',
-          'likesCount', 'reactionCounts', 'commentsCount',
+          'likesCount', 'reactionCounts', 'commentsCount', 'repostsCount', 'edited',
+          'pollQuestion', 'pollOptions', 'pollCounts',
+          'repostOfId', 'repostAuthorUid', 'repostAuthorName', 'repostAuthorHandle', 'repostAuthorAvatar',
+          'repostCaption', 'repostMediaType', 'repostMediaUrl',
           'musicTitle', 'musicArtist', 'musicUrl', 'musicSource',
+          'duetOfId', 'duetMode', 'duetAuthorName', 'duetAuthorHandle', 'duetMediaUrl',
           'createdAt', 'updatedAt'
         ])
         && data.id == postId
@@ -247,7 +261,12 @@ service cloud.firestore {
         && data.mediaType in ['text', 'photo', 'video']
         && data.mediaUrl is string && data.mediaUrl.size() <= 600000 && isSafeMediaUrl(data.mediaUrl)
         && data.caption is string && data.caption.size() <= 2000
-        && (data.caption.size() >= 1 || (data.mediaType in ['photo', 'video'] && data.mediaUrl.size() >= 1))
+        && (
+          data.caption.size() >= 1 ||
+          (data.mediaType in ['photo', 'video'] && data.mediaUrl.size() >= 1) ||
+          ('repostOfId' in data && data.repostOfId is string && data.repostOfId.size() >= 1) ||
+          ('pollQuestion' in data && data.pollQuestion is string && data.pollQuestion.size() >= 3)
+        )
         && data.category in ['Moment', 'Reel', 'Update']
         && (!('pageId' in data) || (
           data.pageId is string && (
@@ -263,10 +282,28 @@ service cloud.firestore {
         && data.likesCount is number && data.likesCount >= 0
         && (!('reactionCounts' in data) || isValidReactionCountsMap(data.reactionCounts))
         && data.commentsCount is number && data.commentsCount >= 0
+        && (!('repostsCount' in data) || (data.repostsCount is number && data.repostsCount >= 0))
+        && (!('edited' in data) || data.edited is bool)
+        && (!('pollQuestion' in data) || (data.pollQuestion is string && data.pollQuestion.size() <= 180))
+        && (!('pollOptions' in data) || (data.pollOptions is list && data.pollOptions.size() >= 2 && data.pollOptions.size() <= 4 && data.pollOptions[0] is string))
+        && (!('pollCounts' in data) || isValidPollCountsMap(data.pollCounts))
+        && (!('repostOfId' in data) || (data.repostOfId is string && (data.repostOfId == '' || isValidId(data.repostOfId))))
+        && (!('repostAuthorUid' in data) || (data.repostAuthorUid is string && (data.repostAuthorUid == '' || isValidId(data.repostAuthorUid))))
+        && (!('repostAuthorName' in data) || (data.repostAuthorName is string && data.repostAuthorName.size() <= 60))
+        && (!('repostAuthorHandle' in data) || (data.repostAuthorHandle is string && data.repostAuthorHandle.size() <= 24))
+        && (!('repostAuthorAvatar' in data) || (data.repostAuthorAvatar is string && data.repostAuthorAvatar.size() <= 400000))
+        && (!('repostCaption' in data) || (data.repostCaption is string && data.repostCaption.size() <= 600))
+        && (!('repostMediaType' in data) || (data.repostMediaType is string && data.repostMediaType in ['text', 'photo', 'video']))
+        && (!('repostMediaUrl' in data) || (data.repostMediaUrl is string && data.repostMediaUrl.size() <= 600000 && isSafeMediaUrl(data.repostMediaUrl)))
         && (!('musicTitle' in data) || (data.musicTitle is string && data.musicTitle.size() <= 100))
         && (!('musicArtist' in data) || (data.musicArtist is string && data.musicArtist.size() <= 80))
         && (!('musicUrl' in data) || (data.musicUrl is string && data.musicUrl.size() <= 600000 && isSafeMediaUrl(data.musicUrl)))
         && (!('musicSource' in data) || (data.musicSource is string && data.musicSource in ['', 'file', 'online', 'library']))
+        && (!('duetOfId' in data) || (data.duetOfId is string && (data.duetOfId == '' || isValidId(data.duetOfId))))
+        && (!('duetMode' in data) || (data.duetMode is string && data.duetMode in ['', 'duet', 'stitch']))
+        && (!('duetAuthorName' in data) || (data.duetAuthorName is string && data.duetAuthorName.size() <= 60))
+        && (!('duetAuthorHandle' in data) || (data.duetAuthorHandle is string && data.duetAuthorHandle.size() <= 24))
+        && (!('duetMediaUrl' in data) || (data.duetMediaUrl is string && data.duetMediaUrl.size() <= 600000 && isSafeMediaUrl(data.duetMediaUrl)))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -283,23 +320,64 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidPostPollVote(data, postId, userId) {
+      return data.keys().hasAll(['uid', 'postId', 'optionIndex', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'postId', 'optionIndex', 'createdAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.postId == postId
+        && isValidId(data.postId)
+        && data.optionIndex is number && data.optionIndex >= 0 && data.optionIndex <= 3
+        && data.createdAt is timestamp;
+    }
+
     function isValidPostComment(data, postId, commentId) {
       return data.keys().hasAll([
           'id', 'postId', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar', 'text', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'id', 'postId', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar', 'text', 'createdAt'
+          'id', 'postId', 'authorUid', 'authorName', 'authorHandle', 'authorAvatar', 'text',
+          'replyToId', 'replyToAuthorName', 'likesCount', 'createdAt'
         ])
         && data.id == commentId
         && isValidId(data.id)
         && data.postId == postId
         && isValidId(data.postId)
-        && data.authorUid == request.auth.uid
         && isValidId(data.authorUid)
         && data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60
         && isValidHandle(data.authorHandle)
         && data.authorAvatar is string && data.authorAvatar.size() <= 400000
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && (!('replyToId' in data) || (data.replyToId is string && (data.replyToId == '' || isValidId(data.replyToId))))
+        && (!('replyToAuthorName' in data) || (data.replyToAuthorName is string && data.replyToAuthorName.size() <= 60))
+        && (!('likesCount' in data) || (data.likesCount is number && data.likesCount >= 0))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCommentLike(data, commentId, userId) {
+      return data.keys().hasAll(['uid', 'commentId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'commentId', 'createdAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.commentId == commentId
+        && isValidId(data.commentId)
+        && data.createdAt == request.time;
+    }
+
+    function isValidPostReport(data, reportId) {
+      return data.keys().hasAll(['id', 'postId', 'postAuthorUid', 'reporterUid', 'reason', 'details', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'postId', 'postAuthorUid', 'reporterUid', 'reason', 'details', 'status', 'createdAt'])
+        && data.id == reportId
+        && isValidId(data.id)
+        && isValidId(data.postId)
+        && isValidId(data.postAuthorUid)
+        && data.reporterUid == request.auth.uid
+        && isValidId(data.reporterUid)
+        && data.reason in ['Spam or misleading', 'Harassment or hate', 'Scam or fraud', 'Inappropriate content', 'Other']
+        && data.details is string && data.details.size() <= 400
+        && data.status == 'submitted'
         && data.createdAt == request.time;
     }
 
@@ -719,10 +797,10 @@ service cloud.firestore {
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 60
         && data.actorHandle is string && data.actorHandle.size() <= 24
         && data.actorAvatar is string && data.actorAvatar.size() <= 400000
-        && data.type in ['like', 'comment', 'follow', 'message', 'call', 'wallet', 'group', 'pro', 'system']
+        && data.type in ['like', 'comment', 'follow', 'message', 'call', 'wallet', 'group', 'pro', 'market', 'ajo', 'spray', 'system']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 240
-        && data.targetTab in ['feed', 'live', 'pages', 'reels', 'wallet', 'messages', 'profile', 'settings', 'friends', 'notifications', 'pro']
+        && data.targetTab in ['feed', 'explore', 'market', 'live', 'pages', 'reels', 'wallet', 'messages', 'profile', 'settings', 'friends', 'notifications', 'rewards', 'pro']
         && (!('targetRefId' in data) || (data.targetRefId is string && data.targetRefId.size() <= 128))
         && data.isRead is bool
         && data.createdAt is timestamp;
@@ -791,7 +869,7 @@ service cloud.firestore {
         && data.description is string && data.description.size() <= 200
         && data.avatarUrl is string && data.avatarUrl.size() <= 400000 && isSafeMediaUrl(data.avatarUrl)
         && isValidId(data.creatorUid)
-        && data.memberUids is list && data.memberUids.size() >= 2 && data.memberUids.size() <= 50
+        && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 10000
         && data.memberUids[0] is string
         && data.creatorUid in data.memberUids
         && data.lastMessage is string && data.lastMessage.size() <= 400
@@ -814,7 +892,7 @@ service cloud.firestore {
         && isValidId(data.id)
         && data.groupId == groupId
         && isValidId(data.groupId)
-        && data.memberUids is list && data.memberUids.size() >= 2 && data.memberUids.size() <= 50
+        && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 10000
         && data.memberUids[0] is string
         && isValidId(data.senderUid)
         && data.senderUid in data.memberUids
@@ -826,7 +904,7 @@ service cloud.firestore {
         && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 600000 && isSafeMediaUrl(data.mediaUrl)))
         && (!('pollQuestion' in data) || (data.pollQuestion is string && data.pollQuestion.size() <= 180))
         && (!('pollOptions' in data) || (data.pollOptions is list && data.pollOptions.size() >= 2 && data.pollOptions.size() <= 6 && data.pollOptions[0] is string))
-        && (!('pollVotes' in data) || (data.pollVotes is map && data.pollVotes.size() <= 50))
+        && (!('pollVotes' in data) || (data.pollVotes is map && data.pollVotes.size() <= 10000))
         && data.createdAt is timestamp;
     }
 
@@ -891,7 +969,7 @@ service cloud.firestore {
             isOwner(userId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'handle', 'bio', 'work', 'school', 'relationshipStatus',
-              'location', 'avatarUrl', 'coverUrl', 'accountNumber',
+              'location', 'avatarUrl', 'coverUrl', 'accountNumber', 'pinnedPostId',
               'privacyBio', 'privacyWork', 'privacySchool', 'privacyRelationship', 'privacyLocation',
               'updatedAt'
             ])
@@ -1020,6 +1098,7 @@ service cloud.firestore {
         && incoming().authorUid == request.auth.uid
         && incoming().likesCount == 0
         && incoming().commentsCount == 0
+        && (!('repostsCount' in incoming()) || incoming().repostsCount == 0)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/publicProfiles/$(request.auth.uid))
@@ -1042,7 +1121,7 @@ service cloud.firestore {
           // Action A: Author edits caption
           (
             isOwner(existing().authorUid)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'edited', 'updatedAt'])
           ) ||
           // Action B: Signed-in user reacts, unreacts, or switches reaction atomically
           (
@@ -1069,17 +1148,37 @@ service cloud.firestore {
               )
             )
           ) ||
-          // Action C: Signed-in user adds comment (+1 commentsCount)
+          // Action C: Signed-in user adds or deletes a comment (+1/-1 commentsCount)
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt'])
             && existing().commentsCount is number
             && incoming().commentsCount is number
-            && incoming().commentsCount == existing().commentsCount + 1
+            && (
+              incoming().commentsCount == existing().commentsCount + 1 ||
+              (existing().commentsCount >= 1 && incoming().commentsCount == existing().commentsCount - 1)
+            )
+          ) ||
+          // Action D: Signed-in user reposts or quotes (+1 repostsCount)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['repostsCount', 'updatedAt'])
+            && incoming().repostsCount is number
+            && (
+              (!('repostsCount' in existing()) && incoming().repostsCount == 1) ||
+              ('repostsCount' in existing() && existing().repostsCount is number && incoming().repostsCount == existing().repostsCount + 1)
+            )
+          ) ||
+          // Action E: Signed-in user votes or changes vote on a post poll atomically with pollVotes/{uid}
+          (
+            ('pollOptions' in existing())
+            && existing().pollOptions is list
+            && incoming().diff(existing()).affectedKeys().hasOnly(['pollCounts', 'updatedAt'])
+            && isValidPollCountsMap(incoming().pollCounts)
+            && existsAfter(/databases/$(database)/documents/posts/$(postId)/pollVotes/$(request.auth.uid))
           )
         );
       allow delete: if isSignedIn() && isValidId(postId) && existing().authorUid == request.auth.uid;
 
-      // Reactions subcollection (owner-only read prevents race-condition denies on post create/delete; writes remain Master-Gated)
+      // Reactions subcollection
       match /likes/{userId} {
         allow get: if isOwner(userId) && isValidId(postId) && isValidId(userId);
         allow list: if false;
@@ -1104,6 +1203,32 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/posts/$(postId));
       }
 
+      // Poll votes subcollection
+      match /pollVotes/{userId} {
+        allow get: if isOwner(userId) && isValidId(postId) && isValidId(userId);
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && isValidId(postId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/posts/$(postId))
+          && 'pollOptions' in get(/databases/$(database)/documents/posts/$(postId)).data
+          && incoming().optionIndex < get(/databases/$(database)/documents/posts/$(postId)).data.pollOptions.size()
+          && isValidPostPollVote(incoming(), postId, userId)
+          && incoming().createdAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(postId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/posts/$(postId))
+          && 'pollOptions' in get(/databases/$(database)/documents/posts/$(postId)).data
+          && incoming().optionIndex < get(/databases/$(database)/documents/posts/$(postId)).data.pollOptions.size()
+          && isValidPostPollVote(incoming(), postId, userId)
+          && incoming().uid == existing().uid
+          && incoming().postId == existing().postId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['optionIndex']);
+        allow delete: if false;
+      }
+
       // Comments subcollection (Zero get/exists inside allow list)
       match /comments/{commentId} {
         allow get: if isSignedIn() && isValidId(postId) && isValidId(commentId) && exists(/databases/$(database)/documents/posts/$(postId));
@@ -1112,13 +1237,70 @@ service cloud.firestore {
           && isValidId(postId)
           && isValidId(commentId)
           && exists(/databases/$(database)/documents/posts/$(postId))
-          && isValidPostComment(incoming(), postId, commentId);
-        allow update: if false;
+          && isValidPostComment(incoming(), postId, commentId)
+          && incoming().authorUid == request.auth.uid
+          && (!('likesCount' in incoming()) || incoming().likesCount == 0)
+          && incoming().createdAt == request.time;
+        allow update: if isSignedIn()
+          && isValidId(postId)
+          && isValidId(commentId)
+          && isValidPostComment(incoming(), postId, commentId)
+          && incoming().id == existing().id
+          && incoming().postId == existing().postId
+          && incoming().authorUid == existing().authorUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount'])
+          && incoming().likesCount is number
+          && incoming().likesCount >= 0
+          && (
+            (
+              ((!('likesCount' in existing()) && incoming().likesCount == 1) || ('likesCount' in existing() && incoming().likesCount == existing().likesCount + 1))
+              && !exists(/databases/$(database)/documents/posts/$(postId)/comments/$(commentId)/likes/$(request.auth.uid))
+              && existsAfter(/databases/$(database)/documents/posts/$(postId)/comments/$(commentId)/likes/$(request.auth.uid))
+            ) ||
+            (
+              'likesCount' in existing() && existing().likesCount >= 1
+              && incoming().likesCount == existing().likesCount - 1
+              && exists(/databases/$(database)/documents/posts/$(postId)/comments/$(commentId)/likes/$(request.auth.uid))
+              && !existsAfter(/databases/$(database)/documents/posts/$(postId)/comments/$(commentId)/likes/$(request.auth.uid))
+            )
+          );
         allow delete: if isSignedIn()
           && isValidId(postId)
           && isValidId(commentId)
-          && existing().authorUid == request.auth.uid;
+          && (
+            existing().authorUid == request.auth.uid ||
+            get(/databases/$(database)/documents/posts/$(postId)).data.authorUid == request.auth.uid
+          );
+
+        match /likes/{userId} {
+          allow get: if isOwner(userId) && isValidId(postId) && isValidId(commentId) && isValidId(userId);
+          allow list: if false;
+          allow create: if isOwner(userId)
+            && isValidId(postId)
+            && isValidId(commentId)
+            && isValidId(userId)
+            && exists(/databases/$(database)/documents/posts/$(postId)/comments/$(commentId))
+            && isValidCommentLike(incoming(), commentId, userId);
+          allow update: if false;
+          allow delete: if isOwner(userId)
+            && isValidId(postId)
+            && isValidId(commentId)
+            && isValidId(userId)
+            && exists(/databases/$(database)/documents/posts/$(postId)/comments/$(commentId));
+        }
       }
+    }
+
+    // 4b. Post Safety Reports
+    match /postReports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && existing().reporterUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().reporterUid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(reportId)
+        && isValidPostReport(incoming(), reportId)
+        && exists(/databases/$(database)/documents/posts/$(incoming().postId));
+      allow update, delete: if false;
     }
 
     // 5. Follows
@@ -1795,6 +1977,10 @@ service cloud.firestore {
           (
             isOwner(existing().creatorUid)
             && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'avatarUrl', 'memberUids', 'updatedAt'])
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+            && incoming().memberUids.hasAll(existing().memberUids)
           )
         );
       allow delete: if isSignedIn()

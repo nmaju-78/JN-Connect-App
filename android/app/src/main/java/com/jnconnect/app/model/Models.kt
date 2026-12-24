@@ -929,3 +929,140 @@ data class SendLiveGiftResult(
     val error: String? = null
 )
 
+// --- Group Chats (Firestore: groupChats/{groupId} & messages subcollection) ---
+
+data class GroupChat(
+    val id: String = "",
+    val name: String = "",
+    val description: String = "",
+    val avatarUrl: String = "",
+    val creatorUid: String = "",
+    val memberUids: List<String> = emptyList(),
+    val lastMessage: String = "",
+    val lastSenderUid: String = "",
+    val lastSenderName: String = "",
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+) {
+    companion object {
+        @Suppress("UNCHECKED_CAST")
+        fun fromDoc(doc: DocumentSnapshot): GroupChat? {
+            if (!doc.exists()) return null
+            val rawMembers = (doc.get("memberUids") as? List<*>)
+                ?.filterIsInstance<String>()
+                ?: emptyList()
+            return GroupChat(
+                id = doc.getString("id") ?: doc.id,
+                name = doc.getString("name") ?: "",
+                description = doc.getString("description") ?: "",
+                avatarUrl = doc.getString("avatarUrl") ?: "",
+                creatorUid = doc.getString("creatorUid") ?: "",
+                memberUids = rawMembers,
+                lastMessage = doc.getString("lastMessage") ?: "",
+                lastSenderUid = doc.getString("lastSenderUid") ?: "",
+                lastSenderName = doc.getString("lastSenderName") ?: "",
+                createdAt = doc.getTimestamp("createdAt"),
+                updatedAt = doc.getTimestamp("updatedAt")
+            )
+        }
+    }
+}
+
+data class GroupMessage(
+    val id: String = "",
+    val groupId: String = "",
+    val memberUids: List<String> = emptyList(),
+    val senderUid: String = "",
+    val senderName: String = "",
+    val senderHandle: String = "",
+    val senderAvatar: String = "",
+    val messageType: String = "text",
+    val text: String = "",
+    val mediaUrl: String = "",
+    val pollQuestion: String = "",
+    val pollOptions: List<String> = emptyList(),
+    val pollVotes: Map<String, Int> = emptyMap(),
+    val createdAt: Timestamp? = null
+) {
+    companion object {
+        fun fromDoc(doc: DocumentSnapshot): GroupMessage? {
+            if (!doc.exists()) return null
+            val rawMembers = (doc.get("memberUids") as? List<*>)
+                ?.filterIsInstance<String>()
+                ?: emptyList()
+            val rawOptions = (doc.get("pollOptions") as? List<*>)
+                ?.filterIsInstance<String>()
+                ?: emptyList()
+            val rawVotes = (doc.get("pollVotes") as? Map<*, *>)
+                ?.entries
+                ?.mapNotNull { (k, v) ->
+                    val key = k as? String ?: return@mapNotNull null
+                    val idx = (v as? Number)?.toInt() ?: return@mapNotNull null
+                    key to idx
+                }
+                ?.toMap()
+                ?: emptyMap()
+            return GroupMessage(
+                id = doc.getString("id") ?: doc.id,
+                groupId = doc.getString("groupId") ?: "",
+                memberUids = rawMembers,
+                senderUid = doc.getString("senderUid") ?: "",
+                senderName = doc.getString("senderName") ?: "",
+                senderHandle = doc.getString("senderHandle") ?: "",
+                senderAvatar = doc.getString("senderAvatar") ?: "",
+                messageType = doc.getString("messageType") ?: "text",
+                text = doc.getString("text") ?: "",
+                mediaUrl = doc.getString("mediaUrl") ?: "",
+                pollQuestion = doc.getString("pollQuestion") ?: "",
+                pollOptions = rawOptions,
+                pollVotes = rawVotes,
+                createdAt = doc.getTimestamp("createdAt")
+            )
+        }
+    }
+}
+
+// --- Page Messaging (Server API: /api/community/pages/...) ---
+
+data class PageDirectMessage(
+    val id: String = "",
+    val senderUid: String = "",
+    val senderRole: String = "user",
+    val senderName: String = "",
+    val senderHandle: String = "",
+    val senderAvatar: String = "",
+    val text: String = "",
+    val createdAtMs: Long = 0L
+)
+
+data class PageMessageThread(
+    val id: String = "",
+    val pageId: String = "",
+    val pageName: String = "",
+    val pageHandle: String = "",
+    val pageAvatar: String = "",
+    val pageOwnerUid: String = "",
+    val visitorUid: String = "",
+    val visitorName: String = "",
+    val visitorHandle: String = "",
+    val visitorAvatar: String = "",
+    val messages: List<PageDirectMessage> = emptyList(),
+    val lastMessage: String = "",
+    val ownerUnread: Int = 0,
+    val visitorUnread: Int = 0,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+// --- JN AI Assistant (Server API: /api/ai/assistant) ---
+
+data class JnAiMessage(
+    val id: String = "",
+    val role: String = "user",
+    val text: String = "",
+    val imageDataUrl: String? = null,
+    val hasImage: Boolean = false,
+    val createdAtMs: Long = 0L
+)
+
+

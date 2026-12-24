@@ -59,6 +59,42 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return outputArray;
 }
 
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function ensureMatchingPushSubscription(
+  registration: ServiceWorkerRegistration,
+  publicKey: string,
+  createIfMissing: boolean
+): Promise<PushSubscription | null> {
+  const applicationServerKey = urlBase64ToUint8Array(publicKey);
+  let subscription = await registration.pushManager.getSubscription();
+  if (subscription) {
+    const existingRaw = subscription.options?.applicationServerKey;
+    const existingBytes = existingRaw ? new Uint8Array(existingRaw) : null;
+    if (existingBytes && !uint8ArraysEqual(existingBytes, applicationServerKey)) {
+      try {
+        await subscription.unsubscribe();
+      } catch {
+        // Proceed to subscribe cleanly
+      }
+      subscription = null;
+    }
+  }
+  if (!subscription && createIfMissing) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey,
+    });
+  }
+  return subscription;
+}
+
 function extractPrefs(settings?: UserSettings | null): PushPrefs {
   return {
     notifyLikes: settings?.notifyLikes !== false,
@@ -184,14 +220,9 @@ export async function enableWebPushNotifications(
 
   const registration = await getReadyRegistration();
   const { publicKey, persistent } = await fetchVapidPublicKey();
-  const applicationServerKey = urlBase64ToUint8Array(publicKey);
-
-  let subscription = await registration.pushManager.getSubscription();
+  const subscription = await ensureMatchingPushSubscription(registration, publicKey, true);
   if (!subscription) {
-    subscription = await registration.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey,
-    });
+    throw new Error('Could not create push notification subscription.');
   }
 
   const json = subscription.toJSON();
@@ -288,7 +319,11 @@ export async function syncWebPushIfSubscribed(
   try {
     const reg = await navigator.serviceWorker.getRegistration();
     if (!reg) return false;
-    const subscription = await reg.pushManager.getSubscription();
+    const existingSub = await reg.pushManager.getSubscription();
+    if (!existingSub) return false;
+
+    const { publicKey } = await fetchVapidPublicKey();
+    const subscription = await ensureMatchingPushSubscription(reg, publicKey, true);
     if (!subscription) return false;
 
     const json = subscription.toJSON();
@@ -341,8 +376,17 @@ export async function sendPushPreferenceUpdate(
       body: JSON.stringify(prefs),
     });
     let savedSubId = '';
+    const prefHash = `${prefs.notifyLikes ? 1 : 0}${prefs.notifyComments ? 1 : 0}${prefs.notifyMessages ? 1 : 0}${prefs.notifyPayments ? 1 : 0}`;
+    const prefCacheKey = `jn_push_prefs_${user.uid}`;
     try {
       savedSubId = localStorage.getItem('jn_push_sub_id') || '';
+      const lastRaw = localStorage.getItem(prefCacheKey);
+      if (lastRaw) {
+        const parsed = JSON.parse(lastRaw) as { hash?: string; at?: number };
+        if (parsed.hash === prefHash && typeof parsed.at === 'number' && Date.now() - parsed.at < 6 * 60 * 60 * 1000) {
+          return;
+        }
+      }
     } catch {
       savedSubId = '';
     }
@@ -362,6 +406,11 @@ export async function sendPushPreferenceUpdate(
           { merge: true }
         );
       }
+    }
+    try {
+      localStorage.setItem(prefCacheKey, JSON.stringify({ hash: prefHash, at: Date.now() }));
+    } catch {
+      // ignore
     }
   } catch {
     // non-fatal preference sync

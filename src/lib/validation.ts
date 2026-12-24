@@ -41,7 +41,19 @@ export const VALIDATION = {
   STORY_DURATION_MS: 24 * 60 * 60 * 1000,
   MUSIC_TITLE_MAX: 100,
   MUSIC_ARTIST_MAX: 80,
+  POLL_QUESTION_MAX: 180,
+  POLL_OPTION_MAX: 80,
+  REPOST_CAPTION_MAX: 600,
+  REPORT_DETAILS_MAX: 400,
 } as const;
+
+export const POST_REPORT_REASONS = [
+  'Spam or misleading',
+  'Harassment or hate',
+  'Scam or fraud',
+  'Inappropriate content',
+  'Other',
+] as const;
 
 export const OWNER_LIVE_EMAIL = 'nmaju78@gmail.com';
 
@@ -271,9 +283,14 @@ export function formatToE164(dialCode: string, rawLocalPhone: string): string | 
   return `+${dialDigits}${digits}`;
 }
 
-export function mapFirebaseAuthError(err: unknown, fallback = 'Authentication failed. Please try again.'): string {
+export function mapFirebaseAuthError(
+  err: unknown,
+  fallback = 'Authentication failed. Please try again.',
+  options?: { isEmbedded?: boolean }
+): string {
   const code = (err as { code?: string } | null)?.code || '';
   const msg = err instanceof Error ? err.message : '';
+  const isEmbedded = Boolean(options?.isEmbedded);
   switch (code) {
     case 'auth/network-request-failed':
       return 'Network connection error. Please check your internet and try again.';
@@ -288,7 +305,7 @@ export function mapFirebaseAuthError(err: unknown, fallback = 'Authentication fa
     case 'auth/user-not-found':
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
-      return 'Incorrect email, password, or verification details.';
+      return 'Incorrect email, password, or verification details. If you originally signed up with Google, tap "Log In With Google" instead.';
     case 'auth/invalid-email':
       return 'Enter a valid email address.';
     case 'auth/invalid-phone-number':
@@ -302,20 +319,32 @@ export function mapFirebaseAuthError(err: unknown, fallback = 'Authentication fa
       return 'Enter your phone number to receive an OTP.';
     case 'auth/captcha-check-failed':
     case 'auth/missing-client-identifier':
-      return 'Security verification could not complete. Refresh and try again.';
+      return isEmbedded
+        ? 'Security verification (reCAPTCHA) was blocked inside the embedded preview frame. Tap "Open in New Tab" above and try again.'
+        : 'Security verification could not complete. Refresh and try again.';
     case 'auth/quota-exceeded':
       return 'SMS verification quota reached temporarily. Please try again shortly.';
+    case 'auth/billing-not-enabled':
+      return 'SMS Phone sign-in requires Firebase billing (Blaze plan) to send real SMS codes. Use Google or Email/Password sign-in instead.';
     case 'auth/operation-not-allowed':
       return 'This sign-in provider needs to be enabled in Firebase Console (Authentication → Sign-in method).';
     case 'auth/unauthorized-domain':
+    case 'auth/app-not-authorized':
       return 'Add this app domain under Firebase Console → Authentication → Settings → Authorized domains.';
     case 'auth/popup-blocked':
-      return 'Sign-in popup was blocked by your browser. Allow popups and try again.';
+      return isEmbedded
+        ? 'Google sign-in popup was blocked inside the preview frame. Tap "Open in New Tab" above, or sign in with Email/Password below.'
+        : 'Sign-in popup was blocked by your browser. Allow popups and try again.';
     case 'auth/missing-initial-state':
-      return 'Mobile browser blocked the Google sign-in popup storage. Please use Email or Phone Number below, or allow popups in Chrome settings.';
+    case 'auth/web-storage-unsupported':
+      return isEmbedded
+        ? 'Your browser blocked third-party storage inside the preview frame for Google sign-in. Tap "Open in New Tab" above, or use Email/Password below.'
+        : 'Your browser blocked sign-in popup storage. Allow site cookies/storage or use Email/Password below.';
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
-      return '';
+      return isEmbedded
+        ? 'The Google sign-in popup closed or was blocked by the embedded preview frame. Tap "Open in New Tab" above or sign in with Email/Password below.'
+        : '';
     default:
       return msg || fallback;
   }

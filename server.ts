@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { execFile } from 'child_process';
 import fs from 'fs';
@@ -18,6 +19,8 @@ import {
   NIGERIAN_BANKS,
   TELECOM_NETWORKS,
 } from './src/data/nigeriaBills.ts';
+import { registerAiRoutes } from './serverAi.ts';
+import { registerCommunityRoutes } from './serverCommunity.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = path.resolve('server.ts');
@@ -845,8 +848,78 @@ interface FirestoreRestValue {
 }
 
 interface FirestoreDocResult {
-  status: 'found' | 'not_found' | 'forbidden' | 'error';
+  status: 'found' | 'not_found' | 'forbidden' | 'quota_exceeded' | 'error';
   fields: Record<string, FirestoreRestValue> | null;
+}
+
+interface CachedUserSecurity {
+  pinHash: string;
+  biometricCredentialId: string;
+  biometricPublicKey: string;
+  biometricType: string;
+  fetchedAtMs: number;
+}
+
+const SECURITY_CACHE_FILE = path.join(UPLOAD_DIR, '.jn-security-cache.json');
+const userSecurityCache = new Map<string, CachedUserSecurity>();
+let securityCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+try {
+  if (fs.existsSync(SECURITY_CACHE_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(SECURITY_CACHE_FILE, 'utf-8')) as Record<
+      string,
+      Partial<CachedUserSecurity>
+    >;
+    if (parsed && typeof parsed === 'object') {
+      for (const [uid, entry] of Object.entries(parsed)) {
+        if (!uid || !entry || typeof entry !== 'object') continue;
+        userSecurityCache.set(uid, {
+          pinHash: typeof entry.pinHash === 'string' ? entry.pinHash : '',
+          biometricCredentialId:
+            typeof entry.biometricCredentialId === 'string' ? entry.biometricCredentialId : '',
+          biometricPublicKey:
+            typeof entry.biometricPublicKey === 'string' ? entry.biometricPublicKey : '',
+          biometricType: typeof entry.biometricType === 'string' ? entry.biometricType : '',
+          fetchedAtMs: typeof entry.fetchedAtMs === 'number' ? entry.fetchedAtMs : 0,
+        });
+      }
+    }
+  }
+} catch {
+  // Ignore malformed security cache file on startup
+}
+
+function scheduleSaveSecurityCache() {
+  if (securityCacheSaveTimer) return;
+  securityCacheSaveTimer = setTimeout(() => {
+    securityCacheSaveTimer = null;
+    try {
+      const obj = Object.fromEntries(userSecurityCache.entries());
+      fs.writeFileSync(SECURITY_CACHE_FILE, JSON.stringify(obj), {
+        encoding: 'utf-8',
+        mode: 0o600,
+      });
+    } catch {
+      // Ignore write failures
+    }
+  }, 500);
+}
+
+function updateCachedUserSecurity(uid: string, patch: Partial<CachedUserSecurity>) {
+  if (!uid) return;
+  const existing = userSecurityCache.get(uid) || {
+    pinHash: '',
+    biometricCredentialId: '',
+    biometricPublicKey: '',
+    biometricType: '',
+    fetchedAtMs: 0,
+  };
+  userSecurityCache.set(uid, {
+    ...existing,
+    ...patch,
+    fetchedAtMs: typeof patch.fetchedAtMs === 'number' ? patch.fetchedAtMs : Date.now(),
+  });
+  scheduleSaveSecurityCache();
 }
 
 function sanitizeTxId(raw: string): string {
@@ -872,10 +945,18 @@ async function getFirestoreDoc(docPath: string, idToken: string): Promise<Firest
     if (resp.status === 404) {
       return { status: 'not_found', fields: null };
     }
+    if (resp.status === 429) {
+      return { status: 'quota_exceeded', fields: null };
+    }
     if (resp.status === 403) {
       return { status: 'forbidden', fields: null };
     }
     if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      const lower = errText.toLowerCase();
+      if (lower.includes('resource_exhausted') || lower.includes('quota')) {
+        return { status: 'quota_exceeded', fields: null };
+      }
       return { status: 'error', fields: null };
     }
     const json = (await resp.json().catch(() => ({}))) as {
@@ -885,6 +966,66 @@ async function getFirestoreDoc(docPath: string, idToken: string): Promise<Firest
   } catch {
     return { status: 'error', fields: null };
   }
+}
+
+async function loadUserSecuritySettings(
+  uid: string,
+  idToken: string,
+  options?: { allowCacheFreshMs?: number }
+): Promise<
+  | { ok: true; notFound: boolean; fromCache: boolean; security: CachedUserSecurity }
+  | { ok: false; status: number; quotaExceeded: boolean; error: string }
+> {
+  const cached = userSecurityCache.get(uid);
+  const freshMs = options?.allowCacheFreshMs ?? 0;
+  if (cached && freshMs > 0 && Date.now() - cached.fetchedAtMs <= freshMs) {
+    return { ok: true, notFound: false, fromCache: true, security: cached };
+  }
+
+  const settingsDoc = await getFirestoreDoc(`userSettings/${uid}`, idToken);
+  if (settingsDoc.status === 'found') {
+    const security: CachedUserSecurity = {
+      pinHash: readFirestoreString(settingsDoc.fields, 'pinHash'),
+      biometricCredentialId: readFirestoreString(settingsDoc.fields, 'biometricCredentialId'),
+      biometricPublicKey: readFirestoreString(settingsDoc.fields, 'biometricPublicKey'),
+      biometricType: readFirestoreString(settingsDoc.fields, 'biometricType'),
+      fetchedAtMs: Date.now(),
+    };
+    updateCachedUserSecurity(uid, security);
+    return { ok: true, notFound: false, fromCache: false, security };
+  }
+  if (settingsDoc.status === 'not_found') {
+    return {
+      ok: true,
+      notFound: true,
+      fromCache: false,
+      security: {
+        pinHash: '',
+        biometricCredentialId: '',
+        biometricPublicKey: '',
+        biometricType: '',
+        fetchedAtMs: Date.now(),
+      },
+    };
+  }
+  if (settingsDoc.status === 'quota_exceeded') {
+    if (cached && (cached.pinHash || cached.biometricPublicKey)) {
+      return { ok: true, notFound: false, fromCache: true, security: cached };
+    }
+    return {
+      ok: false,
+      status: 503,
+      quotaExceeded: true,
+      error:
+        'Database daily read limit reached (resets tomorrow at midnight Pacific). Unable to verify Wallet PIN settings right now.',
+    };
+  }
+  return {
+    ok: false,
+    status: 503,
+    quotaExceeded: false,
+    error: 'Unable to verify Wallet PIN settings. Please try again.',
+  };
 }
 
 function readFirestoreString(fields: Record<string, FirestoreRestValue> | null, key: string): string {
@@ -1360,8 +1501,8 @@ function getProEntitlement(uid: string, email: string | undefined, emailVerified
       },
       limits: {
         dailyBankTransferNgn: 1_000_000,
-        maxGroupMembers: 50,
-        maxGroupsCreated: 50,
+        maxGroupMembers: 10_000,
+        maxGroupsCreated: 10_000,
       },
     };
   }
@@ -1384,8 +1525,8 @@ function getProEntitlement(uid: string, email: string | undefined, emailVerified
     },
     limits: {
       dailyBankTransferNgn: active ? 1_000_000 : 100_000,
-      maxGroupMembers: active ? 50 : 3,
-      maxGroupsCreated: active ? 50 : 1,
+      maxGroupMembers: 10_000,
+      maxGroupsCreated: 10_000,
     },
   };
 }
@@ -2857,6 +2998,115 @@ async function getNigerianBankDirectory(): Promise<PaystackBankEntry[]> {
   }
 }
 
+interface PaystackPayoutHealth {
+  payoutReady: boolean;
+  payoutIssue:
+    | 'none'
+    | 'unconfigured'
+    | 'test_mode'
+    | 'no_balance'
+    | 'starter_business'
+    | 'transfers_disabled'
+    | 'check_failed';
+  balanceNgn?: number;
+  ownerHint: string;
+  userMessage: string;
+  checkedAt: number;
+}
+
+let cachedPayoutHealth: PaystackPayoutHealth | null = null;
+
+function clearPayoutHealthCache() {
+  cachedPayoutHealth = null;
+}
+
+async function getPaystackPayoutHealth(forceRefresh = false): Promise<PaystackPayoutHealth> {
+  const ps = getPaystackConfig();
+  if (!ps.secretKey) {
+    return {
+      payoutReady: false,
+      payoutIssue: 'unconfigured',
+      ownerHint: 'Configure PAYSTACK_SECRET_KEY in Secrets to enable bank transfers.',
+      userMessage: 'Bank transfers are unavailable until Paystack payout credentials are configured.',
+      checkedAt: Date.now(),
+    };
+  }
+  if (ps.isTestMode) {
+    return {
+      payoutReady: true,
+      payoutIssue: 'test_mode',
+      ownerHint:
+        "Paystack Test Mode (sk_test_) is active. Use 'Paystack Test Bank (001)' to test, or switch PAYSTACK_SECRET_KEY to sk_live_ for real bank transfers.",
+      userMessage: 'Bank transfers are running in Paystack Test Mode (use Test Bank 001).',
+      checkedAt: Date.now(),
+    };
+  }
+  if (!forceRefresh && cachedPayoutHealth && Date.now() - cachedPayoutHealth.checkedAt < 45_000) {
+    return cachedPayoutHealth;
+  }
+  try {
+    const resp = await fetch('https://api.paystack.co/balance', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${ps.secretKey}` },
+    });
+    const json = (await resp.json().catch(() => ({}))) as {
+      status?: boolean;
+      message?: string;
+      data?: Array<{ currency?: string; balance?: number }>;
+    };
+    if (!resp.ok || !json.status || !Array.isArray(json.data)) {
+      const msg = (json.message || '').trim();
+      const isStarter = /starter|registered business|third party/i.test(msg);
+      const isDisabled = /transfer|permission|disable|otp/i.test(msg);
+      const result: PaystackPayoutHealth = {
+        payoutReady: false,
+        payoutIssue: isStarter ? 'starter_business' : isDisabled ? 'transfers_disabled' : 'check_failed',
+        ownerHint: msg
+          ? `Paystack Payout Check: ${msg}`
+          : 'Unable to verify Paystack live payout readiness. Check Paystack Dashboard → Settings → Transfers.',
+        userMessage:
+          'External bank transfers are temporarily unavailable. Internal JN-to-JN wallet transfers remain instant.',
+        checkedAt: Date.now(),
+      };
+      cachedPayoutHealth = result;
+      return result;
+    }
+
+    const ngnEntry = json.data.find((d) => String(d.currency || '').toUpperCase() === 'NGN') || json.data[0];
+    const balanceNgn = Number((Number(ngnEntry?.balance || 0) / 100).toFixed(2));
+    const result: PaystackPayoutHealth =
+      balanceNgn <= 0
+        ? {
+            payoutReady: false,
+            payoutIssue: 'no_balance',
+            balanceNgn,
+            ownerHint:
+              'Your Paystack Live Balance is ₦0.00. Paystack sends external bank transfers from your merchant Paystack NGN Balance (deposits settle T+1 business day, or you can top up in Paystack Dashboard → Balance).',
+            userMessage:
+              'External bank payouts are temporarily paused while settlement balance clears. Instant JN-to-JN wallet transfers are active.',
+            checkedAt: Date.now(),
+          }
+        : {
+            payoutReady: true,
+            payoutIssue: 'none',
+            balanceNgn,
+            ownerHint: `Paystack Live payouts ready (Paystack Settlement Balance: ₦${balanceNgn.toLocaleString('en-NG', { minimumFractionDigits: 2 })}).`,
+            userMessage: 'Live Nigerian bank transfers (NIBSS NIP) are active for all users.',
+            checkedAt: Date.now(),
+          };
+    cachedPayoutHealth = result;
+    return result;
+  } catch {
+    return {
+      payoutReady: true,
+      payoutIssue: 'check_failed',
+      ownerHint: 'Could not reach Paystack balance check right now; transfers will verify live when submitted.',
+      userMessage: 'Live Nigerian bank transfers are active.',
+      checkedAt: Date.now(),
+    };
+  }
+}
+
 async function callVtpassPay(input: {
   requestId: string;
   serviceID: string;
@@ -3023,6 +3273,8 @@ async function startServer() {
     const ps = getPaystackConfig();
     const entitlement = getProEntitlement(authUser.uid, authUser.email, authUser.emailVerified);
     const dailyUsed = getActiveDailyTransferTotal(authUser.uid);
+    const forceRefresh = req.query.refresh === '1';
+    const health = await getPaystackPayoutHealth(forceRefresh);
     res.json({
       ok: true,
       mode: ps.mode,
@@ -3032,6 +3284,12 @@ async function startServer() {
       dailyBankTransferUsed: dailyUsed,
       isPro: entitlement.isPro,
       isOwner: entitlement.isOwner,
+      payoutReady: health.payoutReady,
+      payoutIssue: health.payoutIssue,
+      payoutStatusMessage: entitlement.isOwner ? health.ownerHint : health.userMessage,
+      ...(entitlement.isOwner && typeof health.balanceNgn === 'number'
+        ? { paystackBalanceNgn: health.balanceNgn }
+        : {}),
     });
   });
 
@@ -5253,16 +5511,18 @@ async function startServer() {
       return;
     }
 
-    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
-    if (settingsDoc.status === 'error' || settingsDoc.status === 'forbidden') {
-      res.status(503).json({ error: 'Unable to verify Wallet PIN settings. Please try again.' });
+    const secResult = await loadUserSecuritySettings(authUser.uid, authUser.idToken);
+    if (!secResult.ok) {
+      res.status(secResult.status).json({
+        error: secResult.error,
+        quotaExceeded: secResult.quotaExceeded,
+      });
       return;
     }
 
-    const storedPinHash =
-      settingsDoc.status === 'found' ? readFirestoreString(settingsDoc.fields, 'pinHash') : '';
+    const storedPinHash = secResult.security.pinHash;
     const authoritativeExistingHash =
-      storedPinHash || (settingsDoc.status === 'not_found' ? existingPinHash || '' : '');
+      storedPinHash || (secResult.notFound ? existingPinHash || '' : '');
 
     if (authoritativeExistingHash.trim() !== '') {
       const check = checkAndVerifyUserPin(authUser.uid, currentPin, authoritativeExistingHash);
@@ -5277,6 +5537,7 @@ async function startServer() {
     }
 
     const pinHash = hashPinScrypt(newPin);
+    updateCachedUserSecurity(authUser.uid, { pinHash });
     res.status(200).json({
       pinHash,
       pinUpdatedAt: new Date().toISOString(),
@@ -5292,16 +5553,20 @@ async function startServer() {
     }
 
     const { pin, pinHash } = (req.body || {}) as { pin?: string; pinHash?: string };
-    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
-    if (settingsDoc.status === 'error' || settingsDoc.status === 'forbidden') {
-      res.status(503).json({ error: 'Unable to verify Wallet PIN settings. Please try again.' });
+    const secResult = await loadUserSecuritySettings(authUser.uid, authUser.idToken, {
+      allowCacheFreshMs: 5 * 60_000,
+    });
+    if (!secResult.ok) {
+      res.status(secResult.status).json({
+        error: secResult.error,
+        quotaExceeded: secResult.quotaExceeded,
+      });
       return;
     }
 
-    const authoritativePinHash =
-      settingsDoc.status === 'found'
-        ? readFirestoreString(settingsDoc.fields, 'pinHash')
-        : pinHash || '';
+    const authoritativePinHash = !secResult.notFound
+      ? secResult.security.pinHash
+      : pinHash || '';
 
     const check = checkAndVerifyUserPin(authUser.uid, pin, authoritativePinHash);
     if (!check.ok) {
@@ -5338,6 +5603,7 @@ async function startServer() {
 
     pinAttempts.delete(authUser.uid);
     const pinHash = hashPinScrypt(newPin);
+    updateCachedUserSecurity(authUser.uid, { pinHash });
     res.status(200).json({
       ok: true,
       pinHash,
@@ -5403,13 +5669,16 @@ async function startServer() {
       return;
     }
 
-    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
-    if (settingsDoc.status === 'error' || settingsDoc.status === 'forbidden') {
-      res.status(503).json({ error: 'Unable to verify Wallet security settings. Try again.' });
+    const secResult = await loadUserSecuritySettings(authUser.uid, authUser.idToken);
+    if (!secResult.ok) {
+      res.status(secResult.status).json({
+        error: secResult.error,
+        quotaExceeded: secResult.quotaExceeded,
+      });
       return;
     }
 
-    const storedPinHash = settingsDoc.status === 'found' ? readFirestoreString(settingsDoc.fields, 'pinHash') : '';
+    const storedPinHash = secResult.security.pinHash;
     const authTimeSec = getIdTokenAuthTimeSec(authUser.idToken);
     const isFreshLogin = authTimeSec !== null && Math.floor(Date.now() / 1000) - authTimeSec <= 300;
 
@@ -5427,6 +5696,12 @@ async function startServer() {
       res.status(403).json({ error: 'Set your 4-digit Wallet PIN or sign in freshly before enabling Fingerprint / Face ID.' });
       return;
     }
+
+    updateCachedUserSecurity(authUser.uid, {
+      biometricCredentialId: credentialId,
+      biometricPublicKey: parsedKey.normalizedBase64Url,
+      biometricType,
+    });
 
     res.status(200).json({
       ok: true,
@@ -5453,15 +5728,24 @@ async function startServer() {
       return;
     }
 
-    const settingsDoc = await getFirestoreDoc(`userSettings/${authUser.uid}`, authUser.idToken);
-    if (settingsDoc.status !== 'found' || !settingsDoc.fields) {
+    const secResult = await loadUserSecuritySettings(authUser.uid, authUser.idToken, {
+      allowCacheFreshMs: 5 * 60_000,
+    });
+    if (!secResult.ok) {
+      res.status(secResult.status).json({
+        error: secResult.error,
+        quotaExceeded: secResult.quotaExceeded,
+      });
+      return;
+    }
+    if (secResult.notFound) {
       res.status(400).json({ error: 'Fingerprint / Face ID is not enrolled for this wallet yet.' });
       return;
     }
 
-    const storedPubKeyB64 = readFirestoreString(settingsDoc.fields, 'biometricPublicKey');
-    const storedType = readFirestoreString(settingsDoc.fields, 'biometricType');
-    const storedCredId = readFirestoreString(settingsDoc.fields, 'biometricCredentialId');
+    const storedPubKeyB64 = secResult.security.biometricPublicKey;
+    const storedType = secResult.security.biometricType;
+    const storedCredId = secResult.security.biometricCredentialId;
     if (!storedPubKeyB64 || !storedType || !storedCredId) {
       res.status(400).json({ error: 'Fingerprint / Face ID is not configured. Enable it in Wallet Security Settings first.' });
       return;
@@ -5917,6 +6201,9 @@ async function startServer() {
       cableProvider?: string;
       smartcardNumber?: string;
       packageId?: string;
+      provider?: string;
+      targetIdentifier?: string;
+      packageName?: string;
     };
 
     const txType = body.type || '';
@@ -5957,6 +6244,19 @@ async function startServer() {
 
     if (existingTxDoc.status === 'found' || existingTxDoc.status === 'forbidden') {
       res.status(409).json({ error: 'Duplicate transaction blocked. Start a fresh request to pay again.' });
+      return;
+    }
+    if (
+      existingTxDoc.status === 'quota_exceeded' ||
+      walletDoc.status === 'quota_exceeded' ||
+      settingsDoc.status === 'quota_exceeded'
+    ) {
+      res.status(503).json({
+        gatewayStatus: 'failed',
+        quotaExceeded: true,
+        error:
+          'Database daily read limit reached (resets tomorrow at midnight Pacific). Wallet transfers and bill payments are paused until quota resets or the database plan is upgraded. Wallet balance was not changed.',
+      });
       return;
     }
     if (existingTxDoc.status === 'error') {
@@ -6000,6 +6300,12 @@ async function startServer() {
     }
 
     const authoritativePinHash = readFirestoreString(settingsDoc.fields, 'pinHash');
+    updateCachedUserSecurity(uid, {
+      pinHash: authoritativePinHash,
+      biometricCredentialId: readFirestoreString(settingsDoc.fields, 'biometricCredentialId'),
+      biometricPublicKey: readFirestoreString(settingsDoc.fields, 'biometricPublicKey'),
+      biometricType: readFirestoreString(settingsDoc.fields, 'biometricType'),
+    });
     // Outgoing payments require EITHER a verified single-use cryptographic biometricToken OR Wallet PIN check
     if (body.biometricToken) {
       const bioCheck = verifyAndConsumeBiometricToken(uid, body.biometricToken);
@@ -6159,11 +6465,20 @@ async function startServer() {
         const transferStatus = (trfJson.data?.status || '').toLowerCase();
         const acceptedTransferStatuses = new Set(['success', 'pending', 'received']);
         if (!trfResp.ok || !trfJson.status || !acceptedTransferStatuses.has(transferStatus)) {
+          clearPayoutHealthCache();
           const gwStatus = transferStatus === 'otp' ? 'pending' : 'failed';
-          const trfMsg = trfJson.message || '';
+          const trfMsg = (trfJson.message || '').trim();
           const otpHint =
             transferStatus === 'otp'
-              ? "Paystack Transfer OTP is enabled on your Paystack account. Turn off 'Confirm transfers before sending (OTP)' in Paystack Dashboard -> Settings -> Preferences to send instant bank transfers."
+              ? "Paystack Transfer OTP is enabled on the Paystack account. Turn off 'Confirm transfers before sending (OTP)' in Paystack Dashboard → Settings → Preferences to allow instant bank transfers."
+              : '';
+          const starterHint =
+            /starter|third party|registered business/i.test(trfMsg)
+              ? 'Paystack Starter Businesses cannot send external bank payouts for users. Upgrade to a Registered Business in Paystack Dashboard to enable bank transfers.'
+              : '';
+          const balanceHint =
+            /balance is not enough|insufficient|not enough/i.test(trfMsg)
+              ? 'Paystack merchant NGN payout balance is currently too low for this bank transfer (your JN Wallet balance was NOT deducted). Card/bank deposits settle T+1 business day, or top up your Paystack Balance in Paystack Dashboard.'
               : '';
           const testModeHint =
             ps.isTestMode && /starter|third party|insufficient|balance|disabled/i.test(trfMsg)
@@ -6173,6 +6488,8 @@ async function startServer() {
             gatewayStatus: gwStatus,
             error:
               otpHint ||
+              starterHint ||
+              balanceHint ||
               (trfMsg
                 ? `${trfMsg}${testModeHint}`
                 : `Paystack transfer status is ${transferStatus || 'unconfirmed'}. Wallet balance was not changed.`),
@@ -6180,6 +6497,7 @@ async function startServer() {
           return;
         }
 
+        clearPayoutHealthCache();
         recordDailyTransferTotal(uid, amount);
         const isPendingSettlement = transferStatus === 'pending' || transferStatus === 'received';
         result = {
@@ -6386,6 +6704,29 @@ async function startServer() {
           tokenCode: '',
           note: cleanNote || `${pkg.name} renewal for ${smartcard}`,
           amount: pkg.price,
+        };
+      } else if (txType === 'bill_pay') {
+        const provider = (body.provider || 'JN Market Escrow').trim().slice(0, 80);
+        if (amount < 100 || amount > 1_000_000) {
+          res.status(400).json({ gatewayStatus: 'failed', error: 'Escrow payment must be between ₦100 and ₦1,000,000.' });
+          return;
+        }
+        const targetId = (body.targetIdentifier || 'escrow_order').trim().slice(0, 80);
+        const pkgName = (body.packageName || provider).trim().slice(0, 100);
+        result = {
+          ok: true,
+          sandboxMode: false,
+          reference: `JN-ESC-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          idempotencyKey,
+          provider,
+          title: (cleanNote || `${provider} Payment`).slice(0, 120),
+          counterpartyName: provider.slice(0, 80),
+          counterpartyHandle: 'jn_escrow',
+          targetIdentifier: targetId,
+          packageName: pkgName,
+          tokenCode: '',
+          note: cleanNote || 'Protected JN Market Escrow hold',
+          amount: Number(amount.toFixed(2)),
         };
       } else {
         res.status(400).json({ error: 'Unsupported wallet transaction type.' });
@@ -7403,8 +7744,11 @@ async function startServer() {
     ? envVapidSubject
     : 'mailto:nmaju78@gmail.com';
 
+  const VAPID_KEYS_FILE = path.join(UPLOAD_DIR, '.jn-vapid-keys.json');
+  const PUSH_STATE_FILE = path.join(UPLOAD_DIR, '.jn-push-state.json');
+
   let vapidPersistent = false;
-  let vapidKeys: { publicKey: string; privateKey: string };
+  let vapidKeys: { publicKey: string; privateKey: string } | null = null;
   if (envVapidPublic && envVapidPrivate) {
     try {
       webPush.setVapidDetails(vapidSubject, envVapidPublic, envVapidPrivate);
@@ -7412,14 +7756,41 @@ async function startServer() {
       vapidPersistent = true;
     } catch {
       console.warn(
-        '[push] Configured VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY are invalid (expected URL-safe base64 65-byte public key and 32-byte private key). Falling back to generated session keys.'
+        '[push] Configured VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY are invalid (expected URL-safe base64 65-byte public key and 32-byte private key). Falling back to persisted/generated keys.'
       );
-      vapidKeys = webPush.generateVAPIDKeys();
-      webPush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
     }
-  } else {
-    vapidKeys = webPush.generateVAPIDKeys();
-    webPush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
+  }
+  if (!vapidKeys) {
+    try {
+      if (fs.existsSync(VAPID_KEYS_FILE)) {
+        const stored = JSON.parse(fs.readFileSync(VAPID_KEYS_FILE, 'utf-8')) as {
+          publicKey?: string;
+          privateKey?: string;
+        };
+        if (stored.publicKey && stored.privateKey) {
+          webPush.setVapidDetails(vapidSubject, stored.publicKey, stored.privateKey);
+          vapidKeys = { publicKey: stored.publicKey, privateKey: stored.privateKey };
+          vapidPersistent = true;
+        }
+      }
+    } catch {
+      vapidKeys = null;
+    }
+  }
+  if (!vapidKeys) {
+    const generated = webPush.generateVAPIDKeys();
+    webPush.setVapidDetails(vapidSubject, generated.publicKey, generated.privateKey);
+    vapidKeys = generated;
+    try {
+      fs.writeFileSync(
+        VAPID_KEYS_FILE,
+        JSON.stringify({ publicKey: generated.publicKey, privateKey: generated.privateKey }),
+        { mode: 0o600 }
+      );
+      vapidPersistent = true;
+    } catch {
+      vapidPersistent = false;
+    }
   }
 
   type PushAlertType = 'message' | 'call' | 'payment' | 'like' | 'comment' | 'live' | 'system';
@@ -7466,6 +7837,77 @@ async function startServer() {
   const androidTokensByHash = new Map<string, AndroidDeviceTokenRecord>();
   const androidTokenHashesByUid = new Map<string, Set<string>>();
   const pushRateLimits = new Map<string, number[]>();
+
+  try {
+    if (fs.existsSync(PUSH_STATE_FILE)) {
+      const rawPush = JSON.parse(fs.readFileSync(PUSH_STATE_FILE, 'utf-8')) as {
+        webPushSubs?: Array<StoredWebPushSub>;
+        pendingAlerts?: Record<string, PendingAndroidAlert[]>;
+        androidTokens?: Array<AndroidDeviceTokenRecord>;
+      };
+      if (Array.isArray(rawPush.webPushSubs)) {
+        for (const sub of rawPush.webPushSubs) {
+          if (!sub?.uid || !sub?.id || !sub?.endpoint) continue;
+          let map = webPushSubsByUid.get(sub.uid);
+          if (!map) {
+            map = new Map<string, StoredWebPushSub>();
+            webPushSubsByUid.set(sub.uid, map);
+          }
+          map.set(sub.id, sub);
+        }
+      }
+      if (rawPush.pendingAlerts && typeof rawPush.pendingAlerts === 'object') {
+        for (const [targetUid, arr] of Object.entries(rawPush.pendingAlerts)) {
+          if (Array.isArray(arr) && arr.length > 0) {
+            pendingAlertsByUid.set(targetUid, arr.slice(-25));
+          }
+        }
+      }
+      if (Array.isArray(rawPush.androidTokens)) {
+        for (const rec of rawPush.androidTokens) {
+          if (!rec?.uid || !rec?.tokenHashHex) continue;
+          androidTokensByHash.set(rec.tokenHashHex, rec);
+          let set = androidTokenHashesByUid.get(rec.uid);
+          if (!set) {
+            set = new Set<string>();
+            androidTokenHashesByUid.set(rec.uid, set);
+          }
+          set.add(rec.tokenHashHex);
+        }
+      }
+    }
+  } catch {
+    // Start with empty push maps if disk cache cannot be read
+  }
+
+  let pushSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleSavePushState() {
+    if (pushSaveTimer) return;
+    pushSaveTimer = setTimeout(() => {
+      pushSaveTimer = null;
+      try {
+        const webPushSubs: StoredWebPushSub[] = [];
+        for (const userMap of webPushSubsByUid.values()) {
+          for (const sub of userMap.values()) {
+            webPushSubs.push(sub);
+          }
+        }
+        const pendingAlerts: Record<string, PendingAndroidAlert[]> = {};
+        for (const [u, arr] of pendingAlertsByUid.entries()) {
+          if (arr.length > 0) pendingAlerts[u] = arr.slice(-25);
+        }
+        const androidTokens = Array.from(androidTokensByHash.values());
+        fs.writeFileSync(
+          PUSH_STATE_FILE,
+          JSON.stringify({ webPushSubs, pendingAlerts, androidTokens }),
+          { mode: 0o600 }
+        );
+      } catch {
+        // Non-fatal disk persistence warning
+      }
+    }, 500);
+    pushSaveTimer.unref?.();
+  }
 
   function isSafePushEndpoint(rawUrl: string): boolean {
     if (!rawUrl || rawUrl.length > 1024) return false;
@@ -7591,6 +8033,7 @@ async function startServer() {
         while (queue.length > 25) queue.shift();
         pendingAlertsByUid.set(targetUid, queue);
         androidQueued = true;
+        scheduleSavePushState();
       }
     }
 
@@ -7622,12 +8065,14 @@ async function startServer() {
           const statusCode = (err as { statusCode?: number })?.statusCode;
           if (statusCode === 404 || statusCode === 410) {
             userSubs.delete(subId);
+            scheduleSavePushState();
           }
         }
       });
       await Promise.allSettled(deliveries);
       if (userSubs.size === 0) {
         webPushSubsByUid.delete(targetUid);
+        scheduleSavePushState();
       }
     }
 
@@ -7637,7 +8082,7 @@ async function startServer() {
   // Expose public VAPID key (never private key)
   app.get('/api/push/public-key', (_req: Request, res: Response) => {
     res.status(200).json({
-      publicKey: vapidKeys.publicKey,
+      publicKey: vapidKeys!.publicKey,
       persistent: vapidPersistent,
     });
   });
@@ -7690,6 +8135,7 @@ async function startServer() {
       prefs,
       updatedAtMs: Date.now(),
     });
+    scheduleSavePushState();
 
     res.status(200).json({ ok: true, id: subId });
   });
@@ -7712,6 +8158,7 @@ async function startServer() {
         userSubs.clear();
       }
       if (userSubs.size === 0) webPushSubsByUid.delete(authUser.uid);
+      scheduleSavePushState();
     }
     res.status(200).json({ ok: true });
   });
@@ -7762,6 +8209,7 @@ async function startServer() {
       }
     }
     androidTokenHashesByUid.set(authUser.uid, existingHashes);
+    scheduleSavePushState();
 
     res.status(200).json({ ok: true, pollToken, deviceId });
   });
@@ -7797,6 +8245,7 @@ async function startServer() {
         }
       }
     }
+    scheduleSavePushState();
     res.status(200).json({ ok: true });
   });
 
@@ -7813,6 +8262,7 @@ async function startServer() {
         androidTokensByHash.delete(h);
       }
       androidTokenHashesByUid.delete(authUser.uid);
+      scheduleSavePushState();
     }
     res.status(200).json({ ok: true });
   });
@@ -7839,6 +8289,7 @@ async function startServer() {
       const ackSet = new Set(ackParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 50));
       queue = queue.filter((a) => !ackSet.has(a.id));
       pendingAlertsByUid.set(uid, queue);
+      scheduleSavePushState();
     }
     const alerts = queue.slice(0, 15);
     res.status(200).json({ ok: true, alerts });
@@ -7908,6 +8359,45 @@ async function startServer() {
       tag: typeof body?.tag === 'string' ? body.tag : undefined,
     });
     res.status(200).json({ ok: true, ...result });
+  });
+
+  registerCommunityRoutes(app, {
+    uploadDir: UPLOAD_DIR,
+    extractFirebaseAuthHeader,
+    verifyFirebaseAuth,
+    stripPrototypePollution,
+    getPaystackConfig,
+    getFirestoreDoc: (docPath, idToken) =>
+      getFirestoreDoc(docPath, idToken) as Promise<{
+        status: 'found' | 'not_found' | 'forbidden' | 'quota_exceeded' | 'error';
+        fields: Record<string, unknown> | null;
+      }>,
+    readFirestoreString: (fields, key) =>
+      readFirestoreString(fields as Record<string, FirestoreRestValue> | null, key),
+    readFirestoreNumber: (fields, key) =>
+      readFirestoreNumber(fields as Record<string, FirestoreRestValue> | null, key),
+    readFirestoreBoolean: (fields, key) => {
+      const val = (fields as Record<string, FirestoreRestValue> | null)?.[key]?.booleanValue;
+      return typeof val === 'boolean' ? val : null;
+    },
+    getOrCreateCoinWallet,
+    saveLiveGiftsStore,
+    coinValueNgn: LIVE_COIN_VALUE_NGN,
+    creatorGiftShareRate: CREATOR_GIFT_SHARE_RATE,
+    dispatchBackgroundAlert: async (targetUid, payload) => {
+      const result = await dispatchBackgroundAlert(targetUid, {
+        ...payload,
+        url: payload.url || '/',
+      });
+      const sent = result.webDelivered + (result.androidQueued ? 1 : 0);
+      return { sent, failed: 0, removed: 0, total: sent };
+    },
+  });
+
+  registerAiRoutes(app, {
+    extractFirebaseAuthHeader,
+    verifyFirebaseAuth,
+    stripPrototypePollution,
   });
 
   // Return JSON 404 for unmatched /api routes instead of SPA HTML
@@ -8043,10 +8533,21 @@ async function startServer() {
 
   const chatWss = new WebSocketServer({ noServer: true, maxPayload: 300 * 1024 });
   const chatOnlineSockets = new Map<string, Set<WebSocket>>();
+  const chatLastSeenByUid = new Map<string, number>();
+
+  const getPresenceSnapshot = () => {
+    const onlineUids = Array.from(chatOnlineSockets.keys());
+    const lastSeenByUid: Record<string, number> = {};
+    for (const [uid, ts] of chatLastSeenByUid.entries()) {
+      if (!chatOnlineSockets.has(uid)) {
+        lastSeenByUid[uid] = ts;
+      }
+    }
+    return { onlineUids, lastSeenByUid };
+  };
 
   const broadcastChatPresence = () => {
-    const onlineUids = Array.from(chatOnlineSockets.keys());
-    const payload = { type: 'presence', onlineUids };
+    const payload = { type: 'presence', ...getPresenceSnapshot() };
     for (const sockets of chatOnlineSockets.values()) {
       for (const client of sockets) {
         safeWsSend(client, payload);
@@ -8464,10 +8965,11 @@ async function startServer() {
           chatOnlineSockets.set(authedUid, userSockets);
         }
         userSockets.add(ws);
+        chatLastSeenByUid.set(authedUid, Date.now());
         safeWsSend(ws, {
           type: 'auth-ok',
           uid: authedUid,
-          onlineUids: Array.from(chatOnlineSockets.keys()),
+          ...getPresenceSnapshot(),
         });
         if (wasOffline) {
           broadcastChatPresence();
@@ -8711,6 +9213,7 @@ async function startServer() {
       userSockets.delete(ws);
       if (userSockets.size === 0) {
         chatOnlineSockets.delete(authedUid);
+        chatLastSeenByUid.set(authedUid, Date.now());
         broadcastChatPresence();
       }
     });

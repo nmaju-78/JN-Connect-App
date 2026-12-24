@@ -35,6 +35,9 @@ import com.jnconnect.app.model.LiveTopGifter
 import com.jnconnect.app.model.MusicCatalogTrack
 import com.jnconnect.app.model.PaystackInitResult
 import com.jnconnect.app.model.PaystackVerifyResult
+import com.jnconnect.app.model.JnAiMessage
+import com.jnconnect.app.model.PageDirectMessage
+import com.jnconnect.app.model.PageMessageThread
 import com.jnconnect.app.model.ProviderStatus
 import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.model.SendLiveGiftResult
@@ -1694,6 +1697,251 @@ class ApiClient(
                 wallet = parsedWallet,
                 payout = parsedPayout
             )
+        }
+    }
+
+    // --- Page Messaging (/api/community/pages/...) ---
+
+    private fun parsePageDirectMessageJson(obj: JSONObject): PageDirectMessage = PageDirectMessage(
+        id = obj.optString("id", ""),
+        senderUid = obj.optString("senderUid", ""),
+        senderRole = obj.optString("senderRole", "user"),
+        senderName = obj.optString("senderName", "Member"),
+        senderHandle = obj.optString("senderHandle", ""),
+        senderAvatar = obj.optString("senderAvatar", ""),
+        text = obj.optString("text", ""),
+        createdAtMs = obj.optLong("createdAtMs", 0L)
+    )
+
+    private fun parsePageMessageThreadJson(obj: JSONObject): PageMessageThread {
+        val msgsArr = obj.optJSONArray("messages")
+        val messages = mutableListOf<PageDirectMessage>()
+        if (msgsArr != null) {
+            for (i in 0 until msgsArr.length()) {
+                val m = msgsArr.optJSONObject(i) ?: continue
+                messages.add(parsePageDirectMessageJson(m))
+            }
+        }
+        return PageMessageThread(
+            id = obj.optString("id", ""),
+            pageId = obj.optString("pageId", ""),
+            pageName = obj.optString("pageName", "Page"),
+            pageHandle = obj.optString("pageHandle", "page"),
+            pageAvatar = obj.optString("pageAvatar", ""),
+            pageOwnerUid = obj.optString("pageOwnerUid", ""),
+            visitorUid = obj.optString("visitorUid", ""),
+            visitorName = obj.optString("visitorName", "Member"),
+            visitorHandle = obj.optString("visitorHandle", "member"),
+            visitorAvatar = obj.optString("visitorAvatar", ""),
+            messages = messages,
+            lastMessage = obj.optString("lastMessage", ""),
+            ownerUnread = obj.optInt("ownerUnread", 0),
+            visitorUnread = obj.optInt("visitorUnread", 0),
+            createdAtMs = obj.optLong("createdAtMs", 0L),
+            updatedAtMs = obj.optLong("updatedAtMs", 0L)
+        )
+    }
+
+    suspend fun getPageThreads(
+        idToken: String,
+        pageId: String
+    ): List<PageMessageThread> = withContext(Dispatchers.IO) {
+        val safePageId = URLEncoder.encode(pageId.trim(), "UTF-8")
+        val req = Request.Builder()
+            .url("$baseUrl/api/community/pages/$safePageId/threads")
+            .header("X-Firebase-Auth", idToken)
+            .header("Authorization", "Bearer $idToken")
+            .get()
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(
+                    json.optString("error").ifBlank { "Unable to load Page messages." }
+                )
+            }
+            val arr = json.optJSONArray("threads") ?: return@withContext emptyList()
+            val out = mutableListOf<PageMessageThread>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                out.add(parsePageMessageThreadJson(item))
+            }
+            out
+        }
+    }
+
+    suspend fun sendPageMessage(
+        idToken: String,
+        pageId: String,
+        text: String,
+        senderRole: String,
+        threadId: String? = null,
+        pageName: String = "",
+        pageHandle: String = "",
+        pageAvatar: String = "",
+        pageOwnerUid: String = "",
+        senderName: String = "",
+        senderHandle: String = "",
+        senderAvatar: String = ""
+    ): PageMessageThread = withContext(Dispatchers.IO) {
+        val safePageId = URLEncoder.encode(pageId.trim(), "UTF-8")
+        val body = JSONObject().apply {
+            put("text", text.trim().take(1000))
+            put("senderRole", if (senderRole == "page") "page" else "user")
+            if (!threadId.isNullOrBlank()) put("threadId", threadId)
+            put("pageName", pageName.take(60))
+            put("pageHandle", pageHandle.take(24))
+            if (!pageAvatar.startsWith("data:")) put("pageAvatar", pageAvatar.take(500))
+            put("pageOwnerUid", pageOwnerUid.take(128))
+            put("senderName", senderName.take(60))
+            put("senderHandle", senderHandle.take(24))
+            if (!senderAvatar.startsWith("data:")) put("senderAvatar", senderAvatar.take(500))
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/community/pages/$safePageId/messages")
+            .header("X-Firebase-Auth", idToken)
+            .header("Authorization", "Bearer $idToken")
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        executeCall(req).use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            if (isHtmlOrUnpublishedBackend(resp.code, raw, json)) {
+                throw BackendUnavailableException(resp.code, unpublishedBackendMessage(resp.code))
+            }
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(
+                    json.optString("error").ifBlank { "Could not send Page message." }
+                )
+            }
+            val threadObj = json.optJSONObject("thread")
+                ?: throw IllegalStateException("Server did not return the updated thread.")
+            parsePageMessageThreadJson(threadObj)
+        }
+    }
+
+    suspend fun markPageThreadRead(
+        idToken: String,
+        pageId: String,
+        threadId: String
+    ) = withContext(Dispatchers.IO) {
+        val safePageId = URLEncoder.encode(pageId.trim(), "UTF-8")
+        val safeThreadId = URLEncoder.encode(threadId.trim(), "UTF-8")
+        val req = Request.Builder()
+            .url("$baseUrl/api/community/pages/$safePageId/threads/$safeThreadId/read")
+            .header("X-Firebase-Auth", idToken)
+            .header("Authorization", "Bearer $idToken")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        runCatching { executeCall(req).use { } }
+    }
+
+    // --- JN AI Assistant (/api/ai/assistant with SSE streaming) ---
+
+    suspend fun streamJnAiAssistant(
+        idToken: String,
+        message: String,
+        history: List<JnAiMessage>,
+        imageDataUrl: String? = null,
+        userName: String = "",
+        onDelta: (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val historyArr = JSONArray()
+        history.takeLast(8).forEach { turn ->
+            val role = if (turn.role == "assistant") "assistant" else "user"
+            val text = turn.text.trim().take(1800)
+            if (text.isNotBlank()) {
+                historyArr.put(
+                    JSONObject().apply {
+                        put("role", role)
+                        put("text", text)
+                    }
+                )
+            }
+        }
+        val body = JSONObject().apply {
+            put("message", message.trim().take(4000))
+            put("history", historyArr)
+            if (!imageDataUrl.isNullOrBlank()) put("imageDataUrl", imageDataUrl)
+            if (userName.isNotBlank()) put("userName", userName.take(60))
+            put("stream", true)
+        }
+
+        val req = Request.Builder()
+            .url("$baseUrl/api/ai/assistant")
+            .header("X-Firebase-Auth", idToken)
+            .header("Authorization", "Bearer $idToken")
+            .header("Accept", "text/event-stream")
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+
+        val aiClient = client.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+
+        val resp = try {
+            aiClient.newCall(req).execute()
+        } catch (io: IOException) {
+            throw BackendUnavailableException(0, "Unable to reach JN AI Assistant: ${io.message ?: "network error"}")
+        }
+
+        resp.use { r ->
+            val contentType = r.header("Content-Type").orEmpty().lowercase(Locale.US)
+            if (!r.isSuccessful || !contentType.contains("text/event-stream")) {
+                val raw = r.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (isHtmlOrUnpublishedBackend(r.code, raw, json)) {
+                    throw BackendUnavailableException(r.code, unpublishedBackendMessage(r.code))
+                }
+                if (!r.isSuccessful || !json.optBoolean("ok", false)) {
+                    throw IllegalStateException(
+                        json.optString("error").ifBlank { "JN AI Assistant could not reply right now." }
+                    )
+                }
+                val reply = json.optString("reply", "").trim()
+                if (reply.isBlank()) {
+                    throw IllegalStateException("JN AI Assistant returned an empty response. Please try again.")
+                }
+                onDelta(reply)
+                return@withContext reply
+            }
+
+            val source = r.body?.source()
+                ?: throw IllegalStateException("Streaming response was empty. Please try again.")
+            val fullBuilder = StringBuilder()
+
+            while (!source.exhausted()) {
+                currentCoroutineContext().ensureActive()
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val jsonStr = line.substring(5).trim()
+                if (jsonStr.isEmpty()) continue
+                val payload = runCatching { JSONObject(jsonStr) }.getOrNull() ?: continue
+                val err = payload.optString("error", "")
+                if (err.isNotBlank()) {
+                    throw IllegalStateException(err)
+                }
+                val delta = payload.optString("delta", "")
+                if (delta.isNotEmpty()) {
+                    fullBuilder.append(delta)
+                    onDelta(fullBuilder.toString())
+                }
+                if (payload.optBoolean("done", false)) {
+                    break
+                }
+            }
+
+            val finalText = fullBuilder.toString().trim()
+            if (finalText.isBlank()) {
+                throw IllegalStateException("JN AI Assistant returned an empty response. Please rephrase and try again.")
+            }
+            finalText
         }
     }
 }

@@ -21,6 +21,7 @@ import {
 import {
   doc,
   getDoc,
+  getDocFromCache,
   onSnapshot,
   serverTimestamp,
   setDoc,
@@ -187,6 +188,7 @@ export function useAuthAndProfile() {
   const [authInfo, setAuthInfo] = useState<string | null>(null);
   const [firestoreError, setFirestoreError] = useState<string | null>(null);
   const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [profileSyncNonce, setProfileSyncNonce] = useState(0);
   const [phoneE164Pending, setPhoneE164Pending] = useState('');
   const [phoneOtpSent, setPhoneOtpSent] = useState(false);
   const [phoneCooldownSeconds, setPhoneCooldownSeconds] = useState(0);
@@ -287,11 +289,41 @@ export function useAuthAndProfile() {
       }
     };
 
+    let cancelled = false;
     const reportListenerError = (error: unknown, path: string) => {
-      setProfileLoading(false);
       if (isFirestoreQuotaError(error)) {
         setQuotaExceeded(true);
+        void Promise.all([
+          getDocFromCache(doc(db, 'publicProfiles', user.uid)).catch(() => null),
+          getDocFromCache(doc(db, 'users', user.uid)).catch(() => null),
+          getDocFromCache(doc(db, 'wallets', user.uid)).catch(() => null),
+          getDocFromCache(doc(db, 'userSettings', user.uid)).catch(() => null),
+        ])
+          .then(([pSnap, aSnap, wSnap, sSnap]) => {
+            if (cancelled) return;
+            if (pSnap?.exists()) setProfile(pSnap.data() as PublicProfile);
+            if (aSnap?.exists()) setAccount(aSnap.data() as UserAccount);
+            if (wSnap?.exists()) setWallet(wSnap.data() as Wallet);
+            if (sSnap?.exists()) {
+              setSettings(sSnap.data() as UserSettings);
+              settingsResolvedRef.current = true;
+            }
+            if (!(pSnap?.exists() && wSnap?.exists())) {
+              try {
+                handleFirestoreError(error, OperationType.GET, path);
+              } catch (formatted) {
+                setFirestoreError((prev) =>
+                  prev || (formatted instanceof Error ? formatted.message : String(formatted))
+                );
+              }
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setProfileLoading(false);
+          });
+        return;
       }
+      setProfileLoading(false);
       try {
         handleFirestoreError(error, OperationType.GET, path);
       } catch (formatted) {
@@ -353,12 +385,19 @@ export function useAuthAndProfile() {
     );
 
     return () => {
+      cancelled = true;
       unsubProfile();
       unsubAccount();
       unsubWallet();
       unsubSettings();
     };
-  }, [authReady, user]);
+  }, [authReady, user, profileSyncNonce]);
+
+  const retryProfileSync = useCallback(() => {
+    setFirestoreError(null);
+    setQuotaExceeded(false);
+    setProfileSyncNonce((n) => n + 1);
+  }, []);
 
   // Reset legacy USD or untouched init-bonus wallets to ₦0.00 in Firestore
   useEffect(() => {
@@ -482,10 +521,16 @@ export function useAuthAndProfile() {
     setAuthError(null);
     setAuthInfo(null);
     setAuthBusy(true);
+    let isEmbedded = false;
+    try {
+      isEmbedded = typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      isEmbedded = true;
+    }
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (error) {
-      const mapped = mapFirebaseAuthError(error, 'Unable to sign in with Google.');
+      const mapped = mapFirebaseAuthError(error, 'Unable to sign in with Google.', { isEmbedded });
       if (mapped) {
         setAuthError(mapped);
       }
@@ -604,7 +649,13 @@ export function useAuthAndProfile() {
         startOtpCountdown(60);
       } catch (error) {
         clearRecaptcha();
-        setAuthError(mapFirebaseAuthError(error, 'Could not send SMS verification code.'));
+        let isEmbedded = false;
+        try {
+          isEmbedded = typeof window !== 'undefined' && window.self !== window.top;
+        } catch {
+          isEmbedded = true;
+        }
+        setAuthError(mapFirebaseAuthError(error, 'Could not send SMS verification code.', { isEmbedded }));
       } finally {
         setAuthBusy(false);
       }
@@ -696,10 +747,14 @@ export function useAuthAndProfile() {
       const accountNumber = deriveAccountNumber(user.uid);
 
       const handleRef = doc(db, 'handles', cleanHandle);
+      let handleAlreadyOwned = false;
       try {
         const existingHandle = await getDoc(handleRef);
-        if (existingHandle.exists() && existingHandle.data()?.uid !== user.uid) {
-          throw new Error(`@${cleanHandle} is already taken. Try another username.`);
+        if (existingHandle.exists()) {
+          if (existingHandle.data()?.uid !== user.uid) {
+            throw new Error(`@${cleanHandle} is already taken. Try another username.`);
+          }
+          handleAlreadyOwned = true;
         }
       } catch (err) {
         if (err instanceof Error && err.message.includes('already taken')) {
@@ -716,11 +771,13 @@ export function useAuthAndProfile() {
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
-      batch.set(handleRef, {
-        handle: cleanHandle,
-        uid: user.uid,
-        createdAt: now,
-      });
+      if (!handleAlreadyOwned) {
+        batch.set(handleRef, {
+          handle: cleanHandle,
+          uid: user.uid,
+          createdAt: now,
+        });
+      }
 
       if (!existingUserSnap.exists()) {
         batch.set(doc(db, 'users', user.uid), {
@@ -1399,6 +1456,7 @@ export function useAuthAndProfile() {
     authInfo,
     firestoreError,
     quotaExceeded,
+    retryProfileSync,
     phoneE164Pending,
     phoneOtpSent,
     phoneCooldownSeconds,

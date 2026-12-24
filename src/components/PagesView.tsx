@@ -21,6 +21,7 @@ import { Avatar } from './Avatar';
 import { MediaVideo } from './MediaVideo';
 import { MusicAudioBar } from './MusicAudioBar';
 import { PageEditorModal } from './PageEditorModal';
+import { PageMessagesModal } from './PageMessagesModal';
 import { ReactionControl, ReactionSummary } from './ReactionControl';
 
 interface PagesViewProps {
@@ -85,6 +86,7 @@ export function PagesView({
   const [filterTab, setFilterTab] = useState<PagesFilterTab>('discover');
   const [searchText, setSearchText] = useState('');
   const [editingPage, setEditingPage] = useState<Page | null>(null);
+  const [messagingPage, setMessagingPage] = useState<Page | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [followBusyId, setFollowBusyId] = useState<string | null>(null);
@@ -337,6 +339,14 @@ export function PagesView({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setMessagingPage(page)}
+                    className="min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Page Inbox</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => openEditModal(page)}
                     className="min-h-[44px] px-4 rounded-xl bg-[#F0F2F5] hover:bg-slate-200 text-slate-900 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                   >
@@ -345,23 +355,33 @@ export function PagesView({
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  disabled={followBusyId === page.id}
-                  onClick={() => void handleToggleFollow(page)}
-                  className={`flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                    isFollowing
-                      ? 'bg-[#F0F2F5] text-slate-800 hover:bg-slate-200'
-                      : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                  }`}
-                >
-                  {isFollowing ? (
-                    <UserCheck className="w-4 h-4" />
-                  ) : (
-                    <UserPlus className="w-4 h-4" />
-                  )}
-                  <span>{isFollowing ? 'Following Page' : 'Follow Page'}</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={followBusyId === page.id}
+                    onClick={() => void handleToggleFollow(page)}
+                    className={`flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                      isFollowing
+                        ? 'bg-[#F0F2F5] text-slate-800 hover:bg-slate-200'
+                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    }`}
+                  >
+                    {isFollowing ? (
+                      <UserCheck className="w-4 h-4" />
+                    ) : (
+                      <UserPlus className="w-4 h-4" />
+                    )}
+                    <span>{isFollowing ? 'Following Page' : 'Follow Page'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMessagingPage(page)}
+                    className="min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Message Page</span>
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -720,6 +740,13 @@ export function PagesView({
             await onUpdatePage(target, values);
           }
         }}
+      />
+
+      <PageMessagesModal
+        open={Boolean(messagingPage)}
+        page={messagingPage}
+        currentUser={currentUser}
+        onClose={() => setMessagingPage(null)}
       />
 
       {/* Fullscreen Photo Lightbox */}

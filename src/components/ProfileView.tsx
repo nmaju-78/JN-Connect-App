@@ -1,12 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   ArrowLeft,
   ArrowUpRight,
+  Award,
   Ban,
   Bookmark,
   Briefcase,
   Camera,
   Check,
+  Copy,
+  Download,
   Edit3,
   Flag,
   GraduationCap,
@@ -17,15 +21,23 @@ import {
   LogOut,
   MapPin,
   MessageCircle,
+  Pin,
+  PinOff,
   Plus,
+  QrCode,
+  Repeat2,
+  Search,
   Send,
   Settings,
+  Share2,
+  Trash2,
   UserCheck,
   UserPlus,
   X,
 } from 'lucide-react';
 import type { ProfileUpdatePayload } from '../hooks/useAuthAndProfile';
 import { useViewportVideoController } from '../hooks/useViewportVideoController';
+import { downloadMediaFile } from '../lib/download';
 import { compressImageToDataUrl } from '../lib/media';
 import {
   RELATIONSHIP_OPTIONS,
@@ -43,21 +55,34 @@ import type {
   PublicProfile,
   RelationshipStatus,
 } from '../types';
-import { Avatar } from './Avatar';
+import { Avatar, formatPresenceStatus } from './Avatar';
 import { MediaVideo } from './MediaVideo';
 import { MusicAudioBar } from './MusicAudioBar';
 import { PageEditorModal, type PageFormValues } from './PageEditorModal';
+import {
+  EditPostModal,
+  PostPollCard,
+  RepostModal,
+  RepostPreviewCard,
+} from './PostExtras';
 import { ProBadge } from './ProBadge';
 import { ReactionControl, ReactionSummary } from './ReactionControl';
+import { RichCaption } from './RichCaption';
 
 interface ProfileViewProps {
   currentUser: PublicProfile;
   targetProfile: PublicProfile;
   posts: Post[];
   pages?: Page[];
+  profiles?: PublicProfile[];
+  followingIds?: Set<string>;
+  followerIds?: Set<string>;
   postReactions?: Map<string, PostReaction>;
   likedPostIds?: Set<string>;
   savedPostIds?: Set<string>;
+  postPollVotes?: Map<string, number>;
+  onlineUids?: Set<string>;
+  lastSeenByUid?: Record<string, number>;
   proUids?: Set<string>;
   isFollowing: boolean;
   openEditorOnMount?: boolean;
@@ -76,12 +101,21 @@ interface ProfileViewProps {
   onBlockUser: (target: PublicProfile) => Promise<void>;
   onOpenChat: (target: PublicProfile) => void;
   onOpenSendMoney: (target: PublicProfile) => void;
+  onFetchProfilesByUids?: (uids: string[]) => Promise<PublicProfile[]>;
+  onViewProfile?: (target: PublicProfile) => void;
+  onResolveMention?: (handle: string) => Promise<PublicProfile | null>;
+  onClickHashtag?: (hashtag: string) => void;
+  onVotePoll?: (postId: string, optionIndex: number) => Promise<void>;
+  onEditPost?: (postId: string, caption: string) => Promise<void>;
+  onPinPost?: (postId: string | null) => Promise<void>;
+  onRepostPost?: (sourcePost: Post, quoteText: string) => Promise<string | void>;
   onToggleLike?: (postId: string) => Promise<void>;
   onToggleReaction?: (postId: string, emoji: PostReaction) => Promise<void>;
   onToggleSavePost?: (postId: string, category?: PostCategory) => Promise<boolean>;
   onOpenComments: (postId: string, authorName: string) => void;
   onDeletePost?: (postId: string) => Promise<void>;
   onSignOut: () => Promise<void>;
+  badges?: Array<{ id: string; title: string; subtitle: string; unlockedAtMs: number }>;
 }
 
 type ProfileSectionTab = 'posts' | 'photos' | 'videos' | 'saved' | 'pages' | 'about';
@@ -109,9 +143,15 @@ export function ProfileView({
   targetProfile,
   posts,
   pages = [],
+  profiles = [],
+  followingIds,
+  followerIds,
   postReactions,
   likedPostIds,
   savedPostIds,
+  postPollVotes,
+  onlineUids,
+  lastSeenByUid,
   proUids,
   isFollowing,
   openEditorOnMount = false,
@@ -130,14 +170,25 @@ export function ProfileView({
   onBlockUser,
   onOpenChat,
   onOpenSendMoney,
+  onFetchProfilesByUids,
+  onViewProfile,
+  onResolveMention,
+  onClickHashtag,
+  onVotePoll,
+  onEditPost,
+  onPinPost,
+  onRepostPost,
   onToggleLike,
   onToggleReaction,
   onToggleSavePost,
   onOpenComments,
   onDeletePost,
   onSignOut,
+  badges = [],
 }: ProfileViewProps) {
   const isMe = currentUser.uid === targetProfile.uid;
+  const followsYou = !isMe && Boolean(followerIds?.has(targetProfile.uid));
+  const targetPresence = formatPresenceStatus(targetProfile.uid, onlineUids, lastSeenByUid);
 
   const [sectionTab, setSectionTab] = useState<ProfileSectionTab>('posts');
   const [editing, setEditing] = useState(openEditorOnMount && isMe);
@@ -179,6 +230,101 @@ export function ProfileView({
     caption: string;
   } | null>(null);
 
+  const [connectionsModal, setConnectionsModal] = useState<'followers' | 'following' | null>(null);
+  const [connectionsSearch, setConnectionsSearch] = useState('');
+  const [connectionsLoading, setConnectionsLoading] = useState(false);
+  const [connectionsList, setConnectionsList] = useState<PublicProfile[]>([]);
+
+  const [shareQrOpen, setShareQrOpen] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [linkCopied, setLinkCopied] = useState(false);
+
+  const [editingPost, setEditingPost] = useState<Post | null>(null);
+  const [repostingPost, setRepostingPost] = useState<Post | null>(null);
+  const [pinningId, setPinningId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const profileShareUrl = useMemo(
+    () =>
+      typeof window !== 'undefined'
+        ? `${window.location.origin}/?tab=profile&profile=${encodeURIComponent(targetProfile.handle)}`
+        : '',
+    [targetProfile.handle]
+  );
+
+  useEffect(() => {
+    if (!shareQrOpen || !profileShareUrl) return;
+    let cancelled = false;
+    void QRCode.toDataURL(profileShareUrl, {
+      width: 240,
+      margin: 2,
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shareQrOpen, profileShareUrl]);
+
+  useEffect(() => {
+    if (!connectionsModal) return;
+    if (!isMe) {
+      // Scoped cleanly: when viewing another user, show mutual network from loaded profiles
+      const mutuals = profiles.filter(
+        (p) =>
+          p.uid !== targetProfile.uid &&
+          p.uid !== currentUser.uid &&
+          (connectionsModal === 'followers'
+            ? followingIds?.has(p.uid)
+            : followerIds?.has(p.uid))
+      );
+      setConnectionsList(mutuals);
+      setConnectionsLoading(false);
+      return;
+    }
+
+    const uids = Array.from(
+      connectionsModal === 'followers'
+        ? followerIds || new Set<string>()
+        : followingIds || new Set<string>()
+    );
+    if (uids.length === 0) {
+      setConnectionsList([]);
+      setConnectionsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setConnectionsLoading(true);
+    const loader = onFetchProfilesByUids
+      ? onFetchProfilesByUids(uids)
+      : Promise.resolve(profiles.filter((p) => uids.includes(p.uid)));
+    void loader
+      .then((rows) => {
+        if (!cancelled) setConnectionsList(rows);
+      })
+      .finally(() => {
+        if (!cancelled) setConnectionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    connectionsModal,
+    isMe,
+    followerIds,
+    followingIds,
+    onFetchProfilesByUids,
+    profiles,
+    targetProfile.uid,
+    currentUser.uid,
+  ]);
+
   React.useEffect(() => {
     setCoverFailed(false);
   }, [targetProfile.coverUrl]);
@@ -205,10 +351,17 @@ export function ProfileView({
     [pages, targetProfile.uid]
   );
 
-  const userPosts = useMemo(
-    () => posts.filter((p) => p.authorUid === targetProfile.uid),
-    [posts, targetProfile.uid]
-  );
+  const userPosts = useMemo(() => {
+    const mine = posts.filter((p) => p.authorUid === targetProfile.uid);
+    const pinId = targetProfile.pinnedPostId;
+    if (!pinId) return mine;
+    const pinnedIdx = mine.findIndex((p) => p.id === pinId);
+    if (pinnedIdx <= 0) return mine;
+    const copy = [...mine];
+    const [pinnedPost] = copy.splice(pinnedIdx, 1);
+    copy.unshift(pinnedPost);
+    return copy;
+  }, [posts, targetProfile.uid, targetProfile.pinnedPostId]);
 
   const photoPosts = useMemo(
     () => userPosts.filter((p) => p.mediaType === 'photo' && Boolean(p.mediaUrl)),
@@ -442,6 +595,7 @@ export function ProfileView({
                 src={targetProfile.avatarUrl}
                 name={targetProfile.displayName}
                 size="xl"
+                presence={!isMe ? (targetPresence.isOnline ? 'online' : 'offline') : null}
                 className="ring-4 ring-white shadow-md"
               />
               {isMe && (
@@ -474,8 +628,27 @@ export function ProfileView({
               <span className="truncate">{targetProfile.displayName}</span>
               <ProBadge uid={targetProfile.uid} proUids={proUids} size="md" showLabel />
             </h1>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 mt-1">
               <span className="font-mono text-slate-600">@{targetProfile.handle}</span>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                  targetPresence.isOnline
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-slate-100 text-slate-500'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    targetPresence.isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                  }`}
+                />
+                <span>{targetPresence.label}</span>
+              </span>
+              {followsYou && (
+                <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-semibold">
+                  Follows you
+                </span>
+              )}
               {targetProfile.accountNumber && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -520,13 +693,22 @@ export function ProfileView({
                 <Edit3 className="w-4 h-4" />
                 <span>Edit Profile</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setShareQrOpen(true)}
+                aria-label="Share Profile QR Code"
+                title="Share Profile & QR Code"
+                className="min-h-[42px] min-w-[42px] px-3 rounded-xl bg-[#F0F2F5] hover:bg-slate-200 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <QrCode className="w-4 h-4" />
+              </button>
             </div>
           ) : (
-            <div className="mt-4 flex items-center gap-2">
+            <div className="mt-4 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => void onToggleFollow(targetProfile)}
-                className={`flex-1 min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                className={`flex-1 min-w-[120px] min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                   isFollowing
                     ? 'bg-[#F0F2F5] text-slate-800 hover:bg-slate-200'
                     : 'bg-emerald-600 text-white hover:bg-emerald-700'
@@ -555,28 +737,70 @@ export function ProfileView({
                 <ArrowUpRight className="w-4 h-4" />
                 <span>Pay</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setShareQrOpen(true)}
+                aria-label="Share profile"
+                title="Share Profile & QR Code"
+                className="min-h-[42px] min-w-[42px] rounded-xl bg-[#F0F2F5] hover:bg-slate-200 text-slate-700 flex items-center justify-center cursor-pointer"
+              >
+                <Share2 className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {badges.length > 0 && (
+            <div className="mt-3.5 flex flex-wrap gap-1.5">
+              {badges.map((badge) => (
+                <span
+                  key={badge.id}
+                  title={badge.subtitle}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-[11px] font-bold"
+                >
+                  <Award className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>{badge.title}</span>
+                </span>
+              ))}
             </div>
           )}
 
           <div className="grid grid-cols-3 gap-3 mt-4 py-3 border-t border-b border-slate-100 text-center">
-            <div>
+            <button
+              type="button"
+              onClick={() => setSectionTab('posts')}
+              className="rounded-xl py-1 hover:bg-slate-50 transition-colors cursor-pointer"
+            >
               <p className="font-mono-num text-base sm:text-lg font-bold text-slate-900">
                 {targetProfile.postsCount}
               </p>
               <p className="text-xs text-slate-500">Posts</p>
-            </div>
-            <div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConnectionsSearch('');
+                setConnectionsModal('followers');
+              }}
+              className="rounded-xl py-1 hover:bg-slate-50 transition-colors cursor-pointer"
+            >
               <p className="font-mono-num text-base sm:text-lg font-bold text-slate-900">
                 {targetProfile.followersCount}
               </p>
               <p className="text-xs text-slate-500">Followers</p>
-            </div>
-            <div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConnectionsSearch('');
+                setConnectionsModal('following');
+              }}
+              className="rounded-xl py-1 hover:bg-slate-50 transition-colors cursor-pointer"
+            >
               <p className="font-mono-num text-base sm:text-lg font-bold text-slate-900">
                 {targetProfile.followingCount}
               </p>
               <p className="text-xs text-slate-500">Following</p>
-            </div>
+            </button>
           </div>
         </div>
 
@@ -879,11 +1103,122 @@ export function ProfileView({
             <div className="space-y-4">
               {visibleFeedList.map((post) => {
                 const userReaction = postReactions?.get(post.id) ?? (likedPostIds?.has(post.id) ? '❤️' : undefined);
+                const isPinnedPost = sectionTab === 'posts' && targetProfile.pinnedPostId === post.id;
+                const canManagePost = isMe && post.authorUid === currentUser.uid;
                 return (
                 <div
                   key={post.id}
-                  className="rounded-2xl border border-slate-200/75 overflow-hidden bg-slate-50/40"
+                  className={`rounded-2xl border overflow-hidden bg-slate-50/40 ${
+                    isPinnedPost ? 'border-emerald-300 ring-1 ring-emerald-500/20' : 'border-slate-200/75'
+                  }`}
                 >
+                  {(isPinnedPost || canManagePost) && (
+                    <div className="px-4 py-2 bg-white border-b border-slate-100 flex items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        {isPinnedPost ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-bold">
+                            <Pin className="w-3.5 h-3.5" />
+                            <span>Pinned Post</span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-400 font-medium">
+                            {formatRelativeTime(post.createdAt)}
+                            {post.edited ? ' · Edited' : ''}
+                          </span>
+                        )}
+                      </div>
+                      {canManagePost && (
+                        <div className="flex items-center gap-1.5">
+                          {onPinPost && sectionTab === 'posts' && (
+                            <button
+                              type="button"
+                              disabled={pinningId === post.id}
+                              onClick={async () => {
+                                setPinningId(post.id);
+                                try {
+                                  await onPinPost(isPinnedPost ? null : post.id);
+                                } finally {
+                                  setPinningId(null);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-700 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              {isPinnedPost ? (
+                                <>
+                                  <PinOff className="w-3 h-3" />
+                                  <span>Unpin</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Pin className="w-3 h-3" />
+                                  <span>Pin</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {post.mediaUrl && (post.mediaType === 'photo' || post.mediaType === 'video') && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void downloadMediaFile(
+                                  post.mediaUrl,
+                                  `jn-${post.mediaType}-${post.authorHandle}-${post.id.slice(0, 6)}`,
+                                  post.mediaType === 'video' ? 'video' : 'photo'
+                                )
+                              }
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-700 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Save</span>
+                            </button>
+                          )}
+                          {onEditPost && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingPost(post)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+                          )}
+                          {onDeletePost && (
+                            confirmDeleteId === post.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2 py-1 rounded-lg bg-slate-100 text-slate-600 font-semibold cursor-pointer"
+                                >
+                                  No
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteId(null);
+                                    void onDeletePost(post.id);
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(post.id)}
+                                aria-label="Delete post"
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {post.mediaType === 'photo' && post.mediaUrl && (
                     mediaErrorIds[post.id] ? (
                       <div className="py-10 px-4 text-center text-xs text-slate-400">
@@ -939,70 +1274,138 @@ export function ProfileView({
                       />
                     </div>
                   )}
-                  <div className="p-4">
+                  <div className="pt-3">
                     {post.caption && (
-                      <p className="text-sm text-slate-800 leading-relaxed mb-2.5">
-                        {post.caption}
+                      <p className="px-4 text-sm text-slate-800 leading-relaxed mb-2.5 whitespace-pre-wrap break-words">
+                        <RichCaption
+                          text={post.caption}
+                          onClickHashtag={onClickHashtag}
+                          onClickMention={async (h) => {
+                            const localMatch = profiles.find((p) => p.handle.toLowerCase() === h.toLowerCase());
+                            if (localMatch && onViewProfile) {
+                              onViewProfile(localMatch);
+                              return;
+                            }
+                            if (onResolveMention && onViewProfile) {
+                              const found = await onResolveMention(h);
+                              if (found) onViewProfile(found);
+                            }
+                          }}
+                        />
                       </p>
                     )}
-                    <div className="flex items-center justify-between text-xs text-slate-500">
-                      <div className="flex items-center gap-4">
-                        <ReactionSummary
-                          likesCount={post.likesCount}
-                          reactionCounts={post.reactionCounts}
-                          userReaction={userReaction}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => onOpenComments(post.id, post.authorName)}
-                          className="flex items-center gap-1 font-mono-num hover:text-slate-900 cursor-pointer"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" /> {post.commentsCount}
-                        </button>
-                      </div>
-                      <span>{formatRelativeTime(post.createdAt)}</span>
-                    </div>
-                    {(onToggleReaction || onToggleLike || onToggleSavePost) && (
-                      <div className="mt-2.5 pt-2 flex items-center gap-1 border-t border-slate-200/70">
-                        {(onToggleReaction || onToggleLike) && (
-                          <div className="flex-1 min-w-0">
-                            <ReactionControl
-                              userReaction={userReaction}
-                              likesCount={post.likesCount}
-                              onReact={(emoji) =>
-                                onToggleReaction
-                                  ? onToggleReaction(post.id, emoji)
-                                  : onToggleLike?.(post.id)
-                              }
-                            />
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onOpenComments(post.id, post.authorName)}
-                          className="flex-1 min-w-0 min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
-                        >
-                          <MessageCircle className="w-4 h-4" />
-                          <span>Comment</span>
-                        </button>
-                        {onToggleSavePost && (
+
+                    <PostPollCard
+                      post={post}
+                      votedOptionIndex={postPollVotes?.get(post.id)}
+                      onVote={onVotePoll}
+                    />
+
+                    <RepostPreviewCard
+                      post={post}
+                      onClickAuthor={async (authorUid, origHandle) => {
+                        if (!onViewProfile) return;
+                        const match = profiles.find(
+                          (p) => p.uid === authorUid || p.handle === origHandle
+                        );
+                        if (match) {
+                          onViewProfile(match);
+                        } else if (onResolveMention && origHandle) {
+                          const found = await onResolveMention(origHandle);
+                          if (found) onViewProfile(found);
+                        }
+                      }}
+                      onClickHashtag={onClickHashtag}
+                      onClickMention={async (h) => {
+                        if (!onViewProfile) return;
+                        const match = profiles.find((p) => p.handle.toLowerCase() === h.toLowerCase());
+                        if (match) onViewProfile(match);
+                        else if (onResolveMention) {
+                          const found = await onResolveMention(h);
+                          if (found) onViewProfile(found);
+                        }
+                      }}
+                      onOpenPhoto={(url, caption) => setLightboxPhoto({ url, caption })}
+                    />
+
+                    <div className="px-4 pb-3">
+                      <div className="flex items-center justify-between text-xs text-slate-500">
+                        <div className="flex items-center gap-4">
+                          <ReactionSummary
+                            likesCount={post.likesCount}
+                            reactionCounts={post.reactionCounts}
+                            userReaction={userReaction}
+                          />
                           <button
                             type="button"
-                            onClick={() => void onToggleSavePost(post.id, post.category)}
-                            aria-label={savedPostIds?.has(post.id) ? 'Remove bookmark' : 'Save post'}
-                            className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
-                              savedPostIds?.has(post.id)
-                                ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
-                                : 'text-slate-500 hover:bg-slate-100'
-                            }`}
+                            onClick={() => onOpenComments(post.id, post.authorName)}
+                            className="flex items-center gap-1 font-mono-num hover:text-slate-900 cursor-pointer"
                           >
-                            <Bookmark
-                              className={`w-4 h-4 ${savedPostIds?.has(post.id) ? 'fill-current' : ''}`}
-                            />
+                            <MessageCircle className="w-3.5 h-3.5" /> {post.commentsCount}
                           </button>
-                        )}
+                          {(post.repostsCount || 0) > 0 && (
+                            <span className="flex items-center gap-1 font-mono-num">
+                              <Repeat2 className="w-3.5 h-3.5" /> {post.repostsCount}
+                            </span>
+                          )}
+                        </div>
+                        <span>
+                          {formatRelativeTime(post.createdAt)}
+                          {post.edited && !canManagePost ? ' · Edited' : ''}
+                        </span>
                       </div>
-                    )}
+                      {(onToggleReaction || onToggleLike || onToggleSavePost || onRepostPost) && (
+                        <div className="mt-2.5 pt-2 flex items-center gap-1 border-t border-slate-200/70">
+                          {(onToggleReaction || onToggleLike) && (
+                            <div className="flex-1 min-w-0">
+                              <ReactionControl
+                                userReaction={userReaction}
+                                likesCount={post.likesCount}
+                                onReact={(emoji) =>
+                                  onToggleReaction
+                                    ? onToggleReaction(post.id, emoji)
+                                    : onToggleLike?.(post.id)
+                                }
+                              />
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onOpenComments(post.id, post.authorName)}
+                            className="flex-1 min-w-0 min-h-[42px] rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                          >
+                            <MessageCircle className="w-4 h-4" />
+                            <span>Comment</span>
+                          </button>
+                          {onRepostPost && (
+                            <button
+                              type="button"
+                              onClick={() => setRepostingPost(post)}
+                              className="flex-1 min-w-0 min-h-[42px] rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-emerald-700 transition-colors cursor-pointer"
+                            >
+                              <Repeat2 className="w-4 h-4" />
+                              <span>Repost</span>
+                            </button>
+                          )}
+                          {onToggleSavePost && (
+                            <button
+                              type="button"
+                              onClick={() => void onToggleSavePost(post.id, post.category)}
+                              aria-label={savedPostIds?.has(post.id) ? 'Remove bookmark' : 'Save post'}
+                              className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                                savedPostIds?.has(post.id)
+                                  ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                                  : 'text-slate-500 hover:bg-slate-100'
+                              }`}
+                            >
+                              <Bookmark
+                                className={`w-4 h-4 ${savedPostIds?.has(post.id) ? 'fill-current' : ''}`}
+                              />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
                 );
@@ -1291,6 +1694,274 @@ export function ProfileView({
           onSubmit={async (values) => {
             await onCreatePage(values);
             setSectionTab('pages');
+          }}
+        />
+      )}
+
+      {/* Followers / Following Connections Modal */}
+      {connectionsModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center">
+          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[82dvh] flex flex-col overflow-hidden pb-safe">
+            <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConnectionsModal('followers')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                    connectionsModal === 'followers'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Followers ({targetProfile.followersCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConnectionsModal('following')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                    connectionsModal === 'following'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Following ({targetProfile.followingCount})
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConnectionsModal(null)}
+                aria-label="Close connections"
+                className="min-h-[40px] min-w-[40px] rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="px-4 pt-3 pb-2">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={connectionsSearch}
+                  onChange={(e) => setConnectionsSearch(e.target.value)}
+                  placeholder="Search people..."
+                  className="w-full h-10 pl-9 pr-3 rounded-xl bg-slate-100 text-xs text-slate-900 focus:outline-none focus:bg-white border border-transparent focus:border-emerald-600"
+                />
+              </div>
+              {!isMe && (
+                <p className="text-[11px] text-slate-500 mt-2">
+                  Showing people from your JN CONNECT network.
+                </p>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-4 pb-4 space-y-2">
+              {connectionsLoading ? (
+                <div className="py-10 flex items-center justify-center text-slate-400">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                </div>
+              ) : (() => {
+                const q = connectionsSearch.trim().toLowerCase();
+                const filtered = connectionsList.filter((person) =>
+                  !q
+                    ? true
+                    : `${person.displayName} ${person.handle}`.toLowerCase().includes(q)
+                );
+                if (filtered.length === 0) {
+                  return (
+                    <div className="py-10 text-center text-xs text-slate-500">
+                      {q
+                        ? 'No matching people found.'
+                        : connectionsModal === 'followers'
+                        ? 'No followers to display yet.'
+                        : 'Not following anyone yet.'}
+                    </div>
+                  );
+                }
+                return filtered.map((person) => {
+                  const amFollowing = Boolean(followingIds?.has(person.uid));
+                  const theyFollowMe = Boolean(followerIds?.has(person.uid));
+                  return (
+                    <div
+                      key={person.uid}
+                      className="flex items-center justify-between gap-2.5 p-2 rounded-xl hover:bg-slate-50"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConnectionsModal(null);
+                          onViewProfile?.(person);
+                        }}
+                        className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                      >
+                        <Avatar
+                          src={person.avatarUrl}
+                          name={person.displayName}
+                          size="sm"
+                          presence={onlineUids?.has(person.uid) ? 'online' : 'offline'}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1">
+                            <p className="text-xs font-bold text-slate-900 truncate">
+                              {person.displayName}
+                            </p>
+                            <ProBadge uid={person.uid} proUids={proUids} size="xs" />
+                          </div>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            @{person.handle}
+                            {onlineUids?.has(person.uid) ? ' · Online' : ' · Offline'}
+                            {theyFollowMe ? ' · Follows you' : ''}
+                          </p>
+                        </div>
+                      </button>
+
+                      {person.uid !== currentUser.uid && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConnectionsModal(null);
+                              onOpenChat(person);
+                            }}
+                            aria-label={`Message ${person.displayName}`}
+                            className="min-h-[34px] min-w-[34px] rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center cursor-pointer"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onToggleFollow(person)}
+                            className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                              amFollowing
+                                ? 'bg-slate-100 text-slate-700 hover:bg-rose-50 hover:text-rose-700'
+                                : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                            }`}
+                          >
+                            {amFollowing ? 'Following' : 'Follow'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Share Profile & Scannable QR Code Modal */}
+      {shareQrOpen && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center">
+          <div className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden pb-safe">
+            <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <QrCode className="w-4 h-4 text-emerald-700" />
+                <h3 className="font-display text-base font-bold text-slate-900">Share Profile</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShareQrOpen(false)}
+                aria-label="Close profile share modal"
+                className="min-h-[40px] min-w-[40px] rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 text-center space-y-4">
+              <div className="flex flex-col items-center gap-1.5">
+                <Avatar src={targetProfile.avatarUrl} name={targetProfile.displayName} size="lg" />
+                <p className="font-display text-base font-bold text-slate-900">
+                  {targetProfile.displayName}
+                </p>
+                <p className="text-xs font-mono text-slate-500">@{targetProfile.handle}</p>
+              </div>
+
+              {qrDataUrl && (
+                <div className="inline-block p-3 rounded-2xl border border-slate-200 bg-white shadow-xs">
+                  <img
+                    src={qrDataUrl}
+                    alt={`QR code for @${targetProfile.handle}`}
+                    className="w-44 h-44 mx-auto"
+                  />
+                </div>
+              )}
+
+              <p className="text-xs text-slate-500">
+                Scan this QR code or copy the link to open this profile directly in JN CONNECT.
+              </p>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(profileShareUrl);
+                      setLinkCopied(true);
+                      window.setTimeout(() => setLinkCopied(false), 1800);
+                    } catch {
+                      // Clipboard blocked
+                    }
+                  }}
+                  className="min-h-[44px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {linkCopied ? (
+                    <>
+                      <Check className="w-4 h-4 text-emerald-600" />
+                      <span className="text-emerald-700">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-4 h-4" />
+                      <span>Copy Link</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      if (navigator.share) {
+                        await navigator.share({
+                          title: `${targetProfile.displayName} (@${targetProfile.handle})`,
+                          text: `Connect with ${targetProfile.displayName} on JN CONNECT`,
+                          url: profileShareUrl,
+                        });
+                      } else {
+                        await navigator.clipboard.writeText(profileShareUrl);
+                        setLinkCopied(true);
+                        window.setTimeout(() => setLinkCopied(false), 1800);
+                      }
+                    } catch {
+                      // Cancelled
+                    }
+                  }}
+                  className="min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Share</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {onEditPost && (
+        <EditPostModal
+          post={editingPost}
+          onClose={() => setEditingPost(null)}
+          onSave={onEditPost}
+        />
+      )}
+
+      {onRepostPost && (
+        <RepostModal
+          post={repostingPost}
+          onClose={() => setRepostingPost(null)}
+          onRepost={async (sourcePost, quoteText) => {
+            await onRepostPost(sourcePost, quoteText);
           }}
         />
       )}

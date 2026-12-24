@@ -1,16 +1,19 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BarChart3,
   Crown,
+  Loader2,
   Plus,
+  ReceiptText,
   Send,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import type { GroupChat, GroupMessage, PublicProfile } from '../types';
+import type { AjoCircle, GroupBillSplit, GroupChat, GroupMessage, PublicProfile } from '../types';
 import { formatRelativeTime } from '../lib/validation';
+import { AjoAndSplitPanel } from './AjoAndSplitPanel';
 import { Avatar } from './Avatar';
 import { ProBadge } from './ProBadge';
 
@@ -31,6 +34,39 @@ interface GroupChatPanelProps {
   onVotePoll: (groupId: string, msg: GroupMessage, optionIndex: number) => Promise<void>;
   onAddMember: (group: GroupChat, memberUid: string) => Promise<void>;
   onOpenPro: () => void;
+  ajoCircles?: AjoCircle[];
+  billSplits?: GroupBillSplit[];
+  pinSet?: boolean;
+  hasBiometric?: boolean;
+  onVerifyBiometric?: () => Promise<string | null>;
+  onCreateBillSplit?: (input: {
+    groupId?: string;
+    groupName?: string;
+    title: string;
+    totalNgn: number;
+    members: Array<{ uid: string; name: string; handle: string }>;
+  }) => Promise<GroupBillSplit>;
+  onPayBillSplitShare?: (input: {
+    split: GroupBillSplit;
+    shareNgn: number;
+    creatorProfile: PublicProfile;
+    pin?: string;
+    biometricToken?: string;
+  }) => Promise<void>;
+  onCreateAjoCircle?: (input: {
+    groupId?: string;
+    groupName?: string;
+    name: string;
+    contributionNgn: number;
+    frequency: 'Daily' | 'Weekly' | 'Monthly';
+    members: Array<{ uid: string; name: string; handle: string; avatarUrl?: string }>;
+  }) => Promise<AjoCircle>;
+  onContributeAjoRound?: (input: {
+    circle: AjoCircle;
+    recipientProfile: PublicProfile;
+    pin?: string;
+    biometricToken?: string;
+  }) => Promise<void>;
 }
 
 export function GroupChatPanel({
@@ -50,6 +86,15 @@ export function GroupChatPanel({
   onVotePoll,
   onAddMember,
   onOpenPro,
+  ajoCircles = [],
+  billSplits = [],
+  pinSet = false,
+  hasBiometric = false,
+  onVerifyBiometric,
+  onCreateBillSplit,
+  onPayBillSplitShare,
+  onCreateAjoCircle,
+  onContributeAjoRound,
 }: GroupChatPanelProps) {
   const [showCreate, setShowCreate] = useState(false);
   const [groupName, setGroupName] = useState('');
@@ -61,6 +106,7 @@ export function GroupChatPanel({
   const [pollQuestion, setPollQuestion] = useState('');
   const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
   const [showAddMember, setShowAddMember] = useState(false);
+  const [ajoMode, setAjoMode] = useState<'ajo' | 'split' | null>(null);
 
   const activeGroup = useMemo(
     () => groups.find((g) => g.id === activeGroupId) || null,
@@ -77,11 +123,17 @@ export function GroupChatPanel({
     [groups, currentUser.uid]
   );
 
+  const [creating, setCreating] = useState(false);
+  const [sendingMsg, setSendingMsg] = useState(false);
+  const [chatErr, setChatErr] = useState<string | null>(null);
+  const [addingMemberUid, setAddingMemberUid] = useState<string | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeGroupId, messages.length]);
+
   const handleOpenCreate = () => {
-    if (!isPro && createdCount >= maxGroupsCreated) {
-      onOpenPro();
-      return;
-    }
     setCreateErr(null);
     setShowCreate(true);
   };
@@ -92,14 +144,8 @@ export function GroupChatPanel({
       setCreateErr('Enter a group name (at least 2 characters).');
       return;
     }
-    if (selectedMembers.length === 0) {
-      setCreateErr('Select at least 1 friend.');
-      return;
-    }
-    if (!isPro && selectedMembers.length + 1 > maxGroupMembers) {
-      setCreateErr(`Free accounts can add up to ${maxGroupMembers - 1} friends. Upgrade to JN Pro for up to 50.`);
-      return;
-    }
+    setCreateErr(null);
+    setCreating(true);
     try {
       await onCreateGroup({
         name: groupName.trim(),
@@ -110,27 +156,42 @@ export function GroupChatPanel({
       setGroupDesc('');
       setSelectedMembers([]);
       setShowCreate(false);
-      setCreateErr(null);
     } catch (err) {
       setCreateErr(err instanceof Error ? err.message : 'Could not create group.');
+    } finally {
+      setCreating(false);
     }
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeGroup || !draftText.trim()) return;
+    if (!activeGroup || !draftText.trim() || sendingMsg) return;
     const text = draftText;
     setDraftText('');
-    await onSendMessage(activeGroup, text);
+    setChatErr(null);
+    setSendingMsg(true);
+    try {
+      await onSendMessage(activeGroup, text);
+    } catch (err) {
+      setDraftText(text);
+      setChatErr(err instanceof Error ? err.message : 'Could not send message.');
+    } finally {
+      setSendingMsg(false);
+    }
   };
 
   const handleCreatePollSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeGroup) return;
-    await onCreatePoll(activeGroup, pollQuestion, pollOptions);
-    setPollQuestion('');
-    setPollOptions(['', '']);
-    setShowPollComposer(false);
+    setChatErr(null);
+    try {
+      await onCreatePoll(activeGroup, pollQuestion, pollOptions);
+      setPollQuestion('');
+      setPollOptions(['', '']);
+      setShowPollComposer(false);
+    } catch (err) {
+      setChatErr(err instanceof Error ? err.message : 'Could not create poll.');
+    }
   };
 
   if (activeGroup) {
@@ -161,6 +222,36 @@ export function GroupChatPanel({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {onCreateBillSplit && onPayBillSplitShare && onCreateAjoCircle && onContributeAjoRound && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setAjoMode((curr) => (curr === 'split' ? null : 'split'))}
+                  title="Split Bill"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    ajoMode === 'split'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-amber-50 text-amber-800 hover:bg-amber-100'
+                  }`}
+                >
+                  <ReceiptText className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Split</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAjoMode((curr) => (curr === 'ajo' ? null : 'ajo'))}
+                  title="Ajo Savings Circle"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    ajoMode === 'ajo'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Ajo</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -177,7 +268,7 @@ export function GroupChatPanel({
               <span className="hidden sm:inline">Poll</span>
               {!isPro && <Crown className="w-3 h-3 text-amber-500" />}
             </button>
-            {activeGroup.creatorUid === currentUser.uid && nonMembers.length > 0 && (
+            {nonMembers.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowAddMember((v) => !v)}
@@ -190,22 +281,63 @@ export function GroupChatPanel({
           </div>
         </div>
 
+        {ajoMode && onCreateBillSplit && onPayBillSplitShare && onCreateAjoCircle && onContributeAjoRound && (
+          <div className="p-3 bg-slate-50 border-b border-slate-200 max-h-[340px] overflow-y-auto">
+            <AjoAndSplitPanel
+              currentUser={currentUser}
+              profiles={profiles}
+              groupId={activeGroup.id}
+              groupName={activeGroup.name}
+              groupMembers={activeGroup.memberUids.map((uid) => {
+                const p = profiles.find((pr) => pr.uid === uid);
+                return {
+                  uid,
+                  name: p?.displayName || (uid === currentUser.uid ? currentUser.displayName : 'Member'),
+                  handle: p?.handle || (uid === currentUser.uid ? currentUser.handle : 'member'),
+                  avatarUrl: p?.avatarUrl || '',
+                };
+              })}
+              ajoCircles={ajoCircles}
+              billSplits={billSplits}
+              pinSet={pinSet}
+              hasBiometric={hasBiometric}
+              onVerifyBiometric={onVerifyBiometric}
+              onCreateBillSplit={onCreateBillSplit}
+              onPayBillSplitShare={onPayBillSplitShare}
+              onCreateAjoCircle={onCreateAjoCircle}
+              onContributeAjoRound={onContributeAjoRound}
+              defaultMode={ajoMode}
+              compact
+              onClose={() => setAjoMode(null)}
+            />
+          </div>
+        )}
+
         {showAddMember && (
           <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center gap-2 overflow-x-auto no-scrollbar">
             {nonMembers.map((p) => (
               <button
                 key={p.uid}
                 type="button"
+                disabled={addingMemberUid === p.uid}
                 onClick={async () => {
-                  if (!isPro && activeGroup.memberUids.length >= maxGroupMembers) {
-                    onOpenPro();
-                    return;
+                  setChatErr(null);
+                  setAddingMemberUid(p.uid);
+                  try {
+                    await onAddMember(activeGroup, p.uid);
+                  } catch (err) {
+                    setChatErr(err instanceof Error ? err.message : 'Could not add member.');
+                  } finally {
+                    setAddingMemberUid(null);
                   }
-                  await onAddMember(activeGroup, p.uid);
                 }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:border-emerald-400 shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:border-emerald-400 shrink-0 cursor-pointer disabled:opacity-60"
               >
-                <Plus className="w-3 h-3 text-emerald-600" />
+                {addingMemberUid === p.uid ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-emerald-600" />
+                ) : (
+                  <Plus className="w-3 h-3 text-emerald-600" />
+                )}
                 <span>{p.displayName}</span>
               </button>
             ))}
@@ -339,7 +471,17 @@ export function GroupChatPanel({
               );
             })
           )}
+          <div ref={messagesEndRef} />
         </div>
+
+        {chatErr && (
+          <div className="px-3 py-2 bg-rose-50 border-t border-rose-200 text-xs text-rose-700 flex items-center justify-between gap-2">
+            <span>{chatErr}</span>
+            <button type="button" onClick={() => setChatErr(null)} className="text-rose-500 cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSend} className="p-3 bg-white border-t border-slate-100 flex items-center gap-2">
           <input
@@ -351,10 +493,10 @@ export function GroupChatPanel({
           />
           <button
             type="submit"
-            disabled={!draftText.trim()}
+            disabled={sendingMsg || !draftText.trim()}
             className="p-2.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
           >
-            <Send className="w-4 h-4" />
+            {sendingMsg ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
           </button>
         </form>
       </div>
@@ -367,9 +509,7 @@ export function GroupChatPanel({
         <div>
           <h3 className="font-display font-bold text-sm text-slate-900">Group Chats</h3>
           <p className="text-[11px] text-slate-500">
-            {isPro
-              ? 'JN Pro: Unlimited groups (up to 50 members) & live polls'
-              : `Free plan: ${createdCount}/${maxGroupsCreated} group created (max ${maxGroupMembers} members)`}
+            1 to unlimited members · Create as many groups as you need
           </p>
         </div>
         <button
@@ -406,7 +546,7 @@ export function GroupChatPanel({
           />
           <div>
             <p className="text-[11px] font-semibold text-slate-600 mb-1.5">
-              Select members ({selectedMembers.length} chosen)
+              Add friends (optional — {selectedMembers.length + 1} member{selectedMembers.length === 0 ? '' : 's'} including you)
             </p>
             <div className="max-h-40 overflow-y-auto flex flex-wrap gap-1.5">
               {otherProfiles.map((p) => {
@@ -430,14 +570,23 @@ export function GroupChatPanel({
                   </button>
                 );
               })}
+              {otherProfiles.length === 0 && (
+                <p className="text-xs text-slate-500">You can create the group now and invite friends anytime.</p>
+              )}
             </div>
           </div>
-          {createErr && <p className="text-xs text-rose-600">{createErr}</p>}
+          {createErr && (
+            <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+              {createErr}
+            </p>
+          )}
           <button
             type="submit"
-            className="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 cursor-pointer"
+            disabled={creating}
+            className="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
           >
-            Create Group
+            {creating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{creating ? 'Creating Group...' : 'Create Group'}</span>
           </button>
         </form>
       )}

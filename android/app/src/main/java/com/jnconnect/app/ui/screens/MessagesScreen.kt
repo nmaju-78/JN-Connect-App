@@ -351,8 +351,74 @@ fun MessagesScreen(
 
     // Inbox List View
     if (selectedTarget == null) {
+        var messengerSection by remember { mutableStateOf("chats") }
         var search by remember { mutableStateOf("") }
         var inboxTab by remember { mutableStateOf("all") }
+
+        val sectionSwitcher: @Composable () -> Unit = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Slate100, RoundedCornerShape(14.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(
+                    "chats" to "Chats",
+                    "groups" to "Groups",
+                    "ai" to "JN AI"
+                ).forEach { (id, label) ->
+                    val selected = messengerSection == id
+                    Surface(
+                        color = when {
+                            selected && id == "ai" -> Slate900
+                            selected -> Color.White
+                            else -> Color.Transparent
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        shadowElevation = if (selected) 1.dp else 0.dp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { messengerSection = id }
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = when {
+                                    selected && id == "ai" -> Color.White
+                                    selected -> Slate900
+                                    else -> Slate500
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (messengerSection == "groups") {
+            GroupChatPanel(
+                currentUser = currentUser,
+                profiles = profiles,
+                repository = repository,
+                headerContent = sectionSwitcher
+            )
+            return
+        }
+
+        if (messengerSection == "ai") {
+            JnAiAssistantContent(
+                currentUser = currentUser,
+                repository = repository,
+                headerSlot = sectionSwitcher
+            )
+            return
+        }
 
         val visibleConvs = remember(conversations, blockedUids, search, inboxTab, currentUser.uid) {
             val q = search.trim().lowercase(Locale.getDefault())
@@ -398,6 +464,8 @@ fun MessagesScreen(
             item {
                 JnCard {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        sectionSwitcher()
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -407,7 +475,7 @@ fun MessagesScreen(
                                 Text("Messenger", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Slate900)
                                 val activeFriends = (onlineUids - currentUser.uid).size
                                 Text(
-                                    text = if (activeFriends > 0) "$activeFriends active now" else "Chats, voice notes, media & Naira transfers",
+                                    text = if (activeFriends > 0) "$activeFriends active now" else "Chats, groups, JN AI & Naira transfers",
                                     fontSize = 12.sp,
                                     color = if (activeFriends > 0) Emerald700 else Slate500
                                 )

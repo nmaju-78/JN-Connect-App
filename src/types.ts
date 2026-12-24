@@ -2,6 +2,8 @@ import type { Timestamp } from 'firebase/firestore';
 
 export type AppTab =
   | 'feed'
+  | 'explore'
+  | 'market'
   | 'friends'
   | 'live'
   | 'pages'
@@ -9,6 +11,7 @@ export type AppTab =
   | 'wallet'
   | 'messages'
   | 'notifications'
+  | 'rewards'
   | 'pro'
   | 'profile'
   | 'settings';
@@ -55,6 +58,7 @@ export interface PublicProfile {
   followersCount: number;
   followingCount: number;
   postsCount: number;
+  pinnedPostId?: string;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
@@ -159,10 +163,28 @@ export interface Post {
   likesCount: number;
   reactionCounts?: Partial<Record<PostReaction, number>>;
   commentsCount: number;
+  repostsCount?: number;
+  edited?: boolean;
+  pollQuestion?: string;
+  pollOptions?: string[];
+  pollCounts?: Record<string, number>;
+  repostOfId?: string;
+  repostAuthorUid?: string;
+  repostAuthorName?: string;
+  repostAuthorHandle?: string;
+  repostAuthorAvatar?: string;
+  repostCaption?: string;
+  repostMediaType?: MediaType;
+  repostMediaUrl?: string;
   musicTitle?: string;
   musicArtist?: string;
   musicUrl?: string;
   musicSource?: MusicSource;
+  duetOfId?: string;
+  duetMode?: 'duet' | 'stitch';
+  duetAuthorName?: string;
+  duetAuthorHandle?: string;
+  duetMediaUrl?: string;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
@@ -175,6 +197,27 @@ export interface PostComment {
   authorHandle: string;
   authorAvatar: string;
   text: string;
+  replyToId?: string;
+  replyToAuthorName?: string;
+  likesCount?: number;
+  createdAt: Timestamp;
+}
+
+export type PostReportReason =
+  | 'Spam or misleading'
+  | 'Harassment or hate'
+  | 'Scam or fraud'
+  | 'Inappropriate content'
+  | 'Other';
+
+export interface PostReport {
+  id: string;
+  postId: string;
+  postAuthorUid: string;
+  reporterUid: string;
+  reason: PostReportReason;
+  details: string;
+  status: 'submitted';
   createdAt: Timestamp;
 }
 
@@ -406,6 +449,9 @@ export type AppNotificationType =
   | 'wallet'
   | 'group'
   | 'pro'
+  | 'market'
+  | 'ajo'
+  | 'spray'
   | 'system';
 
 export interface AppNotification {
@@ -727,4 +773,212 @@ export interface LiveGiftLeaderboard {
   topCreators: LiveLeaderboardEntry[];
   topGifters: LiveLeaderboardEntry[];
 }
+
+export type MarketCategory =
+  | 'Electronics'
+  | 'Phones & Gadgets'
+  | 'Fashion'
+  | 'Food & Drinks'
+  | 'Home & Beauty'
+  | 'Services';
+
+export type MarketCondition = 'New' | 'UK Used' | 'Pre-owned' | 'Service';
+
+export interface MarketListing {
+  id: string;
+  sellerUid: string;
+  sellerName: string;
+  sellerHandle: string;
+  sellerAvatar: string;
+  pageId?: string;
+  pageName?: string;
+  title: string;
+  description: string;
+  priceNgn: number;
+  category: MarketCategory;
+  condition: MarketCondition;
+  location: string;
+  imageUrl: string;
+  status: 'available' | 'reserved' | 'sold';
+  ordersCount: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type MarketOrderStatus =
+  | 'in_escrow'
+  | 'shipped'
+  | 'completed'
+  | 'disputed'
+  | 'refunded';
+
+export interface MarketOrder {
+  id: string;
+  listingId: string;
+  listingTitle: string;
+  listingImageUrl: string;
+  buyerUid: string;
+  buyerName: string;
+  buyerHandle: string;
+  sellerUid: string;
+  sellerName: string;
+  sellerHandle: string;
+  amountNgn: number;
+  paymentMethod: 'wallet_escrow' | 'paystack_escrow';
+  walletTxId?: string;
+  paystackRef?: string;
+  deliveryNote: string;
+  status: MarketOrderStatus;
+  disputeReason?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface MarketSellerBalance {
+  uid: string;
+  escrowPendingNgn: number;
+  availableNgn: number;
+  totalSalesNgn: number;
+  totalWithdrawnNgn: number;
+  completedOrders: number;
+}
+
+export interface PostSprayEvent {
+  id: string;
+  postId: string;
+  creatorUid: string;
+  senderUid: string;
+  senderName: string;
+  senderHandle: string;
+  senderAvatar: string;
+  amountNgn: number;
+  source: 'wallet' | 'coins';
+  walletTxId?: string;
+  note: string;
+  createdAtMs: number;
+}
+
+export interface PostSpraySummary {
+  totalNgn: number;
+  count: number;
+  topSprayerName?: string;
+  recentEvents: PostSprayEvent[];
+}
+
+export interface BillSplitParticipant {
+  uid: string;
+  name: string;
+  handle: string;
+  shareNgn: number;
+  paid: boolean;
+  paidAtMs?: number;
+  walletTxId?: string;
+}
+
+export interface GroupBillSplit {
+  id: string;
+  groupId: string;
+  groupName: string;
+  title: string;
+  creatorUid: string;
+  creatorName: string;
+  creatorHandle: string;
+  totalNgn: number;
+  participants: BillSplitParticipant[];
+  status: 'open' | 'settled';
+  createdAtMs: number;
+}
+
+export interface AjoCircle {
+  id: string;
+  groupId?: string;
+  groupName?: string;
+  name: string;
+  creatorUid: string;
+  memberUids: string[];
+  members: Array<{ uid: string; name: string; handle: string; avatarUrl: string }>;
+  contributionNgn: number;
+  frequency: 'Daily' | 'Weekly' | 'Monthly';
+  currentRound: number;
+  totalRounds: number;
+  roundPaidUids: string[];
+  payoutHistory: Array<{
+    round: number;
+    recipientUid: string;
+    recipientName: string;
+    totalPotNgn: number;
+    completedAtMs: number;
+  }>;
+  status: 'active' | 'completed';
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface CommunityChallenge {
+  id: string;
+  tag: string;
+  title: string;
+  description: string;
+  creatorUid: string;
+  creatorName: string;
+  rewardLabel: string;
+  participantsCount: number;
+  participantUids: string[];
+  createdAtMs: number;
+}
+
+export interface UserRewardsProfile {
+  uid: string;
+  currentStreak: number;
+  longestStreak: number;
+  lastCheckInDate: string;
+  totalCheckIns: number;
+  points: number;
+  weeklyDays: string[];
+  badges: Array<{ id: string; title: string; subtitle: string; unlockedAtMs: number }>;
+  referralCode: string;
+  referredByCode?: string;
+  referralCount: number;
+  referralBonusCoins: number;
+}
+
+export interface PageDirectMessage {
+  id: string;
+  senderUid: string;
+  senderRole: 'user' | 'page';
+  senderName: string;
+  senderHandle: string;
+  senderAvatar: string;
+  text: string;
+  createdAtMs: number;
+}
+
+export interface PageMessageThread {
+  id: string;
+  pageId: string;
+  pageName: string;
+  pageHandle: string;
+  pageAvatar: string;
+  pageOwnerUid: string;
+  visitorUid: string;
+  visitorName: string;
+  visitorHandle: string;
+  visitorAvatar: string;
+  messages: PageDirectMessage[];
+  lastMessage: string;
+  ownerUnread: number;
+  visitorUnread: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface JnAiMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  imageDataUrl?: string;
+  hasImage?: boolean;
+  createdAtMs: number;
+}
+
 

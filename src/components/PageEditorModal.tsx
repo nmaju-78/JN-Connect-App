@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Check, ImagePlus, Loader2, X } from 'lucide-react';
 import { compressImageToDataUrl } from '../lib/media';
 import {
@@ -43,7 +43,10 @@ export function PageEditorModal({
   const [handle, setHandle] = useState('');
   const [handleManuallyEdited, setHandleManuallyEdited] = useState(false);
   const [handleAvailable, setHandleAvailable] = useState<boolean | null>(null);
+  const [handleCheckError, setHandleCheckError] = useState<string | null>(null);
   const [checkingHandle, setCheckingHandle] = useState(false);
+  const checkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const checkSeqRef = useRef(0);
   const [category, setCategory] = useState<PageCategory>('Business & Brand');
   const [bio, setBio] = useState('');
   const [location, setLocation] = useState('');
@@ -56,7 +59,21 @@ export function PageEditorModal({
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    return () => {
+      if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
+      checkSeqRef.current += 1;
+      return;
+    }
+    if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
+    checkSeqRef.current += 1;
+    setCheckingHandle(false);
+    setHandleCheckError(null);
     if (editingPage) {
       setName(editingPage.name);
       setHandle(editingPage.handle);
@@ -85,18 +102,37 @@ export function PageEditorModal({
 
   if (!open) return null;
 
-  const verifyHandle = async (cleanHandle: string, currentId?: string) => {
+  const scheduleVerifyHandle = (cleanHandle: string, currentId?: string) => {
+    if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
+    const seq = ++checkSeqRef.current;
+    setHandleCheckError(null);
     if (validateHandle(cleanHandle)) {
+      setCheckingHandle(false);
       setHandleAvailable(null);
       return;
     }
+    setHandleAvailable(null);
     setCheckingHandle(true);
-    try {
-      const ok = await onCheckPageHandle(cleanHandle, currentId);
-      setHandleAvailable(ok);
-    } finally {
-      setCheckingHandle(false);
-    }
+    checkTimerRef.current = setTimeout(async () => {
+      try {
+        const ok = await onCheckPageHandle(cleanHandle, currentId);
+        if (checkSeqRef.current === seq) {
+          setHandleAvailable(ok);
+          setHandleCheckError(null);
+        }
+      } catch (err) {
+        if (checkSeqRef.current === seq) {
+          setHandleAvailable(null);
+          setHandleCheckError(
+            err instanceof Error ? err.message : 'Unable to check @handle right now.'
+          );
+        }
+      } finally {
+        if (checkSeqRef.current === seq) {
+          setCheckingHandle(false);
+        }
+      }
+    }, 350);
   };
 
   const handleNameChange = (rawName: string) => {
@@ -104,11 +140,7 @@ export function PageEditorModal({
     if (!editingPage && !handleManuallyEdited) {
       const suggested = sanitizeHandle(rawName.replace(/\s+/g, '_'));
       setHandle(suggested);
-      if (suggested.length >= 3) {
-        void verifyHandle(suggested);
-      } else {
-        setHandleAvailable(null);
-      }
+      scheduleVerifyHandle(suggested);
     }
   };
 
@@ -117,10 +149,14 @@ export function PageEditorModal({
     const clean = sanitizeHandle(rawHandle);
     setHandle(clean);
     if (editingPage && clean === editingPage.handle) {
+      if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
+      checkSeqRef.current += 1;
+      setCheckingHandle(false);
+      setHandleCheckError(null);
       setHandleAvailable(true);
       return;
     }
-    void verifyHandle(clean, editingPage?.id);
+    scheduleVerifyHandle(clean, editingPage?.id);
   };
 
   const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -322,7 +358,15 @@ export function PageEditorModal({
                 )}
               </div>
               {handleAvailable === false && (
-                <p className="text-[11px] text-rose-600 mt-1">This Page @handle is taken.</p>
+                <p className="text-[11px] text-rose-600 mt-1">This Page @handle is already taken.</p>
+              )}
+              {handleAvailable === null && handleCheckError && (
+                <p className="text-[11px] text-amber-700 mt-1">{handleCheckError}</p>
+              )}
+              {handleAvailable === null && !handleCheckError && handle.length > 0 && handle.length < 3 && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Use at least 3 lowercase letters, numbers, or underscores.
+                </p>
               )}
             </div>
           </div>

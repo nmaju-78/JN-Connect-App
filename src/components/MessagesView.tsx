@@ -47,16 +47,20 @@ import {
   type ChatMediaItem,
 } from '../lib/validation';
 import type {
+  AjoCircle,
   CallLogEntry,
   Conversation,
   DirectMessage,
   DirectMessageType,
+  GroupBillSplit,
   GroupChat,
   GroupMessage,
   PublicProfile,
 } from '../types';
-import { Avatar } from './Avatar';
+import { FIRESTORE_QUOTA_UPGRADE_URL } from '../firebase';
+import { Avatar, formatPresenceStatus } from './Avatar';
 import { GroupChatPanel } from './GroupChatPanel';
+import { JnAiAssistant } from './JnAiAssistant';
 import { ProBadge } from './ProBadge';
 
 interface MessagesViewProps {
@@ -65,6 +69,7 @@ interface MessagesViewProps {
   conversations: Conversation[];
   selectedTarget: PublicProfile | null;
   onlineUids: Set<string>;
+  lastSeenByUid?: Record<string, number>;
   typingByConv: Record<string, boolean>;
   liveReadByConv: Record<string, number>;
   callLogs?: CallLogEntry[];
@@ -118,6 +123,39 @@ interface MessagesViewProps {
   onVoteGroupPoll?: (groupId: string, msg: GroupMessage, optionIndex: number) => Promise<void>;
   onAddGroupMember?: (group: GroupChat, memberUid: string) => Promise<void>;
   onOpenPro?: () => void;
+  ajoCircles?: AjoCircle[];
+  billSplits?: GroupBillSplit[];
+  pinSet?: boolean;
+  hasBiometric?: boolean;
+  onVerifyBiometric?: () => Promise<string | null>;
+  onCreateBillSplit?: (input: {
+    groupId?: string;
+    groupName?: string;
+    title: string;
+    totalNgn: number;
+    members: Array<{ uid: string; name: string; handle: string }>;
+  }) => Promise<GroupBillSplit>;
+  onPayBillSplitShare?: (input: {
+    split: GroupBillSplit;
+    shareNgn: number;
+    creatorProfile: PublicProfile;
+    pin?: string;
+    biometricToken?: string;
+  }) => Promise<void>;
+  onCreateAjoCircle?: (input: {
+    groupId?: string;
+    groupName?: string;
+    name: string;
+    contributionNgn: number;
+    frequency: 'Daily' | 'Weekly' | 'Monthly';
+    members: Array<{ uid: string; name: string; handle: string; avatarUrl?: string }>;
+  }) => Promise<AjoCircle>;
+  onContributeAjoRound?: (input: {
+    circle: AjoCircle;
+    recipientProfile: PublicProfile;
+    pin?: string;
+    biometricToken?: string;
+  }) => Promise<void>;
 }
 
 function toMillis(ts?: { toMillis?: () => number; seconds?: number } | null): number {
@@ -310,6 +348,7 @@ export function MessagesView({
   conversations,
   selectedTarget,
   onlineUids,
+  lastSeenByUid,
   typingByConv,
   liveReadByConv,
   callLogs = [],
@@ -319,8 +358,8 @@ export function MessagesView({
   groupMessages = [],
   proUids,
   isPro = false,
-  maxGroupMembers = 5,
-  maxGroupsCreated = 1,
+  maxGroupMembers = 10_000,
+  maxGroupsCreated = 10_000,
   onSelectTarget,
   onSendMessage,
   onMarkConversationRead,
@@ -339,8 +378,17 @@ export function MessagesView({
   onVoteGroupPoll,
   onAddGroupMember,
   onOpenPro,
+  ajoCircles,
+  billSplits,
+  pinSet,
+  hasBiometric,
+  onVerifyBiometric,
+  onCreateBillSplit,
+  onPayBillSplitShare,
+  onCreateAjoCircle,
+  onContributeAjoRound,
 }: MessagesViewProps) {
-  const [section, setSection] = useState<'chats' | 'groups' | 'calls'>('chats');
+  const [section, setSection] = useState<'chats' | 'groups' | 'calls' | 'ai'>('chats');
   const [search, setSearch] = useState('');
   const [inboxFilter, setInboxFilter] = useState<'all' | 'unread' | 'people'>('all');
   const [draft, setDraft] = useState('');
@@ -837,7 +885,8 @@ export function MessagesView({
 
   // Active Chat Thread View
   if (selectedTarget && activeConversationId) {
-    const isPeerOnline = onlineUids.has(selectedTarget.uid);
+    const peerPresence = formatPresenceStatus(selectedTarget.uid, onlineUids, lastSeenByUid);
+    const isPeerOnline = peerPresence.isOnline;
     const isPeerTyping = Boolean(typingByConv[activeConversationId]);
     const isA = activeConv ? activeConv.participantA === currentUser.uid : false;
     const firestorePeerReadMs = activeConv
@@ -865,27 +914,34 @@ export function MessagesView({
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
-            <div className="relative shrink-0">
-              <Avatar src={selectedTarget.avatarUrl} name={selectedTarget.displayName} size="sm" />
-              {isPeerOnline && (
-                <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-500 ring-2 ring-white" />
-              )}
-            </div>
+            <Avatar
+              src={selectedTarget.avatarUrl}
+              name={selectedTarget.displayName}
+              size="sm"
+              presence={isPeerOnline ? 'online' : 'offline'}
+            />
             <div className="min-w-0">
               <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1">
                 <span className="truncate">{selectedTarget.displayName}</span>
                 <ProBadge uid={selectedTarget.uid} proUids={proUids} size="xs" />
               </p>
               <p
-                className={`text-xs truncate font-medium ${
+                className={`text-xs truncate font-medium flex items-center gap-1 ${
                   isPeerTyping || isPeerOnline ? 'text-emerald-600' : 'text-slate-500'
                 }`}
               >
-                {isPeerTyping
-                  ? 'Typing...'
-                  : isPeerOnline
-                  ? 'Active now'
-                  : `@${selectedTarget.handle}`}
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    isPeerTyping || isPeerOnline ? 'bg-emerald-500' : 'bg-slate-300'
+                  }`}
+                />
+                <span className="truncate">
+                  {isPeerTyping
+                    ? 'Typing...'
+                    : isPeerOnline
+                    ? 'Active now'
+                    : `${peerPresence.label} · @${selectedTarget.handle}`}
+                </span>
               </p>
             </div>
           </div>
@@ -1397,11 +1453,23 @@ export function MessagesView({
         {/* Error & Upload Progress Banners */}
         {(loadError || sendError) && (
           <div className="mx-3 mt-2 px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between gap-2">
-            <span>{sendError || loadError}</span>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span>{sendError || loadError}</span>
+              {!sendError && loadError?.toLowerCase().includes('quota') && (
+                <a
+                  href={FIRESTORE_QUOTA_UPGRADE_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-semibold underline text-rose-800 hover:text-rose-950"
+                >
+                  Check Firebase Quota
+                </a>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setSendError(null)}
-              className="text-rose-500 hover:text-rose-700 cursor-pointer"
+              className="text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1742,22 +1810,22 @@ export function MessagesView({
           )}
         </div>
 
-        {/* Top Section Switcher: Chats | Groups | Calls */}
-        <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-2xl">
+        {/* Top Section Switcher: Chats | Groups | Calls | JN AI */}
+        <div className="grid grid-cols-4 gap-1 bg-slate-100 p-1 rounded-2xl">
           <button
             type="button"
             onClick={() => setSection('chats')}
-            className={`min-h-[38px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+            className={`min-h-[38px] rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
               section === 'chats'
                 ? 'bg-emerald-600 text-white shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <MessageSquare className="w-3.5 h-3.5" />
+            <MessageSquare className="w-3.5 h-3.5 shrink-0" />
             <span>Chats</span>
             {totalUnreadConvs > 0 && (
               <span
-                className={`min-w-[18px] h-4 px-1 rounded-full text-[10px] font-bold font-mono-num flex items-center justify-center ${
+                className={`min-w-[16px] h-4 px-1 rounded-full text-[9px] font-bold font-mono-num flex items-center justify-center ${
                   section === 'chats' ? 'bg-white text-emerald-700' : 'bg-emerald-600 text-white'
                 }`}
               >
@@ -1768,13 +1836,13 @@ export function MessagesView({
           <button
             type="button"
             onClick={() => setSection('groups')}
-            className={`min-h-[38px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+            className={`min-h-[38px] rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
               section === 'groups'
                 ? 'bg-emerald-600 text-white shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Users className="w-3.5 h-3.5" />
+            <Users className="w-3.5 h-3.5 shrink-0" />
             <span>Groups</span>
             {groupChats.length > 0 && (
               <span className="text-[10px] font-mono-num opacity-80">{groupChats.length}</span>
@@ -1783,23 +1851,35 @@ export function MessagesView({
           <button
             type="button"
             onClick={() => setSection('calls')}
-            className={`min-h-[38px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+            className={`min-h-[38px] rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
               section === 'calls'
                 ? 'bg-emerald-600 text-white shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Phone className="w-3.5 h-3.5" />
+            <Phone className="w-3.5 h-3.5 shrink-0" />
             <span>Calls</span>
             {missedCallsCount > 0 && (
               <span
-                className={`min-w-[18px] h-4 px-1 rounded-full text-[10px] font-bold font-mono-num flex items-center justify-center ${
+                className={`min-w-[16px] h-4 px-1 rounded-full text-[9px] font-bold font-mono-num flex items-center justify-center ${
                   section === 'calls' ? 'bg-white text-rose-600' : 'bg-rose-600 text-white'
                 }`}
               >
                 {missedCallsCount}
               </span>
             )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('ai')}
+            className={`min-h-[38px] rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+              section === 'ai'
+                ? 'bg-slate-900 text-white shadow-2xs'
+                : 'text-emerald-700 hover:bg-emerald-50'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span>JN AI</span>
           </button>
         </div>
 
@@ -1861,7 +1941,21 @@ export function MessagesView({
           onVotePoll={onVoteGroupPoll || (async () => undefined)}
           onAddMember={onAddGroupMember || (async () => undefined)}
           onOpenPro={onOpenPro || (() => undefined)}
+          ajoCircles={ajoCircles}
+          billSplits={billSplits}
+          pinSet={pinSet}
+          hasBiometric={hasBiometric}
+          onVerifyBiometric={onVerifyBiometric}
+          onCreateBillSplit={onCreateBillSplit}
+          onPayBillSplitShare={onPayBillSplitShare}
+          onCreateAjoCircle={onCreateAjoCircle}
+          onContributeAjoRound={onContributeAjoRound}
         />
+      )}
+
+      {/* JN AI Assistant */}
+      {section === 'ai' && (
+        <JnAiAssistant currentUser={currentUser} mode="embedded" />
       )}
 
       {/* Voice & Video Call History */}
@@ -2026,12 +2120,12 @@ export function MessagesView({
                     onClick={() => onSelectTarget(target)}
                     className="w-full px-5 py-3.5 flex items-center gap-3.5 hover:bg-slate-50 transition-colors text-left cursor-pointer min-h-[72px]"
                   >
-                    <div className="relative shrink-0">
-                      <Avatar src={target.avatarUrl} name={target.displayName} size="md" />
-                      {isOnline && (
-                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-emerald-500 ring-2 ring-white" />
-                      )}
-                    </div>
+                    <Avatar
+                      src={target.avatarUrl}
+                      name={target.displayName}
+                      size="md"
+                      presence={isOnline ? 'online' : 'offline'}
+                    />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
                         <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1">
@@ -2124,7 +2218,8 @@ export function MessagesView({
         ) : (
           <div className="divide-y divide-slate-100">
             {otherUsers.map((person) => {
-              const isOnline = onlineUids.has(person.uid);
+              const personPresence = formatPresenceStatus(person.uid, onlineUids, lastSeenByUid);
+              const isOnline = personPresence.isOnline;
               return (
                 <button
                   key={person.uid}
@@ -2133,19 +2228,19 @@ export function MessagesView({
                   className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors text-left cursor-pointer min-h-[64px]"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="relative shrink-0">
-                      <Avatar src={person.avatarUrl} name={person.displayName} size="md" />
-                      {isOnline && (
-                        <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 ring-2 ring-white" />
-                      )}
-                    </div>
+                    <Avatar
+                      src={person.avatarUrl}
+                      name={person.displayName}
+                      size="md"
+                      presence={isOnline ? 'online' : 'offline'}
+                    />
                     <div className="min-w-0">
                       <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1">
                         <span className="truncate">{person.displayName}</span>
                         <ProBadge uid={person.uid} proUids={proUids} size="xs" />
                       </p>
                       <p className={`text-xs truncate ${isOnline ? 'text-emerald-600 font-medium' : 'text-slate-500'}`}>
-                        {isOnline ? 'Active now' : `@${person.handle}`}
+                        {isOnline ? 'Active now' : `${personPresence.label} · @${person.handle}`}
                       </p>
                     </div>
                   </div>

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Award,
   Bell,
   Clapperboard,
+  Compass,
   Crown,
   Flag,
   Home,
@@ -12,6 +14,8 @@ import {
   Radio,
   Search,
   Settings,
+  ShoppingBag,
+  Sparkles,
   User,
   UserPlus,
   Wallet as WalletIcon,
@@ -22,12 +26,16 @@ import { AuthGate } from './components/AuthGate';
 import { Avatar } from './components/Avatar';
 import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
 import { CommentsSheet } from './components/CommentsSheet';
-import { ComposeModal } from './components/ComposeModal';
+import { ComposeModal, type ComposeDuetTarget } from './components/ComposeModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExploreView } from './components/ExploreView';
 import { FeedView } from './components/FeedView';
 import { FindFriendsView } from './components/FindFriendsView';
+import { JnAiAssistant } from './components/JnAiAssistant';
 import { LiveView } from './components/LiveView';
+import { MarketView } from './components/MarketView';
 import { MessagesView } from './components/MessagesView';
+import { NairaSprayModal } from './components/NairaSprayModal';
 import { NotificationsView } from './components/NotificationsView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PagesView } from './components/PagesView';
@@ -35,19 +43,22 @@ import { ProBadge } from './components/ProBadge';
 import { ProfileView } from './components/ProfileView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReelsView } from './components/ReelsView';
+import { RewardsView } from './components/RewardsView';
+import { extractMentionHandles } from './components/RichCaption';
 import { SettingsView } from './components/SettingsView';
 import { SubscriptionView, type MonetizeHubTab } from './components/SubscriptionView';
 import { WalletView, type WalletActionMode } from './components/WalletView';
 import { FIRESTORE_QUOTA_UPGRADE_URL } from './firebase';
 import { useAuthAndProfile } from './hooks/useAuthAndProfile';
 import { useChatRealtime, type ChatCallEvent, type ChatCallMode } from './hooks/useChatRealtime';
+import { useCommunityFeatures } from './hooks/useCommunityFeatures';
 import { useExtraFeatures } from './hooks/useExtraFeatures';
 import { useLiveGifts } from './hooks/useLiveGifts';
 import { useMonetization } from './hooks/useMonetization';
 import { useSocialData } from './hooks/useSocialData';
 import { useSubscription } from './hooks/useSubscription';
 import { syncWebPushIfSubscribed } from './lib/pushNotifications';
-import type { AppTab, BoostPostDraft, FeedAdItem, MediaType, Page, PublicProfile } from './types';
+import type { AppTab, BoostPostDraft, FeedAdItem, MediaType, Page, Post, PublicProfile } from './types';
 
 function JnConnectShell() {
   const {
@@ -63,6 +74,7 @@ function JnConnectShell() {
     authInfo,
     firestoreError,
     quotaExceeded,
+    retryProfileSync,
     phoneE164Pending,
     phoneOtpSent,
     phoneCooldownSeconds,
@@ -93,8 +105,10 @@ function JnConnectShell() {
     posts,
     profiles,
     followingIds,
+    followerIds,
     likedPostIds,
     postReactions,
+    postPollVotes,
     conversations,
     liveStreams,
     pages,
@@ -106,10 +120,19 @@ function JnConnectShell() {
     loadingFeed,
     socialQuotaExceeded,
     publishPost,
+    editPost,
+    repostPost,
+    voteOnPostPoll,
+    pinProfilePost,
+    reportPost,
+    fetchProfilesByUids,
+    fetchProfileByHandleOrUid,
     deletePost,
     toggleLike,
     toggleReaction,
     addComment,
+    deleteComment,
+    toggleCommentLike,
     toggleFollow,
     blockUser,
     unblockUser,
@@ -149,6 +172,7 @@ function JnConnectShell() {
 
   const {
     onlineUids,
+    lastSeenByUid,
     typingByConv,
     liveReadByConv,
     sendTyping: sendChatTyping,
@@ -161,6 +185,12 @@ function JnConnectShell() {
   const subscription = useSubscription(user);
   const monetization = useMonetization(user, subscription.status.isOwner, subscription.status.isPro);
   const liveGifts = useLiveGifts(user);
+  const community = useCommunityFeatures(
+    user,
+    profile,
+    executeWalletTransaction,
+    liveGifts.refreshBalance
+  );
 
   const unreadMessagesCount = conversations.reduce((sum, conv) => {
     if (!profile) return sum;
@@ -179,9 +209,14 @@ function JnConnectShell() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('feed');
   const [feedSearch, setFeedSearch] = useState('');
+  const [highlightedPostId, setHighlightedPostId] = useState<string | null>(null);
+  const [pendingProfileLookup, setPendingProfileLookup] = useState<string | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeDefaultType, setComposeDefaultType] = useState<MediaType>('photo');
   const [composeDefaultPageId, setComposeDefaultPageId] = useState<string | null>(null);
+  const [composeInitialCaption, setComposeInitialCaption] = useState('');
+  const [composeDuetTarget, setComposeDuetTarget] = useState<ComposeDuetTarget | null>(null);
+  const [sprayTarget, setSprayTarget] = useState<{ post: Post; creator: PublicProfile } | null>(null);
   const [commentsTarget, setCommentsTarget] = useState<{ postId: string; authorName: string } | null>(
     null
   );
@@ -199,6 +234,7 @@ function JnConnectShell() {
   const [autoPrepareZip, setAutoPrepareZip] = useState(false);
   const [monetizeTab, setMonetizeTab] = useState<MonetizeHubTab>('pro');
   const [adsStudioOpen, setAdsStudioOpen] = useState(false);
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [adsStudioDraft, setAdsStudioDraft] = useState<BoostPostDraft | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [incomingCall, setIncomingCall] = useState<ActiveCallSession | null>(null);
@@ -271,6 +307,9 @@ function JnConnectShell() {
   useEffect(() => {
     const validTabs = new Set<AppTab>([
       'feed',
+      'explore',
+      'market',
+      'rewards',
       'friends',
       'live',
       'pages',
@@ -284,14 +323,24 @@ function JnConnectShell() {
     ]);
     const params = new URLSearchParams(window.location.search);
     const coinRef = params.get('coinRef');
+    const marketRef = params.get('marketRef');
     const subRef = params.get('subRef');
     const adRef = params.get('adRef');
     const psRef = params.get('reference') || params.get('trxref');
     const wantsExportZip = params.get('export') === 'zip' || params.get('downloadZip') === '1';
+    const postParam = params.get('post');
+    const profileParam = params.get('profile');
     const tabParam = params.get('tab') as AppTab | null;
     let urlChanged = false;
 
-    if (coinRef && /^[a-zA-Z0-9_-]{6,100}$/.test(coinRef)) {
+    if (marketRef && /^[a-zA-Z0-9_-]{6,100}$/.test(marketRef)) {
+      setActiveTab('market');
+      void community.verifyPaystackEscrowOrder(marketRef);
+      params.delete('marketRef');
+      params.delete('reference');
+      params.delete('trxref');
+      urlChanged = true;
+    } else if (coinRef && /^[a-zA-Z0-9_-]{6,100}$/.test(coinRef)) {
       setActiveTab('live');
       void liveGifts.verifyCoinRechargeRef(coinRef);
       params.delete('coinRef');
@@ -327,6 +376,17 @@ function JnConnectShell() {
       params.delete('export');
       params.delete('downloadZip');
       urlChanged = true;
+    } else if (profileParam && /^@?[a-zA-Z0-9_-]{2,60}$/.test(profileParam)) {
+      setPendingProfileLookup(profileParam);
+      params.delete('profile');
+      params.delete('tab');
+      urlChanged = true;
+    } else if (postParam && /^[a-zA-Z0-9_-]{3,80}$/.test(postParam)) {
+      setHighlightedPostId(postParam);
+      setActiveTab('feed');
+      params.delete('post');
+      params.delete('tab');
+      urlChanged = true;
     } else if (tabParam && validTabs.has(tabParam)) {
       setActiveTab(tabParam);
       params.delete('tab');
@@ -341,9 +401,28 @@ function JnConnectShell() {
   }, [user?.uid]);
 
   useEffect(() => {
+    if (!pendingProfileLookup || !user || !profile) return;
+    let cancelled = false;
+    void fetchProfileByHandleOrUid(pendingProfileLookup).then((found) => {
+      if (cancelled) return;
+      setPendingProfileLookup(null);
+      if (found) {
+        setViewedProfile(found);
+        setActiveTab('profile');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingProfileLookup, user, profile, fetchProfileByHandleOrUid]);
+
+  useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const validTabs = new Set<AppTab>([
       'feed',
+      'explore',
+      'market',
+      'rewards',
       'friends',
       'live',
       'pages',
@@ -392,7 +471,55 @@ function JnConnectShell() {
   }
 
   if (user && !profileLoading && firestoreError && (!profile || !wallet)) {
-    throw new Error(firestoreError);
+    let readableErr = firestoreError;
+    try {
+      const parsed = JSON.parse(firestoreError) as { error?: string };
+      if (parsed.error) readableErr = parsed.error;
+    } catch {
+      // Keep original message
+    }
+    return (
+      <div className="min-h-screen bg-[#F0F2F5] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="space-y-1.5">
+            <h2 className="font-display text-lg font-bold text-slate-900">
+              {quotaExceeded ? 'Daily Database Limit Reached' : 'Could Not Load Your Account'}
+            </h2>
+            <p className="text-sm text-slate-600 leading-relaxed break-words">
+              {quotaExceeded
+                ? 'This Firebase free-tier database reached its daily read quota. Retry shortly or switch accounts.'
+                : readableErr}
+            </p>
+          </div>
+          {quotaExceeded && (
+            <a
+              href={FIRESTORE_QUOTA_UPGRADE_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center justify-center w-full min-h-[40px] px-3 rounded-xl bg-emerald-50 text-emerald-800 font-semibold text-xs hover:bg-emerald-100 transition-colors"
+            >
+              Manage Database in Firebase Console
+            </a>
+          )}
+          <div className="flex flex-col sm:flex-row gap-2">
+            <button
+              type="button"
+              onClick={retryProfileSync}
+              className="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer"
+            >
+              Retry Connection
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="flex-1 min-h-[44px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (!user || !profile || !wallet || !settings) {
@@ -456,6 +583,82 @@ function JnConnectShell() {
     setOpenCreatePageInProfile(false);
     setViewedProfile(target);
     setActiveTab('profile');
+  };
+
+  const notifyMentionedHandles = async (text: string, refId?: string) => {
+    const handles = extractMentionHandles(text).slice(0, 5);
+    if (handles.length === 0) return;
+    await Promise.all(
+      handles.map(async (h) => {
+        const target = await fetchProfileByHandleOrUid(h);
+        if (!target || target.uid === profile.uid) return;
+        await extra.createNotification({
+          targetUid: target.uid,
+          type: 'comment',
+          title: `${profile.displayName} mentioned you`,
+          body: text.slice(0, 120) || `@${profile.handle} mentioned you.`,
+          targetTab: 'feed',
+          targetRefId: refId || '',
+        });
+      })
+    );
+  };
+
+  const handlePublishPost = async (input: Parameters<typeof publishPost>[0]) => {
+    const postId = await publishPost(input);
+    if (input.caption) {
+      void notifyMentionedHandles(input.caption, postId);
+    }
+    return postId;
+  };
+
+  const handleRepostPost = async (sourcePost: (typeof posts)[number], quoteText: string) => {
+    const newId = await repostPost(sourcePost, quoteText);
+    if (sourcePost.authorUid !== profile.uid) {
+      void extra.createNotification({
+        targetUid: sourcePost.authorUid,
+        type: 'like',
+        title: `${profile.displayName} reposted your post`,
+        body: quoteText
+          ? quoteText.slice(0, 100)
+          : sourcePost.caption
+          ? sourcePost.caption.slice(0, 100)
+          : 'Shared your post to their followers.',
+        targetTab: 'feed',
+        targetRefId: newId,
+      });
+    }
+    if (quoteText) {
+      void notifyMentionedHandles(quoteText, newId);
+    }
+    return newId;
+  };
+
+  const handleAddComment = async (
+    postId: string,
+    text: string,
+    replyTo?: { id: string; authorName: string }
+  ) => {
+    const commentId = await addComment(postId, text, replyTo);
+    const post = posts.find((p) => p.id === postId);
+    if (post && post.authorUid !== profile.uid) {
+      void extra.createNotification({
+        targetUid: post.authorUid,
+        type: 'comment',
+        title: `${profile.displayName} commented on your post`,
+        body: text.slice(0, 120),
+        targetTab: 'feed',
+        targetRefId: postId,
+      });
+    }
+    void notifyMentionedHandles(text, postId);
+    return commentId;
+  };
+
+  const handleClickHashtag = (tag: string) => {
+    setFeedSearch(tag);
+    setViewedProfile(null);
+    setActiveTab('feed');
   };
 
   const openSettings = (section: 'menu' | 'wallet_pin' = 'menu') => {
@@ -729,8 +932,19 @@ function JnConnectShell() {
           })}
         </nav>
 
-        {/* Right: Create, Notifications, Pro, Settings, Profile */}
-        <div className="flex items-center justify-end gap-1.5 w-[290px] shrink-0">
+        {/* Right: Create, JN AI, Notifications, Pro, Settings, Profile */}
+        <div className="flex items-center justify-end gap-1.5 w-[350px] shrink-0">
+          <button
+            type="button"
+            onClick={() => setAiDrawerOpen(true)}
+            aria-label="JN AI Assistant"
+            title="JN AI Assistant"
+            className="h-9 px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+            <span>JN AI</span>
+          </button>
+
           <button
             type="button"
             onClick={() => openCompose('photo')}
@@ -800,14 +1014,14 @@ function JnConnectShell() {
 
       {/* Mobile Top Bar (Compact 52px, hidden on Reels) */}
       {!isReels && (
-        <header className="lg:hidden sticky top-0 z-30 h-[52px] px-3.5 bg-white/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between pt-safe">
+        <header className="lg:hidden sticky top-0 z-30 h-[52px] px-3 bg-white/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between gap-2 pt-safe">
           <button
             type="button"
             onClick={() => switchMainTab('feed')}
-            className="flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <img src="/icon.svg" alt="JN CONNECT" className="w-7 h-7 rounded-lg" />
-            <span className="font-display text-base font-extrabold tracking-tight text-emerald-700">
+            <span className="font-display text-[15px] font-extrabold tracking-tight text-emerald-700">
               JN CONNECT
             </span>
           </button>
@@ -815,16 +1029,27 @@ function JnConnectShell() {
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
+              onClick={() => setAiDrawerOpen(true)}
+              aria-label="JN AI Assistant"
+              title="JN AI Assistant"
+              className="min-h-[36px] min-w-[36px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white flex items-center justify-center cursor-pointer transition-colors"
+            >
+              <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => switchMainTab('friends')}
               aria-label="Add Friends"
-              className={`min-h-[36px] px-2 rounded-xl flex items-center gap-1 text-[11px] font-bold cursor-pointer transition-colors ${
+              title="Add Friends"
+              className={`min-h-[36px] min-w-[36px] sm:px-2.5 rounded-xl flex items-center justify-center gap-1 text-[11px] font-bold cursor-pointer transition-colors ${
                 activeTab === 'friends'
                   ? 'bg-emerald-600 text-white'
                   : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
               }`}
             >
-              <UserPlus className="w-3.5 h-3.5 shrink-0" />
-              <span className="whitespace-nowrap">Add Friends</span>
+              <UserPlus className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <span className="hidden sm:inline whitespace-nowrap">Add Friends</span>
             </button>
 
             <button
@@ -909,7 +1134,12 @@ function JnConnectShell() {
               onClick={() => openProfileView(profile)}
               className="w-full px-3 py-2.5 rounded-2xl hover:bg-white flex items-center gap-3 transition-colors text-left cursor-pointer"
             >
-              <Avatar src={profile.avatarUrl} name={profile.displayName} size="sm" />
+              <Avatar
+                src={profile.avatarUrl}
+                name={profile.displayName}
+                size="sm"
+                presence={onlineUids.has(profile.uid) ? 'online' : 'offline'}
+              />
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-bold text-slate-900 truncate">{profile.displayName}</p>
                 <p className="text-[11px] text-slate-500 truncate font-mono">@{profile.handle}</p>
@@ -920,6 +1150,9 @@ function JnConnectShell() {
               {(
                 [
                   { id: 'feed', label: 'News Feed', icon: Home },
+                  { id: 'explore', label: 'Explore & Trends', icon: Compass },
+                  { id: 'market', label: 'JN Market', icon: ShoppingBag },
+                  { id: 'rewards', label: 'Streaks & Rewards', icon: Award },
                   { id: 'friends', label: 'Add Friends', icon: UserPlus },
                   { id: 'notifications', label: 'Notifications', icon: Bell },
                   { id: 'pages', label: 'Pages', icon: Flag },
@@ -1027,12 +1260,16 @@ function JnConnectShell() {
               pages={pages}
               liveStreams={liveStreams}
               followingIds={followingIds}
+              onlineUids={onlineUids}
+              lastSeenByUid={lastSeenByUid}
               likedPostIds={likedPostIds}
               postReactions={postReactions}
+              postPollVotes={postPollVotes}
               stories={stories}
               viewedStoryIds={viewedStoryIds}
               loading={loadingFeed}
               searchQuery={feedSearch}
+              highlightedPostId={highlightedPostId}
               activeLiveCount={activeLiveCount}
               isPro={subscription.status.isPro}
               feedAds={monetization.feedAds}
@@ -1040,6 +1277,7 @@ function JnConnectShell() {
               adsenseClientId={monetization.adConfig.adsenseClientId}
               adsenseSlotId={monetization.adConfig.adsenseSlotId}
               onClearSearch={() => setFeedSearch('')}
+              onClearHighlight={() => setHighlightedPostId(null)}
               onOpenCompose={(type) => openCompose(type, null)}
               onOpenLive={() => switchMainTab('live')}
               onOpenPages={openPagesView}
@@ -1065,6 +1303,13 @@ function JnConnectShell() {
               }}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
+              onVotePoll={voteOnPostPoll}
+              onEditPost={editPost}
+              onRepostPost={handleRepostPost}
+              onPinPost={pinProfilePost}
+              onReportPost={reportPost}
+              onBlockUser={blockUser}
+              onResolveMention={fetchProfileByHandleOrUid}
               onToggleFollow={async (target) => {
                 const wasFollowing = followingIds.has(target.uid);
                 await toggleFollow(target);
@@ -1089,6 +1334,101 @@ function JnConnectShell() {
               savedPostIds={extra.savedPostIds}
               proUids={subscription.proUids}
               onToggleSavePost={extra.toggleSavePost}
+              sprayByPost={community.sprayByPost}
+              activeSprayBurst={community.activeSprayBurst}
+              onOpenSpray={(post, creator) => setSprayTarget({ post, creator })}
+              onStartDuet={(post, mode) => {
+                setComposeDuetTarget({
+                  postId: post.id,
+                  mode,
+                  authorName: post.authorName,
+                  authorHandle: post.authorHandle,
+                  mediaUrl: post.mediaUrl,
+                });
+                setComposeDefaultType('video');
+                setComposeInitialCaption('');
+                setComposeOpen(true);
+              }}
+              onOpenTab={switchMainTab}
+            />
+          )}
+
+          {activeTab === 'explore' && (
+            <ExploreView
+              currentUser={profile}
+              posts={posts}
+              profiles={profiles}
+              pages={pages}
+              challenges={community.challenges}
+              sprayByPost={community.sprayByPost}
+              busy={community.busy}
+              onJoinChallenge={community.joinChallenge}
+              onCreateChallenge={community.createChallenge}
+              onPostToChallenge={(tag) => {
+                setComposeDuetTarget(null);
+                setComposeInitialCaption(`${tag} `);
+                setComposeDefaultType('photo');
+                setComposeOpen(true);
+              }}
+              onStartDuet={(post, mode) => {
+                setComposeDuetTarget({
+                  postId: post.id,
+                  mode,
+                  authorName: post.authorName,
+                  authorHandle: post.authorHandle,
+                  mediaUrl: post.mediaUrl,
+                });
+                setComposeDefaultType('video');
+                setComposeInitialCaption('');
+                setComposeOpen(true);
+              }}
+              onViewProfile={openProfileView}
+              onOpenPages={(pageId) => openPagesView(pageId)}
+            />
+          )}
+
+          {activeTab === 'market' && (
+            <MarketView
+              currentUser={profile}
+              ownedPages={ownedPages}
+              listings={community.listings}
+              orders={community.myOrders}
+              sellerBalance={community.sellerBalance}
+              payouts={community.marketPayouts}
+              paymentMode={community.marketPaymentMode}
+              pinSet={settings.pinSet}
+              hasBiometric={Boolean(settings.biometricLock)}
+              busy={community.busy}
+              error={community.error}
+              info={community.info}
+              onVerifyBiometric={async () => (await verifyWalletBiometric()) || null}
+              onCreateListing={community.createListing}
+              onDeleteListing={community.deleteListing}
+              onPlaceWalletOrder={community.placeWalletEscrowOrder}
+              onStartPaystackOrder={community.startPaystackEscrowOrder}
+              onShipOrder={community.shipOrder}
+              onConfirmOrder={community.confirmOrderDelivery}
+              onDisputeOrder={community.disputeOrder}
+              onRefundOrder={community.refundOrder}
+              onWithdrawBalance={community.withdrawMarketBalance}
+              onGetBanks={getNigerianBanks}
+              onResolveBankAccount={async (acct, bankCode) => {
+                const res = await resolveBankAccount(acct, bankCode);
+                return { accountName: res.accountName };
+              }}
+              onRefreshOrders={community.refreshMarketOrders}
+            />
+          )}
+
+          {activeTab === 'rewards' && (
+            <RewardsView
+              rewards={community.rewards}
+              checkedInToday={community.checkedInToday}
+              busy={community.busy}
+              error={community.error}
+              info={community.info}
+              onCheckIn={community.dailyCheckIn}
+              onRedeemReferral={community.redeemReferralCode}
             />
           )}
 
@@ -1098,6 +1438,7 @@ function JnConnectShell() {
               profiles={profiles}
               followingIds={followingIds}
               onlineUids={onlineUids}
+              lastSeenByUid={lastSeenByUid}
               proUids={subscription.proUids}
               onToggleFollow={async (target) => {
                 const wasFollowing = followingIds.has(target.uid);
@@ -1219,16 +1560,34 @@ function JnConnectShell() {
               followingIds={followingIds}
               likedPostIds={likedPostIds}
               postReactions={postReactions}
+              savedPostIds={extra.savedPostIds}
               activeLiveCount={activeLiveCount}
               onOpenComposeVideo={() => openCompose('video')}
               onOpenLive={() => switchMainTab('live')}
               onToggleLike={toggleLike}
               onToggleReaction={toggleReaction}
+              onToggleSavePost={extra.toggleSavePost}
+              onEditPost={editPost}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onToggleFollow={toggleFollow}
               onOpenChat={openChatWith}
               onOpenSendMoney={openSendMoneyTo}
               onDeletePost={deletePost}
+              sprayByPost={community.sprayByPost}
+              activeSprayBurst={community.activeSprayBurst}
+              onOpenSpray={(post, creator) => setSprayTarget({ post, creator })}
+              onStartDuet={(post, mode) => {
+                setComposeDuetTarget({
+                  postId: post.id,
+                  mode,
+                  authorName: post.authorName,
+                  authorHandle: post.authorHandle,
+                  mediaUrl: post.mediaUrl,
+                });
+                setComposeDefaultType('video');
+                setComposeInitialCaption('');
+                setComposeOpen(true);
+              }}
             />
           )}
 
@@ -1265,6 +1624,15 @@ function JnConnectShell() {
               isPro={subscription.status.isPro}
               dailyBankTransferLimit={subscription.status.limits.dailyBankTransferNgn}
               onOpenPro={() => switchMainTab('pro')}
+              onlineUids={onlineUids}
+              lastSeenByUid={lastSeenByUid}
+              ajoCircles={community.ajoCircles}
+              billSplits={community.billSplits}
+              hasBiometric={Boolean(settings.biometricLock)}
+              onCreateBillSplit={community.createBillSplit}
+              onPayBillSplitShare={community.payBillSplitShare}
+              onCreateAjoCircle={community.createAjoCircle}
+              onContributeAjoRound={community.contributeAjoRound}
             />
           )}
 
@@ -1275,6 +1643,7 @@ function JnConnectShell() {
               conversations={conversations}
               selectedTarget={chatTarget}
               onlineUids={onlineUids}
+              lastSeenByUid={lastSeenByUid}
               typingByConv={typingByConv}
               liveReadByConv={liveReadByConv}
               callLogs={extra.callLogs}
@@ -1315,6 +1684,15 @@ function JnConnectShell() {
               onVoteGroupPoll={extra.voteOnGroupPoll}
               onAddGroupMember={extra.addGroupMember}
               onOpenPro={() => switchMainTab('pro')}
+              ajoCircles={community.ajoCircles}
+              billSplits={community.billSplits}
+              pinSet={settings.pinSet}
+              hasBiometric={Boolean(settings.biometricLock)}
+              onVerifyBiometric={async () => (await verifyWalletBiometric()) || null}
+              onCreateBillSplit={community.createBillSplit}
+              onPayBillSplitShare={community.payBillSplitShare}
+              onCreateAjoCircle={community.createAjoCircle}
+              onContributeAjoRound={community.contributeAjoRound}
             />
           )}
 
@@ -1325,9 +1703,15 @@ function JnConnectShell() {
               targetProfile={activeProfileTarget}
               posts={posts}
               pages={pages}
+              profiles={profiles}
+              followingIds={followingIds}
+              followerIds={followerIds}
               postReactions={postReactions}
               likedPostIds={likedPostIds}
               savedPostIds={extra.savedPostIds}
+              postPollVotes={postPollVotes}
+              onlineUids={onlineUids}
+              lastSeenByUid={lastSeenByUid}
               proUids={subscription.proUids}
               isFollowing={followingIds.has(activeProfileTarget.uid)}
               openEditorOnMount={openProfileEditor}
@@ -1353,12 +1737,25 @@ function JnConnectShell() {
               onBlockUser={blockUser}
               onOpenChat={openChatWith}
               onOpenSendMoney={openSendMoneyTo}
+              onFetchProfilesByUids={fetchProfilesByUids}
+              onViewProfile={openProfileView}
+              onResolveMention={fetchProfileByHandleOrUid}
+              onClickHashtag={handleClickHashtag}
+              onVotePoll={voteOnPostPoll}
+              onEditPost={editPost}
+              onPinPost={pinProfilePost}
+              onRepostPost={handleRepostPost}
               onToggleLike={toggleLike}
               onToggleReaction={toggleReaction}
               onToggleSavePost={extra.toggleSavePost}
               onOpenComments={(postId, authorName) => setCommentsTarget({ postId, authorName })}
               onDeletePost={deletePost}
               onSignOut={logout}
+              badges={
+                community.publicBadgesByUid[activeProfileTarget.uid] ||
+                (activeProfileTarget.uid === profile.uid ? community.rewards?.badges : []) ||
+                []
+              }
             />
           )}
 
@@ -1464,7 +1861,12 @@ function JnConnectShell() {
                         onClick={() => openProfileView(person)}
                         className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
                       >
-                        <Avatar src={person.avatarUrl} name={person.displayName} size="sm" />
+                        <Avatar
+                          src={person.avatarUrl}
+                          name={person.displayName}
+                          size="sm"
+                          presence={onlineUids.has(person.uid) ? 'online' : 'offline'}
+                        />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1">
                             <p className="text-xs font-bold text-slate-900 truncate">
@@ -1613,11 +2015,30 @@ function JnConnectShell() {
           currentUser={profile}
           ownedPages={ownedPages}
           defaultPageId={composeDefaultPageId}
+          initialCaption={composeInitialCaption}
+          duetTarget={composeDuetTarget}
           onClose={() => {
             setComposeOpen(false);
             setComposeDefaultPageId(null);
+            setComposeInitialCaption('');
+            setComposeDuetTarget(null);
           }}
-          onPublish={publishPost}
+          onPublish={handlePublishPost}
+        />
+      )}
+
+      {sprayTarget && (
+        <NairaSprayModal
+          open={Boolean(sprayTarget)}
+          post={sprayTarget.post}
+          creatorProfile={sprayTarget.creator}
+          coinBalance={liveGifts.wallet.coins}
+          coinValueNgn={liveGifts.coinValueNgn}
+          pinSet={settings.pinSet}
+          hasBiometric={Boolean(settings.biometricLock)}
+          onVerifyBiometric={async () => (await verifyWalletBiometric()) || null}
+          onClose={() => setSprayTarget(null)}
+          onSpray={community.sendPostSpray}
         />
       )}
 
@@ -1625,8 +2046,17 @@ function JnConnectShell() {
         <CommentsSheet
           postId={commentsTarget.postId}
           postAuthorName={commentsTarget.authorName}
+          postAuthorUid={posts.find((p) => p.id === commentsTarget.postId)?.authorUid}
+          currentUid={profile.uid}
           onClose={() => setCommentsTarget(null)}
-          onAddComment={addComment}
+          onAddComment={handleAddComment}
+          onToggleCommentLike={toggleCommentLike}
+          onDeleteComment={deleteComment}
+          onClickHashtag={handleClickHashtag}
+          onClickMention={async (handle) => {
+            const found = await fetchProfileByHandleOrUid(handle);
+            if (found) openProfileView(found);
+          }}
         />
       )}
 
@@ -1644,6 +2074,15 @@ function JnConnectShell() {
             setAdsStudioDraft(null);
           }}
           onSubmit={monetization.startAdCheckout}
+        />
+      )}
+
+      {aiDrawerOpen && (
+        <JnAiAssistant
+          currentUser={profile}
+          mode="modal"
+          open={aiDrawerOpen}
+          onClose={() => setAiDrawerOpen(false)}
         />
       )}
 

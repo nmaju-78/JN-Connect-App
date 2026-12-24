@@ -2,6 +2,7 @@ package com.jnconnect.app
 
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -410,6 +411,23 @@ fun JnConnectRoot(
                     onViewProfile = { target ->
                         openCreatePageInProfile = false
                         viewModel.openProfile(target)
+                    },
+                    onDownloadMedia = { post ->
+                        val isVideo = post.mediaType == "video"
+                        Toast.makeText(
+                            context,
+                            if (isVideo) "Downloading video..." else "Downloading image...",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        scope.launch {
+                            val (_, msg) = viewModel.repository.downloadMediaToGallery(
+                                context = context,
+                                mediaUrl = post.mediaUrl,
+                                filenameBase = "jn-${post.mediaType}-${post.authorHandle}-${post.id.take(6)}",
+                                isVideo = isVideo
+                            )
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
                     }
                 )
 
@@ -521,7 +539,19 @@ fun JnConnectRoot(
                             walletInitialRecipient = target
                             viewModel.selectTab(AppTab.WALLET)
                         },
-                        onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } }
+                        onDeletePost = { post -> scope.launch { viewModel.deletePost(post) } },
+                        onDownloadMedia = { post ->
+                            Toast.makeText(context, "Downloading video...", Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                val (_, msg) = viewModel.repository.downloadMediaToGallery(
+                                    context = context,
+                                    mediaUrl = post.mediaUrl,
+                                    filenameBase = "jn-reel-${post.authorHandle}-${post.id.take(6)}",
+                                    isVideo = true
+                                )
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
                     )
                 }
 

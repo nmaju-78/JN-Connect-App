@@ -3213,6 +3213,15 @@ class JnRepository(
         }
     }
 
+    suspend fun downloadMediaToGallery(
+        context: Context,
+        mediaUrl: String,
+        filenameBase: String,
+        isVideo: Boolean
+    ): Pair<Boolean, String> {
+        return api.downloadMediaToGallery(context, mediaUrl, filenameBase, isVideo)
+    }
+
     suspend fun reloadCurrentUser(): Boolean {
         val user = currentUser() ?: return false
         user.reload().await()
@@ -3641,6 +3650,8 @@ class JnRepository(
         history: List<JnAiMessage>,
         imageDataUrl: String? = null,
         userName: String = "",
+        style: String = "concise",
+        language: String = "english",
         onDelta: (String) -> Unit
     ): String {
         val token = freshIdToken(false)
@@ -3650,6 +3661,8 @@ class JnRepository(
             history = history,
             imageDataUrl = imageDataUrl,
             userName = userName,
+            style = style,
+            language = language,
             onDelta = onDelta
         )
     }

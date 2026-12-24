@@ -7376,9 +7376,23 @@ async function startServer() {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Encoding', 'identity');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', "default-src 'none'; media-src 'self'; img-src 'self'; sandbox");
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    if (wantsDownload) {
+      const rawName = typeof req.query.name === 'string' ? req.query.name : '';
+      const safeBase = rawName
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64) || path.basename(filename, path.extname(filename));
+      const safeExt = ext ? `.${ext}` : '';
+      res.setHeader('Content-Disposition', `attachment; filename="${safeBase}${safeExt}"`);
+      res.setHeader('Cache-Control', 'private, no-transform');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+    }
 
     const rangeHeader = req.headers.range;
     if (rangeHeader) {

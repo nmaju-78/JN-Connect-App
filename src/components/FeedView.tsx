@@ -254,6 +254,28 @@ export function FeedView({
     caption: string;
     authorName: string;
   } | null>(null);
+  const [downloadToast, setDownloadToast] = useState<{ text: string; isError?: boolean } | null>(null);
+  const downloadToastTimerRef = useRef<number | null>(null);
+
+  const showDownloadToast = (text: string, isError = false) => {
+    setDownloadToast({ text, isError });
+    if (downloadToastTimerRef.current) {
+      window.clearTimeout(downloadToastTimerRef.current);
+    }
+    downloadToastTimerRef.current = window.setTimeout(() => {
+      setDownloadToast(null);
+    }, isError ? 4200 : 2600);
+  };
+
+  const handleDownloadMedia = async (url: string, filenameBase: string, mediaType: 'photo' | 'video') => {
+    showDownloadToast(`Preparing ${mediaType === 'video' ? 'video' : 'image'} download…`);
+    const res = await downloadMediaFile(url, filenameBase, mediaType);
+    if (res.ok) {
+      showDownloadToast(`${mediaType === 'video' ? 'Video' : 'Image'} downloaded!`);
+    } else {
+      showDownloadToast(res.error || 'Download failed. Please try again.', true);
+    }
+  };
 
   const [menuPostId, setMenuPostId] = useState<string | null>(null);
   const [confirmDeletePostId, setConfirmDeletePostId] = useState<string | null>(null);
@@ -919,7 +941,7 @@ export function FeedView({
                   <button
                     type="button"
                     onClick={() => {
-                      void downloadMediaFile(
+                      void handleDownloadMedia(
                         post.mediaUrl,
                         `jn-${post.mediaType}-${displayAuthorHandle}-${post.id.slice(0, 6)}`,
                         post.mediaType === 'video' ? 'video' : 'photo'
@@ -1883,7 +1905,7 @@ export function FeedView({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  void downloadMediaFile(
+                  void handleDownloadMedia(
                     lightboxPhoto.url,
                     `jn-photo-${lightboxPhoto.authorName}`,
                     'photo'
@@ -1948,6 +1970,20 @@ export function FeedView({
           onClose={() => setReportingPost(null)}
           onSubmit={onReportPost}
         />
+      )}
+
+      {downloadToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-[70] px-4 py-2.5 rounded-full text-xs font-semibold shadow-lg border backdrop-blur-md max-w-[90vw] text-center ${
+            downloadToast.isError
+              ? 'bg-rose-950/92 text-rose-100 border-rose-500/40'
+              : 'bg-slate-900/92 text-white border-white/15'
+          }`}
+        >
+          {downloadToast.text}
+        </div>
       )}
     </div>
   );

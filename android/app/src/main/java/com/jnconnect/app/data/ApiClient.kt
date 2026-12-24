@@ -243,6 +243,221 @@ class ApiClient(
         }
     }
 
+    suspend fun downloadMediaToGallery(
+        context: Context,
+        mediaUrl: String,
+        filenameBase: String,
+        isVideo: Boolean
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val cleanUrl = mediaUrl.trim()
+        if (cleanUrl.isBlank()) {
+            return@withContext Pair(false, "Media link is unavailable.")
+        }
+
+        val safeBase = filenameBase
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9_-]+"), "-")
+            .trim('-')
+            .take(48)
+            .ifBlank { "jn-connect" }
+
+        fun extForMimeOrUrl(mime: String?, url: String): String {
+            val cleanMime = mime.orEmpty().substringBefore(';').trim().lowercase(Locale.US)
+            when (cleanMime) {
+                "image/png" -> return "png"
+                "image/webp" -> return "webp"
+                "image/gif" -> return "gif"
+                "image/avif" -> return "avif"
+                "image/jpeg", "image/jpg" -> return "jpg"
+                "video/mp4" -> return "mp4"
+                "video/webm" -> return "webm"
+                "video/quicktime" -> return "mov"
+                "video/x-m4v" -> return "m4v"
+                "video/3gpp" -> return "3gp"
+            }
+            val rawExt = url.substringBefore('?').substringBefore('#')
+                .substringAfterLast('.', "")
+                .lowercase(Locale.US)
+            if (rawExt in setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "mp4", "webm", "mov", "m4v", "3gp")) {
+                return if (rawExt == "jpeg") "jpg" else rawExt
+            }
+            return if (isVideo) "mp4" else "jpg"
+        }
+
+        fun mimeForExt(ext: String): String = when (ext) {
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "avif" -> "image/avif"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "m4v" -> "video/x-m4v"
+            "3gp" -> "video/3gpp"
+            "mp4" -> "video/mp4"
+            else -> if (isVideo) "video/mp4" else "image/jpeg"
+        }
+
+        fun writeStreamToGallery(
+            input: java.io.InputStream,
+            displayName: String,
+            mimeType: String
+        ): Pair<Boolean, String> {
+            var written = 0L
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val collection = if (isVideo) {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                }
+                val relDir = if (isVideo) {
+                    "${Environment.DIRECTORY_MOVIES}/JN CONNECT"
+                } else {
+                    "${Environment.DIRECTORY_PICTURES}/JN CONNECT"
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val itemUri = resolver.insert(collection, values)
+                    ?: throw IllegalStateException("Unable to save file to Gallery.")
+                try {
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        written = input.copyTo(out)
+                    } ?: throw IllegalStateException("Unable to write media file.")
+                    if (written <= 0L) {
+                        throw IllegalStateException("Downloaded media file was empty.")
+                    }
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(itemUri, values, null, null)
+                } catch (err: Throwable) {
+                    runCatching { resolver.delete(itemUri, null, null) }
+                    throw err
+                }
+                return Pair(
+                    true,
+                    if (isVideo) "Saved video to Movies/JN CONNECT" else "Saved image to Pictures/JN CONNECT"
+                )
+            } else {
+                val baseDir = context.getExternalFilesDir(
+                    if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                ) ?: context.filesDir
+                val dir = File(baseDir, "JN CONNECT").apply { if (!exists()) mkdirs() }
+                val dest = File(dir, displayName)
+                FileOutputStream(dest).use { out ->
+                    written = input.copyTo(out)
+                }
+                if (written <= 0L) {
+                    runCatching { dest.delete() }
+                    throw IllegalStateException("Downloaded media file was empty.")
+                }
+                return Pair(
+                    true,
+                    if (isVideo) "Saved $displayName to Videos" else "Saved $displayName to Pictures"
+                )
+            }
+        }
+
+        try {
+            // 1. Base64 data: URIs
+            if (cleanUrl.startsWith("data:", ignoreCase = true)) {
+                val commaIdx = cleanUrl.indexOf(',')
+                if (commaIdx <= 5) return@withContext Pair(false, "Invalid media data.")
+                val header = cleanUrl.substring(5, commaIdx)
+                val body = cleanUrl.substring(commaIdx + 1)
+                val rawMime = header.substringBefore(';').trim().ifBlank { if (isVideo) "video/mp4" else "image/jpeg" }
+                val bytes = if (header.contains(";base64", ignoreCase = true)) {
+                    Base64.decode(body, Base64.DEFAULT)
+                } else {
+                    Uri.decode(body).toByteArray(Charsets.UTF_8)
+                }
+                if (bytes.isEmpty()) return@withContext Pair(false, "Media file is empty.")
+                val ext = extForMimeOrUrl(rawMime, cleanUrl)
+                val fileName = "${safeBase}_${System.currentTimeMillis() % 100000}.$ext"
+                return@withContext bytes.inputStream().use {
+                    writeStreamToGallery(it, fileName, mimeForExt(ext))
+                }
+            }
+
+            // 2. Local file:// cached URI
+            if (cleanUrl.startsWith("file://", ignoreCase = true)) {
+                val path = Uri.parse(cleanUrl).path
+                    ?: return@withContext Pair(false, "Cached file path unavailable.")
+                val file = File(path)
+                if (!file.exists() || file.length() <= 0L) {
+                    return@withContext Pair(false, "Cached media file is unavailable.")
+                }
+                val ext = extForMimeOrUrl(null, path)
+                val fileName = "${safeBase}_${System.currentTimeMillis() % 100000}.$ext"
+                return@withContext file.inputStream().use {
+                    writeStreamToGallery(it, fileName, mimeForExt(ext))
+                }
+            }
+
+            // 3. HTTP / relative /api/media/* URLs
+            val resolvedUrl = when {
+                cleanUrl.startsWith("/") -> "$baseUrl$cleanUrl"
+                cleanUrl.startsWith("http://", ignoreCase = true) || cleanUrl.startsWith("https://", ignoreCase = true) -> cleanUrl
+                else -> "$baseUrl/$cleanUrl"
+            }
+            val downloadUrl = if (resolvedUrl.contains("/api/media/") && !resolvedUrl.contains("download=")) {
+                val sep = if (resolvedUrl.contains("?")) "&" else "?"
+                "$resolvedUrl${sep}download=1&name=${Uri.encode(safeBase)}"
+            } else {
+                resolvedUrl
+            }
+
+            val req = Request.Builder()
+                .url(downloadUrl)
+                .get()
+                .build()
+
+            val httpResult = runCatching {
+                executeCall(req).use { resp ->
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                    val invalidType = contentType.contains("text/html") ||
+                        contentType.contains("application/json") ||
+                        contentType.contains("text/plain")
+                    if (!resp.isSuccessful || invalidType) {
+                        throw IllegalStateException("Media unavailable (HTTP ${resp.code}).")
+                    }
+                    val stream = resp.body?.byteStream()
+                        ?: throw IllegalStateException("Empty media stream.")
+                    val ext = extForMimeOrUrl(contentType, resolvedUrl)
+                    val fileName = "${safeBase}_${System.currentTimeMillis() % 100000}.$ext"
+                    writeStreamToGallery(stream, fileName, mimeForExt(ext))
+                }
+            }
+            if (httpResult.isSuccess) {
+                return@withContext httpResult.getOrThrow()
+            }
+
+            // 4. Fallback: hydrate /api/media/* from Firestore chunks into cache, then save to Gallery
+            if (MediaCacheHydrator.isMediaApiUrl(cleanUrl)) {
+                val cachedUri = MediaCacheHydrator.hydrateToLocalCache(context, cleanUrl)
+                val cachedPath = cachedUri?.let { Uri.parse(it).path }
+                val cachedFile = cachedPath?.let { File(it) }
+                if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L) {
+                    val ext = extForMimeOrUrl(null, cachedPath)
+                    val fileName = "${safeBase}_${System.currentTimeMillis() % 100000}.$ext"
+                    return@withContext cachedFile.inputStream().use {
+                        writeStreamToGallery(it, fileName, mimeForExt(ext))
+                    }
+                }
+            }
+
+            val msg = httpResult.exceptionOrNull()?.message
+                ?: "Could not download this ${if (isVideo) "video" else "image"}."
+            Pair(false, msg)
+        } catch (err: Throwable) {
+            Pair(false, err.message ?: "Unable to save this ${if (isVideo) "video" else "image"}.")
+        }
+    }
+
     suspend fun getProviderStatus(): ProviderStatus = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url("$baseUrl/api/wallet/provider-status")
@@ -1848,6 +2063,8 @@ class ApiClient(
         history: List<JnAiMessage>,
         imageDataUrl: String? = null,
         userName: String = "",
+        style: String = "concise",
+        language: String = "english",
         onDelta: (String) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val historyArr = JSONArray()
@@ -1868,6 +2085,8 @@ class ApiClient(
             put("history", historyArr)
             if (!imageDataUrl.isNullOrBlank()) put("imageDataUrl", imageDataUrl)
             if (userName.isNotBlank()) put("userName", userName.take(60))
+            put("style", style)
+            put("language", language)
             put("stream", true)
         }
 

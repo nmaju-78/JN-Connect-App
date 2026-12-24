@@ -981,4 +981,21 @@ export interface JnAiMessage {
   createdAtMs: number;
 }
 
+export type JnAiStyle = 'concise' | 'balanced' | 'detailed';
+export type JnAiLanguage = 'english' | 'pidgin' | 'yoruba' | 'igbo' | 'hausa' | 'french';
 
+export interface JnAiSettings {
+  autoSaveTopics: boolean;
+  rememberContext: boolean;
+  responseStyle: JnAiStyle;
+  language: JnAiLanguage;
+}
+
+export interface JnAiTopic {
+  id: string;
+  title: string;
+  pinned?: boolean;
+  messages: JnAiMessage[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}

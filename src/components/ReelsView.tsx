@@ -212,12 +212,13 @@ export function ReelsView({
 
   const handleDownload = async (id: string, url: string, authorHandle: string, mediaType: 'video' | 'photo') => {
     setDownloadingId(id);
+    showToast(`Preparing ${mediaType === 'video' ? 'video' : 'image'} download…`);
     const res = await downloadMediaFile(url, `jn-reel-${authorHandle}-${id.slice(0, 6)}`, mediaType);
     setDownloadingId(null);
     if (res.ok) {
-      showToast(res.fallback ? 'Opening media to save...' : `${mediaType === 'video' ? 'Reel' : 'Image'} downloaded`);
+      showToast(`${mediaType === 'video' ? 'Reel' : 'Image'} downloaded!`);
     } else {
-      showToast(res.error || 'Download failed');
+      showToast(res.error || 'Download failed. Please try again.');
     }
   };
 

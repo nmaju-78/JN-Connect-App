@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Image
@@ -146,7 +147,8 @@ fun FeedScreen(
     onToggleFollow: (PublicProfile) -> Unit,
     onOpenChat: (PublicProfile) -> Unit,
     onOpenSendMoney: (PublicProfile) -> Unit,
-    onViewProfile: (PublicProfile) -> Unit
+    onViewProfile: (PublicProfile) -> Unit,
+    onDownloadMedia: (Post) -> Unit = {}
 ) {
     var selectedFilter by remember { mutableStateOf("all") }
     var lightboxPost by remember { mutableStateOf<Post?>(null) }
@@ -607,6 +609,16 @@ fun FeedScreen(
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("${post.commentsCount}", color = Slate700, fontSize = 12.sp)
                             }
+                            if ((post.mediaType == "photo" || post.mediaType == "video") && post.mediaUrl.isNotBlank()) {
+                                IconButton(onClick = { onDownloadMedia(post) }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Download,
+                                        contentDescription = if (post.mediaType == "video") "Download video" else "Download photo",
+                                        tint = Emerald700,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
                         }
 
                         if (!isOwner) {
@@ -644,19 +656,37 @@ fun FeedScreen(
                     .background(Color.Black)
                     .clickable { lightboxPost = null }
             ) {
-                IconButton(
-                    onClick = { lightboxPost = null },
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(16.dp)
-                        .size(44.dp)
-                        .background(Color.White.copy(alpha = 0.16f), CircleShape)
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close photo",
-                        tint = Color.White
-                    )
+                    IconButton(
+                        onClick = { onDownloadMedia(activePhotoPost) },
+                        modifier = Modifier
+                            .size(44.dp)
+                            .background(Color.White.copy(alpha = 0.16f), CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "Download photo",
+                            tint = Color.White
+                        )
+                    }
+                    IconButton(
+                        onClick = { lightboxPost = null },
+                        modifier = Modifier
+                            .size(44.dp)
+                            .background(Color.White.copy(alpha = 0.16f), CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close photo",
+                            tint = Color.White
+                        )
+                    }
                 }
 
                 AsyncImage(
@@ -721,7 +751,8 @@ fun ReelsScreen(
     onToggleFollow: (PublicProfile) -> Unit,
     onOpenChat: (PublicProfile) -> Unit = {},
     onOpenSendMoney: (PublicProfile) -> Unit,
-    onDeletePost: (Post) -> Unit = {}
+    onDeletePost: (Post) -> Unit = {},
+    onDownloadMedia: (Post) -> Unit = {}
 ) {
     val reels = remember(posts, blockedUids) {
         posts.filter { it.mediaType == "video" && it.mediaUrl.isNotBlank() && it.authorUid !in blockedUids }
@@ -935,6 +966,18 @@ fun ReelsScreen(
                             Icon(Icons.Default.ChatBubbleOutline, contentDescription = "Comment", tint = Color.White)
                         }
                         Text("${reel.commentsCount}", color = Color.White, fontSize = 11.sp)
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(
+                            onClick = { onDownloadMedia(reel) },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = "Download Reel", tint = Color.White)
+                        }
+                        Text("Save", color = Color.White, fontSize = 11.sp)
                     }
 
                     if (!isOwner) {

@@ -1,5 +1,6 @@
 package com.jnconnect.app.ui.screens
 
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -126,6 +128,8 @@ fun ProfileScreen(
     onOpenSendMoney: (PublicProfile) -> Unit,
     onBlockUser: (PublicProfile) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isMe = currentUser.uid == targetProfile.uid
     val userPosts = remember(posts, targetProfile.uid) {
         posts.filter { it.authorUid == targetProfile.uid }
@@ -520,6 +524,34 @@ fun ProfileScreen(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("${post.commentsCount}", color = Slate700, fontSize = 12.sp)
+                    }
+                    if ((post.mediaType == "photo" || post.mediaType == "video") && post.mediaUrl.isNotBlank()) {
+                        TextButton(onClick = {
+                            val isVideo = post.mediaType == "video"
+                            Toast.makeText(
+                                context,
+                                if (isVideo) "Downloading video..." else "Downloading image...",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            scope.launch {
+                                val (_, msg) = repository.downloadMediaToGallery(
+                                    context = context,
+                                    mediaUrl = post.mediaUrl,
+                                    filenameBase = "jn-${post.mediaType}-${post.authorHandle}-${post.id.take(6)}",
+                                    isVideo = isVideo
+                                )
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = if (post.mediaType == "video") "Download video" else "Download photo",
+                                tint = Emerald700,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Save", color = Emerald700, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }

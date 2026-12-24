@@ -229,6 +229,24 @@ export function ProfileView({
     url: string;
     caption: string;
   } | null>(null);
+  const [downloadToast, setDownloadToast] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  const showDownloadToast = (text: string, isError = false) => {
+    setDownloadToast({ text, isError });
+    window.setTimeout(() => {
+      setDownloadToast((curr) => (curr?.text === text ? null : curr));
+    }, isError ? 4200 : 2600);
+  };
+
+  const handleDownloadMedia = async (url: string, filenameBase: string, mediaType: 'photo' | 'video') => {
+    showDownloadToast(`Preparing ${mediaType === 'video' ? 'video' : 'image'} download…`);
+    const res = await downloadMediaFile(url, filenameBase, mediaType);
+    if (res.ok) {
+      showDownloadToast(`${mediaType === 'video' ? 'Video' : 'Image'} downloaded!`);
+    } else {
+      showDownloadToast(res.error || 'Download failed. Please try again.', true);
+    }
+  };
 
   const [connectionsModal, setConnectionsModal] = useState<'followers' | 'following' | null>(null);
   const [connectionsSearch, setConnectionsSearch] = useState('');
@@ -1160,7 +1178,7 @@ export function ProfileView({
                             <button
                               type="button"
                               onClick={() =>
-                                void downloadMediaFile(
+                                void handleDownloadMedia(
                                   post.mediaUrl,
                                   `jn-${post.mediaType}-${post.authorHandle}-${post.id.slice(0, 6)}`,
                                   post.mediaType === 'video' ? 'video' : 'photo'
@@ -1657,14 +1675,32 @@ export function ProfileView({
         >
           <div className="flex items-center justify-between gap-3 text-white">
             <p className="text-sm font-bold truncate">{targetProfile.displayName}</p>
-            <button
-              type="button"
-              onClick={() => setLightboxPhoto(null)}
-              aria-label="Close photo"
-              className="min-h-[42px] min-w-[42px] rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleDownloadMedia(
+                    lightboxPhoto.url,
+                    `jn-photo-${targetProfile.handle}`,
+                    'photo'
+                  );
+                }}
+                aria-label="Download photo"
+                className="min-h-[42px] px-3.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>Download</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightboxPhoto(null)}
+                aria-label="Close photo"
+                className="min-h-[42px] min-w-[42px] rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
           <div
             className="flex-1 flex items-center justify-center min-h-0 py-3"
@@ -1964,6 +2000,20 @@ export function ProfileView({
             await onRepostPost(sourcePost, quoteText);
           }}
         />
+      )}
+
+      {downloadToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-[70] px-4 py-2.5 rounded-full text-xs font-semibold shadow-lg border backdrop-blur-md max-w-[90vw] text-center ${
+            downloadToast.isError
+              ? 'bg-rose-950/92 text-rose-100 border-rose-500/40'
+              : 'bg-slate-900/92 text-white border-white/15'
+          }`}
+        >
+          {downloadToast.text}
+        </div>
       )}
     </div>
   );

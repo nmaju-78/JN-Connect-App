@@ -1,24 +1,40 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bookmark,
   Bot,
   Briefcase,
   Calculator,
   Check,
   Copy,
+  Download,
   ImagePlus,
   Languages,
   Lightbulb,
   Loader2,
+  Menu,
+  MessageSquare,
   PenLine,
+  Pin,
+  PinOff,
+  Plus,
   RefreshCw,
+  Search,
   Send,
+  Settings,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { compressImageToDataUrl } from '../lib/media';
-import type { JnAiMessage, PublicProfile } from '../types';
+import type {
+  JnAiLanguage,
+  JnAiMessage,
+  JnAiSettings,
+  JnAiStyle,
+  JnAiTopic,
+  PublicProfile,
+} from '../types';
 
 interface JnAiAssistantProps {
   currentUser: PublicProfile;
@@ -26,6 +42,31 @@ interface JnAiAssistantProps {
   open?: boolean;
   onClose?: () => void;
 }
+
+const DEFAULT_SETTINGS: JnAiSettings = {
+  autoSaveTopics: true,
+  rememberContext: true,
+  responseStyle: 'concise',
+  language: 'english',
+};
+
+const MAX_SAVED_TOPICS = 60;
+const MAX_MESSAGES_PER_TOPIC = 50;
+
+const STYLE_OPTIONS: Array<{ id: JnAiStyle; label: string; hint: string }> = [
+  { id: 'concise', label: 'Quick & Short', hint: 'Fastest replies, crisp bullets' },
+  { id: 'balanced', label: 'Balanced', hint: 'Clear answers with examples' },
+  { id: 'detailed', label: 'Detailed', hint: 'Step-by-step deep explanations' },
+];
+
+const LANGUAGE_OPTIONS: Array<{ id: JnAiLanguage; label: string }> = [
+  { id: 'english', label: 'English' },
+  { id: 'pidgin', label: 'Pidgin' },
+  { id: 'yoruba', label: 'Yoruba' },
+  { id: 'igbo', label: 'Igbo' },
+  { id: 'hausa', label: 'Hausa' },
+  { id: 'french', label: 'French' },
+];
 
 const QUICK_TASKS = [
   {
@@ -59,6 +100,56 @@ const QUICK_TASKS = [
     prompt: 'Improve the grammar and clarity (or translate) this message: ',
   },
 ];
+
+function makeTopicTitle(text: string): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Photo question';
+  return cleaned.length > 46 ? `${cleaned.slice(0, 45).trim()}…` : cleaned;
+}
+
+function formatShortTime(ts: number): string {
+  if (!ts) return '';
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return 'Just now';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function stripMessageForStorage(m: JnAiMessage): JnAiMessage {
+  return {
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    createdAtMs: m.createdAtMs,
+    hasImage: Boolean(m.imageDataUrl || m.hasImage),
+  };
+}
+
+function downloadTextFile(filename: string, content: string) {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function formatTopicAsText(topic: JnAiTopic): string {
+  const lines = [
+    `Topic: ${topic.title}`,
+    `Updated: ${new Date(topic.updatedAtMs || topic.createdAtMs || Date.now()).toLocaleString()}`,
+    '----------------------------------------',
+  ];
+  for (const m of topic.messages) {
+    lines.push(`${m.role === 'user' ? 'You' : 'JN AI'}: ${m.text}`);
+    lines.push('');
+  }
+  return lines.join('\n');
+}
 
 function formatAiText(text: string): React.ReactNode {
   const lines = text.split('\n');
@@ -171,23 +262,97 @@ function formatAiText(text: string): React.ReactNode {
   return elements;
 }
 
+function loadSettings(storageKey: string): JnAiSettings {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<JnAiSettings>;
+    const validStyles: JnAiStyle[] = ['concise', 'balanced', 'detailed'];
+    const validLangs: JnAiLanguage[] = ['english', 'pidgin', 'yoruba', 'igbo', 'hausa', 'french'];
+    return {
+      autoSaveTopics: typeof parsed.autoSaveTopics === 'boolean' ? parsed.autoSaveTopics : true,
+      rememberContext: typeof parsed.rememberContext === 'boolean' ? parsed.rememberContext : true,
+      responseStyle:
+        parsed.responseStyle && validStyles.includes(parsed.responseStyle)
+          ? parsed.responseStyle
+          : 'concise',
+      language:
+        parsed.language && validLangs.includes(parsed.language)
+          ? parsed.language
+          : 'english',
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function loadInitialTopics(topicsKey: string, legacyHistoryKey: string): JnAiTopic[] {
+  try {
+    const raw = localStorage.getItem(topicsKey);
+    if (raw) {
+      const parsed = JSON.parse(raw) as JnAiTopic[];
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((t) => t && typeof t.id === 'string' && Array.isArray(t.messages))
+          .slice(0, MAX_SAVED_TOPICS);
+      }
+    }
+    // Migrate existing flat single-thread chat into the first saved topic
+    const legacyRaw = localStorage.getItem(legacyHistoryKey);
+    if (legacyRaw) {
+      const legacyMsgs = JSON.parse(legacyRaw) as JnAiMessage[];
+      if (Array.isArray(legacyMsgs) && legacyMsgs.length > 0) {
+        const firstUser = legacyMsgs.find((m) => m.role === 'user');
+        const ts = legacyMsgs[legacyMsgs.length - 1]?.createdAtMs || Date.now();
+        return [
+          {
+            id: `topic_${ts.toString(36)}`,
+            title: makeTopicTitle(firstUser?.text || 'Previous chat'),
+            pinned: false,
+            messages: legacyMsgs.slice(-MAX_MESSAGES_PER_TOPIC).map(stripMessageForStorage),
+            createdAtMs: legacyMsgs[0]?.createdAtMs || ts,
+            updatedAtMs: ts,
+          },
+        ];
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return [];
+}
+
 export function JnAiAssistant({
   currentUser,
   mode = 'embedded',
   open = true,
   onClose,
 }: JnAiAssistantProps) {
-  const storageKey = `jn_ai_history_${currentUser.uid}`;
-  const [messages, setMessages] = useState<JnAiMessage[]>(() => {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as JnAiMessage[];
-      return Array.isArray(parsed) ? parsed.slice(-40) : [];
-    } catch {
-      return [];
-    }
+  const legacyHistoryKey = `jn_ai_history_${currentUser.uid}`;
+  const topicsKey = `jn_ai_topics_v1_${currentUser.uid}`;
+  const settingsKey = `jn_ai_settings_v1_${currentUser.uid}`;
+
+  const [settings, setSettings] = useState<JnAiSettings>(() => loadSettings(settingsKey));
+  const [topics, setTopics] = useState<JnAiTopic[]>(() =>
+    loadInitialTopics(topicsKey, legacyHistoryKey)
+  );
+  const [activeTopicId, setActiveTopicId] = useState<string | null>(() => {
+    const initial = loadInitialTopics(topicsKey, legacyHistoryKey);
+    return initial[0]?.id ?? null;
   });
+  const [messages, setMessages] = useState<JnAiMessage[]>(() => {
+    const initial = loadInitialTopics(topicsKey, legacyHistoryKey);
+    return initial[0]?.messages ?? [];
+  });
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuTab, setMenuTab] = useState<'topics' | 'settings'>('topics');
+  const [topicSearch, setTopicSearch] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
   const [draft, setDraft] = useState('');
   const [attachedImage, setAttachedImage] = useState<string | null>(null);
   const [attaching, setAttaching] = useState(false);
@@ -195,31 +360,193 @@ export function JnAiAssistant({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [lastRetryPayload, setLastRetryPayload] = useState<{ text: string; image: string | null } | null>(null);
+
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
   const cancelledByUserRef = useRef(false);
 
+  // Persist settings
   useEffect(() => {
     try {
-      const toStore = messages.slice(-40).map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        createdAtMs: m.createdAtMs,
-        hasImage: Boolean(m.imageDataUrl || m.hasImage),
-      }));
-      localStorage.setItem(storageKey, JSON.stringify(toStore));
+      localStorage.setItem(settingsKey, JSON.stringify(settings));
     } catch {
-      // Ignore storage quota errors
+      // Ignore quota errors
     }
-  }, [messages, storageKey]);
+  }, [settings, settingsKey]);
+
+  // Persist saved topics
+  useEffect(() => {
+    try {
+      const compact = topics.slice(0, MAX_SAVED_TOPICS).map((t) => ({
+        ...t,
+        messages: t.messages.slice(-MAX_MESSAGES_PER_TOPIC).map(stripMessageForStorage),
+      }));
+      localStorage.setItem(topicsKey, JSON.stringify(compact));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [topics, topicsKey]);
+
+  // Sync active topic messages into saved topics list when auto-save is enabled
+  useEffect(() => {
+    if (!settings.autoSaveTopics || !activeTopicId || messages.length === 0) return;
+    setTopics((prev) => {
+      const idx = prev.findIndex((t) => t.id === activeTopicId);
+      const now = Date.now();
+      const firstUser = messages.find((m) => m.role === 'user');
+      if (idx === -1) {
+        const created: JnAiTopic = {
+          id: activeTopicId,
+          title: makeTopicTitle(firstUser?.text || 'New topic'),
+          pinned: false,
+          messages: messages.slice(-MAX_MESSAGES_PER_TOPIC).map(stripMessageForStorage),
+          createdAtMs: messages[0]?.createdAtMs || now,
+          updatedAtMs: now,
+        };
+        return [created, ...prev].slice(0, MAX_SAVED_TOPICS);
+      }
+      const existing = prev[idx];
+      const next: JnAiTopic = {
+        ...existing,
+        messages: messages.slice(-MAX_MESSAGES_PER_TOPIC).map(stripMessageForStorage),
+        updatedAtMs: now,
+      };
+      const copy = [...prev];
+      copy[idx] = next;
+      return copy;
+    });
+  }, [messages, activeTopicId, settings.autoSaveTopics]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, thinking]);
 
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 2200);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  const sortedAndFilteredTopics = useMemo(() => {
+    const q = topicSearch.trim().toLowerCase();
+    return [...topics]
+      .filter((t) => {
+        if (!q) return true;
+        return (
+          t.title.toLowerCase().includes(q) ||
+          t.messages.some((m) => m.text.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
+      });
+  }, [topics, topicSearch]);
+
+  const activeTopic = useMemo(
+    () => topics.find((t) => t.id === activeTopicId) || null,
+    [topics, activeTopicId]
+  );
+
   if (mode === 'modal' && !open) return null;
+
+  const startNewTopic = () => {
+    activeAbortRef.current?.abort();
+    setActiveTopicId(null);
+    setMessages([]);
+    setDraft('');
+    setAttachedImage(null);
+    setErrorMsg(null);
+    setLastRetryPayload(null);
+    setMenuOpen(false);
+    setTimeout(() => inputRef.current?.focus(), 60);
+  };
+
+  const openSavedTopic = (topic: JnAiTopic) => {
+    activeAbortRef.current?.abort();
+    setActiveTopicId(topic.id);
+    setMessages(topic.messages);
+    setDraft('');
+    setAttachedImage(null);
+    setErrorMsg(null);
+    setLastRetryPayload(null);
+    setMenuOpen(false);
+  };
+
+  const togglePinTopic = (topicId: string) => {
+    setTopics((prev) =>
+      prev.map((t) => (t.id === topicId ? { ...t, pinned: !t.pinned } : t))
+    );
+  };
+
+  const deleteTopic = (topicId: string) => {
+    setTopics((prev) => prev.filter((t) => t.id !== topicId));
+    if (activeTopicId === topicId) {
+      setActiveTopicId(null);
+      setMessages([]);
+    }
+    setNotice('Topic deleted');
+  };
+
+  const commitRename = (topicId: string) => {
+    const trimmed = renameDraft.trim().slice(0, 60);
+    if (trimmed) {
+      setTopics((prev) => prev.map((t) => (t.id === topicId ? { ...t, title: trimmed } : t)));
+    }
+    setRenamingId(null);
+    setRenameDraft('');
+  };
+
+  const saveCurrentTopicNow = () => {
+    if (messages.length === 0) return;
+    const id = activeTopicId || `topic_${Date.now().toString(36)}`;
+    const firstUser = messages.find((m) => m.role === 'user');
+    const now = Date.now();
+    setActiveTopicId(id);
+    setTopics((prev) => {
+      const idx = prev.findIndex((t) => t.id === id);
+      const item: JnAiTopic = {
+        id,
+        title: idx >= 0 ? prev[idx].title : makeTopicTitle(firstUser?.text || 'Saved topic'),
+        pinned: idx >= 0 ? prev[idx].pinned : false,
+        messages: messages.slice(-MAX_MESSAGES_PER_TOPIC).map(stripMessageForStorage),
+        createdAtMs: idx >= 0 ? prev[idx].createdAtMs : messages[0]?.createdAtMs || now,
+        updatedAtMs: now,
+      };
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = item;
+        return copy;
+      }
+      return [item, ...prev].slice(0, MAX_SAVED_TOPICS);
+    });
+    setNotice('Topic saved');
+  };
+
+  const handleExportAllTopics = () => {
+    if (topics.length === 0) {
+      setNotice('No saved topics yet');
+      return;
+    }
+    const content = topics.map(formatTopicAsText).join('\n========================================\n\n');
+    downloadTextFile('jn-ai-saved-topics.txt', content);
+    setNotice('Exported saved topics');
+  };
+
+  const handleClearAllTopics = () => {
+    setTopics([]);
+    setActiveTopicId(null);
+    setMessages([]);
+    setConfirmClearAll(false);
+    setNotice('All saved topics cleared');
+    try {
+      localStorage.removeItem(topicsKey);
+      localStorage.removeItem(legacyHistoryKey);
+    } catch {
+      // ignore
+    }
+  };
 
   const handleAttachImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -246,10 +573,17 @@ export function JnAiAssistant({
       !appendUserMessage && messages.length > 0 && messages[messages.length - 1].role === 'user'
         ? messages.slice(0, -1)
         : messages;
-    const historyForApi = historyBase.slice(-6).map((m) => ({
-      role: m.role,
-      text: m.text.slice(0, 900),
-    }));
+    const historyForApi = settings.rememberContext
+      ? historyBase.slice(-6).map((m) => ({
+          role: m.role,
+          text: m.text.slice(0, 900),
+        }))
+      : [];
+
+    if (!activeTopicId && settings.autoSaveTopics) {
+      const newId = `topic_${Date.now().toString(36)}`;
+      setActiveTopicId(newId);
+    }
 
     if (appendUserMessage) {
       const userMsg: JnAiMessage = {
@@ -294,6 +628,8 @@ export function JnAiAssistant({
           history: historyForApi,
           imageDataUrl: imageRaw || undefined,
           userName: currentUser.displayName,
+          style: settings.responseStyle,
+          language: settings.language,
           stream: true,
         }),
       });
@@ -419,52 +755,78 @@ export function JnAiAssistant({
     }
   };
 
-  const handleClear = () => {
-    setMessages([]);
-    setErrorMsg(null);
-    setLastRetryPayload(null);
-    try {
-      localStorage.removeItem(storageKey);
-    } catch {
-      // ignore
-    }
-  };
-
   const content = (
     <div
-      className={`flex flex-col bg-white ${
+      className={`relative flex flex-col bg-white ${
         mode === 'modal'
           ? 'w-full sm:max-w-2xl h-[88dvh] sm:h-[78dvh] rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-slate-200'
           : 'rounded-3xl border border-slate-200/85 shadow-xs overflow-hidden h-[calc(100dvh-230px)] min-h-[500px]'
       }`}
     >
       {/* Header */}
-      <div className="px-4 py-3.5 bg-gradient-to-r from-slate-900 via-emerald-950 to-slate-900 text-white flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-md shrink-0">
-            <Sparkles className="w-5 h-5 text-white" />
+      <div className="px-3.5 py-3 bg-gradient-to-r from-slate-900 via-emerald-950 to-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => {
+              setMenuTab('topics');
+              setMenuOpen((prev) => !prev);
+            }}
+            aria-label="Open JN AI menu"
+            title="Topics & AI settings"
+            className="relative min-h-[36px] min-w-[36px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors shrink-0"
+          >
+            <Menu className="w-4 h-4" />
+            {topics.length > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-bold flex items-center justify-center tabular-nums">
+                {topics.length > 99 ? '99+' : topics.length}
+              </span>
+            )}
+          </button>
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-md shrink-0">
+            <Sparkles className="w-4.5 h-4.5 text-white" />
           </div>
           <div className="min-w-0">
-            <h2 className="font-display font-bold text-sm sm:text-base truncate">
-              JN AI Assistant
-            </h2>
+            <h2 className="font-display font-bold text-sm truncate">JN AI Assistant</h2>
             <p className="text-[11px] text-emerald-200/90 truncate">
-              Ask questions, solve problems, draft replies & analyze photos
+              {activeTopic ? activeTopic.title : settings.autoSaveTopics ? 'Auto-saving topics on device' : 'Unsaved chat mode'}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          {messages.length > 0 && (
+          {messages.length > 0 && !settings.autoSaveTopics && (
             <button
               type="button"
-              onClick={handleClear}
-              title="Clear chat"
-              aria-label="Clear chat"
+              onClick={saveCurrentTopicNow}
+              title="Save this topic"
+              aria-label="Save this topic"
               className="min-h-[36px] min-w-[36px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors"
             >
-              <Trash2 className="w-4 h-4" />
+              <Bookmark className="w-4 h-4" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={startNewTopic}
+            title="New topic"
+            aria-label="New topic"
+            className="min-h-[36px] px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center gap-1 text-xs font-semibold cursor-pointer transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            <span className="hidden sm:inline">New</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMenuTab('settings');
+              setMenuOpen(true);
+            }}
+            title="AI settings"
+            aria-label="AI settings"
+            className="min-h-[36px] min-w-[36px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
           {mode === 'modal' && onClose && (
             <button
               type="button"
@@ -478,10 +840,358 @@ export function JnAiAssistant({
         </div>
       </div>
 
+      {/* Subtle status toast */}
+      {notice && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-full bg-slate-900 text-white text-xs font-semibold shadow-lg">
+          {notice}
+        </div>
+      )}
+
+      {/* In-Chat Slide-Over Menu (Saved Topics & AI Settings) */}
+      {menuOpen && (
+        <div
+          className="absolute inset-0 top-[60px] z-20 bg-slate-950/35 backdrop-blur-[1px] flex"
+          onClick={() => setMenuOpen(false)}
+        >
+          <div
+            className="w-full max-w-xs h-full bg-white border-r border-slate-200 shadow-2xl flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Menu Tabs */}
+            <div className="p-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex-1 grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setMenuTab('topics')}
+                  className={`py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                    menuTab === 'topics'
+                      ? 'bg-white text-emerald-700 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>Topics ({topics.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMenuTab('settings')}
+                  className={`py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                    menuTab === 'settings'
+                      ? 'bg-white text-emerald-700 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Settings</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMenuOpen(false)}
+                aria-label="Close menu"
+                className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {menuTab === 'topics' ? (
+              <div className="flex-1 flex flex-col min-h-0">
+                <div className="p-2.5 space-y-2 border-b border-slate-100">
+                  <button
+                    type="button"
+                    onClick={startNewTopic}
+                    className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Start New Topic</span>
+                  </button>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={topicSearch}
+                      onChange={(e) => setTopicSearch(e.target.value)}
+                      placeholder="Search saved topics..."
+                      className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-100 text-xs text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/40 border border-transparent focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+                  {sortedAndFilteredTopics.length === 0 ? (
+                    <div className="py-10 px-4 text-center space-y-1.5">
+                      <MessageSquare className="w-7 h-7 text-slate-300 mx-auto" />
+                      <p className="text-xs font-semibold text-slate-600">
+                        {topics.length === 0 ? 'No saved topics yet' : 'No matching topics'}
+                      </p>
+                      <p className="text-[11px] text-slate-400">
+                        Every topic you chat about is saved here automatically.
+                      </p>
+                    </div>
+                  ) : (
+                    sortedAndFilteredTopics.map((topic) => {
+                      const isActive = topic.id === activeTopicId;
+                      const lastMsg = topic.messages[topic.messages.length - 1];
+                      return (
+                        <div
+                          key={topic.id}
+                          className={`rounded-xl border p-2.5 transition-colors ${
+                            isActive
+                              ? 'bg-emerald-50/80 border-emerald-300'
+                              : 'bg-white border-slate-200/80 hover:border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          {renamingId === topic.id ? (
+                            <form
+                              className="flex items-center gap-1.5"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                commitRename(topic.id);
+                              }}
+                            >
+                              <input
+                                autoFocus
+                                type="text"
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-white border border-emerald-400 text-xs text-slate-900 focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                className="p-1.5 rounded-lg bg-emerald-600 text-white cursor-pointer"
+                                aria-label="Save title"
+                              >
+                                <Check className="w-3 h-3" />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openSavedTopic(topic)}
+                                className="w-full text-left cursor-pointer space-y-0.5"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  {topic.pinned && <Pin className="w-3 h-3 text-emerald-600 shrink-0" />}
+                                  <span className="text-xs font-bold text-slate-900 truncate flex-1">
+                                    {topic.title}
+                                  </span>
+                                </div>
+                                {lastMsg && (
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {lastMsg.role === 'user' ? 'You: ' : 'AI: '}
+                                    {lastMsg.text}
+                                  </p>
+                                )}
+                                <p className="text-[10px] text-slate-400 tabular-nums">
+                                  {topic.messages.length} msg{topic.messages.length === 1 ? '' : 's'} ·{' '}
+                                  {formatShortTime(topic.updatedAtMs)}
+                                </p>
+                              </button>
+                              <div className="mt-1.5 pt-1.5 border-t border-slate-100 flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => togglePinTopic(topic.id)}
+                                  title={topic.pinned ? 'Unpin' : 'Pin'}
+                                  aria-label={topic.pinned ? 'Unpin topic' : 'Pin topic'}
+                                  className="p-1 rounded-md text-slate-500 hover:bg-slate-200/70 hover:text-emerald-700 cursor-pointer"
+                                >
+                                  {topic.pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRenamingId(topic.id);
+                                    setRenameDraft(topic.title);
+                                  }}
+                                  title="Rename topic"
+                                  aria-label="Rename topic"
+                                  className="p-1 rounded-md text-slate-500 hover:bg-slate-200/70 hover:text-emerald-700 cursor-pointer"
+                                >
+                                  <PenLine className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    downloadTextFile(
+                                      `jn-ai-${topic.id}.txt`,
+                                      formatTopicAsText(topic)
+                                    );
+                                    setNotice('Topic exported');
+                                  }}
+                                  title="Export topic"
+                                  aria-label="Export topic"
+                                  className="p-1 rounded-md text-slate-500 hover:bg-slate-200/70 hover:text-emerald-700 cursor-pointer"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteTopic(topic.id)}
+                                  title="Delete topic"
+                                  aria-label="Delete topic"
+                                  className="p-1 rounded-md text-slate-500 hover:bg-rose-100 hover:text-rose-700 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto p-3 space-y-4">
+                {/* Auto-save Toggle */}
+                <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-900">Auto-save topics</p>
+                    <p className="text-[11px] text-slate-500">
+                      Save every conversation topic on this device
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoSaveTopics}
+                    onChange={(e) =>
+                      setSettings((s) => ({ ...s, autoSaveTopics: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                  />
+                </label>
+
+                {/* Remember Context Toggle */}
+                <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-900">Remember chat context</p>
+                    <p className="text-[11px] text-slate-500">
+                      Keep recent turns in mind (off = fastest replies)
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.rememberContext}
+                    onChange={(e) =>
+                      setSettings((s) => ({ ...s, rememberContext: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                  />
+                </label>
+
+                {/* Response Style */}
+                <div className="space-y-1.5">
+                  <p className="text-xs font-bold text-slate-900 px-0.5">Reply style</p>
+                  <div className="space-y-1.5">
+                    {STYLE_OPTIONS.map((opt) => {
+                      const selected = settings.responseStyle === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            setSettings((s) => ({ ...s, responseStyle: opt.id }))
+                          }
+                          className={`w-full text-left px-3 py-2 rounded-xl border cursor-pointer transition-colors ${
+                            selected
+                              ? 'bg-emerald-50 border-emerald-500 text-emerald-950'
+                              : 'bg-white border-slate-200 hover:border-slate-300 text-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-bold">{opt.label}</span>
+                            {selected && <Check className="w-3.5 h-3.5 text-emerald-600" />}
+                          </div>
+                          <p className="text-[11px] text-slate-500">{opt.hint}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Language */}
+                <div className="space-y-1.5">
+                  <p className="text-xs font-bold text-slate-900 px-0.5">Reply language</p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {LANGUAGE_OPTIONS.map((lang) => {
+                      const selected = settings.language === lang.id;
+                      return (
+                        <button
+                          key={lang.id}
+                          type="button"
+                          onClick={() =>
+                            setSettings((s) => ({ ...s, language: lang.id }))
+                          }
+                          className={`px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
+                            selected
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {lang.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Export / Clear */}
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <button
+                    type="button"
+                    onClick={handleExportAllTopics}
+                    className="w-full py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export All Topics (.txt)</span>
+                  </button>
+                  {!confirmClearAll ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAll(true)}
+                      disabled={topics.length === 0 && messages.length === 0}
+                      className="w-full py-2.5 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Clear All Saved Topics</span>
+                    </button>
+                  ) : (
+                    <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 space-y-2">
+                      <p className="text-[11px] font-semibold text-rose-800">
+                        Delete all {topics.length} saved topic{topics.length === 1 ? '' : 's'} from this device?
+                      </p>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearAll(false)}
+                          className="py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClearAllTopics}
+                          className="py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Delete All
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Messages Area */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/70">
         {messages.length === 0 ? (
-          <div className="py-6 space-y-5 max-w-lg mx-auto">
+          <div className="py-5 space-y-4 max-w-lg mx-auto">
             <div className="text-center space-y-1.5">
               <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
                 <Bot className="w-6 h-6" />
@@ -490,7 +1200,7 @@ export function JnAiAssistant({
                 Hi {currentUser.displayName.split(' ')[0]}, how can I help?
               </h3>
               <p className="text-xs text-slate-500">
-                Chat naturally, upload a photo of a task, or pick a quick shortcut below.
+                Tap the menu icon to view saved topics or customize JN AI settings.
               </p>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

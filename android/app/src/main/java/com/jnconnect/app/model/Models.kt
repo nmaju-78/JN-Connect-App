@@ -1065,4 +1065,18 @@ data class JnAiMessage(
     val createdAtMs: Long = 0L
 )
 
+data class JnAiSettings(
+    val autoSaveTopics: Boolean = true,
+    val rememberContext: Boolean = true,
+    val responseStyle: String = "concise",
+    val language: String = "english"
+)
 
+data class JnAiTopic(
+    val id: String = "",
+    val title: String = "New topic",
+    val pinned: Boolean = false,
+    val messages: List<JnAiMessage> = emptyList(),
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)

@@ -8,35 +8,21 @@ This folder contains the native Android app for **JN CONNECT**, sharing the **ex
    - Package name: `com.jnconnect.app` (and `com.jnconnect.app.debug` for debug APK testing).
    - Add your debug SHA-1 and Play App Signing SHA-1 / SHA-256 certificates (required for native Google Sign-In).
    - Download `google-services.json` and place it at `android/app/google-services.json`.
-3. **Create your Play Store Upload Keystore** once and keep a secure backup. Do not commit or share the keystore or its passwords:
+3. **Create your Play Store Upload Keystore** (for signed release AAB/APK):
    ```bash
-   keytool -genkeypair -v -keystore android/release-upload-key.jks \
+   keytool -genkey -v -keystore android/release-upload-key.jks \
      -keyalg RSA -keysize 2048 -validity 10000 -alias jnconnect-upload
    ```
-   Enter and securely save the keystore and key passwords when prompted. The keystore path is ignored by Git.
+   Copy `android/keystore.properties.example` to `android/keystore.properties` and enter your keystore passwords.
 
-## 2. Configure GitHub Actions Release Signing
-The Android build workflow reads these four **repository Actions secrets**. Add them under **Settings → Secrets and variables → Actions → New repository secret**:
-
-| Secret name | Value |
-| --- | --- |
-| `KEYSTORE_BASE64` | Base64-encoded contents of `android/release-upload-key.jks` |
-| `KEYSTORE_PASSWORD` | Keystore password entered when creating the key |
-| `KEY_ALIAS` | `jnconnect-upload` |
-| `KEY_PASSWORD` | Key password entered when creating the key |
-
-Encode the keystore locally and paste the output directly into the `KEYSTORE_BASE64` secret. On Linux use `base64 -w 0 android/release-upload-key.jks`; on macOS use `base64 < android/release-upload-key.jks | tr -d '\n'`. Do not paste the output into chat, commit it, or store it in a repository file.
-
-If the app needs Firebase's `google-services.json` during the build, optionally add `GOOGLE_SERVICES_JSON_BASE64` with that file's Base64-encoded contents. Once the four signing secrets are saved, manually run **Actions → Build JN CONNECT Android APK & AAB → Run workflow**. Check the workflow summary: it reports whether the AAB is signed. If no signing secrets are present the workflow still produces an unsigned AAB; if only some are present, it fails rather than silently producing a bundle.
-
-## 3. Testing on Tecno Pop 10 (With PC or Phone-Only Cloud Build)
+## 2. Testing on Tecno Pop 10 (With PC or Phone-Only Cloud Build)
 - **Option A — Android Studio (PC / Mac)**:
   Open `android/` in Android Studio, connect your Tecno Pop 10 via USB (**Developer options → USB debugging**), and click **Run ▶**, or run `./gradlew assembleDebug` to produce `android/app/build/outputs/apk/debug/app-debug.apk`.
 - **Option B — Phone-Only (GitHub Actions Cloud Build)**:
-  If you do not have a computer, upload the unzipped project to a **private** GitHub repository from your Tecno Pop 10 browser. The included workflow `.github/workflows/android-build.yml` runs the Android tests and builds the APK and AAB in the cloud. Download `jn-connect-debug-apk` and `jn-connect-release-aab` from the run's **Artifacts** section. A signed Play Store AAB requires the four signing secrets above.
+  If you do not have a computer, upload the unzipped project to a **private** GitHub repository from your Tecno Pop 10 browser. The included workflow `.github/workflows/android-build.yml` runs `./gradlew testDebugUnitTest assembleDebug bundleRelease` in the cloud and gives you downloadable `jn-connect-debug-apk` and `jn-connect-release-aab` artifacts directly in your phone's browser.
 - The app compiles against API 37 (targets API 36) with `minSdk = 24`, uses Android's System Photo Picker, streams large videos in 4 MB chunks, and enforces single-active-video Media3 ExoPlayer playback tuned for 3–4 GB RAM phones.
 
-## 4. Generate Signed Android App Bundle (`.aab`) for Google Play Console
+## 3. Generate Signed Android App Bundle (`.aab`) for Google Play Console
 In Android Studio: **Build → Generate Signed App Bundle / APK → Android App Bundle**, or from terminal inside `android/`:
 ```bash
 ./gradlew bundleRelease

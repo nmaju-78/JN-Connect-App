@@ -27,7 +27,7 @@ jobs:
           if [ -f "android/settings.gradle.kts" ]; then
             echo "ANDROID_DIR=$(pwd)/android" >> "$GITHUB_ENV"
           else
-            FOUND_DIR=$(find . -maxdepth 3 -name "settings.gradle.kts" -printf '%h\\n' | head -n 1)
+            FOUND_DIR=$(find . -maxdepth 3 -name "settings.gradle.kts" -printf '%h\n' | head -n 1)
             if [ -z "$FOUND_DIR" ]; then
               echo "ERROR: Could not find android/settings.gradle.kts."
               exit 1
@@ -72,7 +72,7 @@ jobs:
           fi
           keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android | grep -E "SHA1:|SHA256:" > sha-fingerprints.txt || true
 
-      - name: Configure optional release keystore and google-services.json
+      - name: Configure release signing and optional google-services.json
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -82,12 +82,27 @@ jobs:
         run: |
           cd "$ANDROID_DIR"
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
           fi
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > release-upload-key.jks
-            printf 'storeFile=release-upload-key.jks\\nstorePassword=%s\\nkeyAlias=%s\\nkeyPassword=%s\\n' \
+
+          signing_values_set=0
+          for value in "$KEYSTORE_BASE64" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD"; do
+            if [ -n "$value" ]; then
+              signing_values_set=$((signing_values_set + 1))
+            fi
+          done
+
+          if [ "$signing_values_set" -eq 4 ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > release-upload-key.jks
+            printf 'storeFile=release-upload-key.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
               "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+            echo "Release AAB will be signed with the configured upload key." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$signing_values_set" -eq 0 ]; then
+            echo "::warning::Release signing secrets are not configured; the AAB will be unsigned."
+            echo "Release AAB: unsigned (configure the four signing secrets for Play Store signing)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Release signing is partially configured. Set all four required secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD."
+            exit 1
           fi
 
       - name: Verify Gradle wrapper and permissions
@@ -97,7 +112,7 @@ jobs:
             echo "ERROR: Gradle wrapper files are missing from the Android project."
             exit 1
           fi
-          sed -i 's/\\r$//' gradlew
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
 
       - name: Run unit tests

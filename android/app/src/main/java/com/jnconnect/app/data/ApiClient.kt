@@ -1851,9 +1851,9 @@ class ApiClient(
         onDelta: (String) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val historyArr = JSONArray()
-        history.takeLast(8).forEach { turn ->
+        history.takeLast(6).forEach { turn ->
             val role = if (turn.role == "assistant") "assistant" else "user"
-            val text = turn.text.trim().take(1800)
+            val text = turn.text.trim().take(900)
             if (text.isNotBlank()) {
                 historyArr.put(
                     JSONObject().apply {
@@ -1880,9 +1880,9 @@ class ApiClient(
             .build()
 
         val aiClient = client.newBuilder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
             .build()
 
         val resp = try {

@@ -18,8 +18,8 @@ interface IncomingHistoryTurn {
 }
 
 const MAX_MESSAGE_LEN = 4000;
-const MAX_HISTORY_TURNS = 8;
-const MAX_HISTORY_ITEM_LEN = 1800;
+const MAX_HISTORY_TURNS = 6;
+const MAX_HISTORY_ITEM_LEN = 900;
 const MAX_IMAGE_BASE64_LEN = 4_500_000; // ~3.3 MB image
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif']);
 
@@ -29,19 +29,27 @@ const userRateHits = new Map<string, number[]>();
 
 const SYSTEM_INSTRUCTION = [
   'You are JN AI Assistant, the fast, friendly, practical assistant inside JN CONNECT.',
-  'Help users solve problems, chat naturally, explain schoolwork/math clearly, draft captions, replies, business messages, budgets, and checklists.',
+  'Give clear, direct, concise answers first—avoid long intros or fluff.',
+  'Help solve problems, explain schoolwork/math clearly, chat naturally, and draft captions, replies, business messages, budgets, and checklists.',
   'When relevant to Nigeria or Naira (₦), use accurate everyday context without inventing live rates or private user data.',
-  'Be clear, direct, and concise. Use brief bullets or numbered steps when helpful.',
+  'Use brief bullets or numbered steps only when helpful.',
   'If an image is attached, examine it carefully and answer directly.',
 ].join(' ');
 
-function chooseThinkingLevel(message: string, hasImage: boolean): 'minimal' | 'low' {
-  if (hasImage) return 'low';
-  if (message.length > 260) return 'low';
-  if (/\b(step by step|solve|calculate|equation|math|proof|debug|code|program|essay|budget|plan)\b/i.test(message)) {
-    return 'low';
+function chooseModelAndThinking(
+  message: string,
+  hasImage: boolean
+): { model: 'gemini-3.5-flash-lite' | 'gemini-helium'; thinkingLevel: 'minimal' | 'low' } {
+  if (hasImage) {
+    return { model: 'gemini-helium', thinkingLevel: 'minimal' };
   }
-  return 'minimal';
+  const needsDeeperReasoning =
+    message.length > 420 ||
+    /\b(proof|debug|algorithm|refactor|business plan|full essay|research|compare in detail)\b/i.test(message);
+  if (needsDeeperReasoning) {
+    return { model: 'gemini-helium', thinkingLevel: 'low' };
+  }
+  return { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' };
 }
 
 let cachedAiClient: GoogleGenAI | null = null;
@@ -234,7 +242,7 @@ export function registerAiRoutes(app: Express, deps: AiServerDeps) {
       }
       stepsInput.push({ type: 'user_input', content: latestContent });
 
-      const thinkingLevel = chooseThinkingLevel(message, Boolean(imagePart));
+      const { model, thinkingLevel } = chooseModelAndThinking(message, Boolean(imagePart));
       const wantsStream =
         body.stream === true || String(req.headers.accept || '').includes('text/event-stream');
 
@@ -244,6 +252,8 @@ export function registerAiRoutes(app: Express, deps: AiServerDeps) {
         res.setHeader('Connection', 'keep-alive');
         res.setHeader('X-Accel-Buffering', 'no');
         res.flushHeaders?.();
+        // Send an immediate SSE comment so proxies and mobile networks start streaming right away
+        res.write(': ok\n\n');
 
         let closed = false;
         res.on('close', () => {
@@ -254,7 +264,7 @@ export function registerAiRoutes(app: Express, deps: AiServerDeps) {
 
         try {
           const stream = await ai.interactions.create({
-            model: 'gemini-helium',
+            model,
             system_instruction: systemInstruction,
             input: stepsInput.length === 1 ? latestContent : (stepsInput as never),
             generation_config: { thinking_level: thinkingLevel },
@@ -302,7 +312,7 @@ export function registerAiRoutes(app: Express, deps: AiServerDeps) {
 
       try {
         const interaction = await ai.interactions.create({
-          model: 'gemini-helium',
+          model,
           system_instruction: systemInstruction,
           input: stepsInput.length === 1 ? latestContent : (stepsInput as never),
           generation_config: { thinking_level: thinkingLevel },

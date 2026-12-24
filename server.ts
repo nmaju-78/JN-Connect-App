@@ -785,6 +785,10 @@ function extractFirebaseAuthHeader(req: Request, bodyToken?: unknown): string | 
   return req.headers.authorization;
 }
 
+const authTokenCache = new Map<string, { user: AuthenticatedUser; expiresAt: number }>();
+const AUTH_CACHE_TTL_MS = 30_000;
+const AUTH_CACHE_MAX_SIZE = 500;
+
 async function verifyFirebaseAuth(authHeader: string | undefined): Promise<AuthenticatedUser | null> {
   if (!authHeader || !firebaseApiKey) {
     return null;
@@ -793,6 +797,12 @@ async function verifyFirebaseAuth(authHeader: string | undefined): Promise<Authe
   const idToken = /^Bearer\s+/i.test(trimmed) ? trimmed.replace(/^Bearer\s+/i, '').trim() : trimmed;
   if (!idToken || idToken.length > 4096) {
     return null;
+  }
+  const now = Date.now();
+  const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
+  const cached = authTokenCache.get(tokenKey);
+  if (cached && cached.expiresAt > now) {
+    return { ...cached.user, idToken };
   }
   try {
     const resp = await fetch(
@@ -821,7 +831,7 @@ async function verifyFirebaseAuth(authHeader: string | undefined): Promise<Authe
       user.providerUserInfo?.some((p) => p.providerId === 'password')
     );
     if (!hasVerifiedEmail && !hasVerifiedPhone && !hasPasswordProvider) return null;
-    return {
+    const verifiedUser: AuthenticatedUser = {
       uid: user.localId,
       email: user.email || '',
       emailVerified: hasVerifiedEmail,
@@ -829,6 +839,17 @@ async function verifyFirebaseAuth(authHeader: string | undefined): Promise<Authe
       phoneNumber: user.phoneNumber || '',
       idToken,
     };
+    if (authTokenCache.size >= AUTH_CACHE_MAX_SIZE) {
+      for (const [k, v] of authTokenCache.entries()) {
+        if (v.expiresAt <= now) authTokenCache.delete(k);
+      }
+      if (authTokenCache.size >= AUTH_CACHE_MAX_SIZE) {
+        const firstKey = authTokenCache.keys().next().value;
+        if (firstKey) authTokenCache.delete(firstKey);
+      }
+    }
+    authTokenCache.set(tokenKey, { user: verifiedUser, expiresAt: now + AUTH_CACHE_TTL_MS });
+    return verifiedUser;
   } catch {
     return null;
   }

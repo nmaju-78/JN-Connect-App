@@ -197,6 +197,8 @@ export function JnAiAssistant({
   const [lastRetryPayload, setLastRetryPayload] = useState<{ text: string; image: string | null } | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const cancelledByUserRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -244,9 +246,9 @@ export function JnAiAssistant({
       !appendUserMessage && messages.length > 0 && messages[messages.length - 1].role === 'user'
         ? messages.slice(0, -1)
         : messages;
-    const historyForApi = historyBase.slice(-8).map((m) => ({
+    const historyForApi = historyBase.slice(-6).map((m) => ({
       role: m.role,
-      text: m.text.slice(0, 1800),
+      text: m.text.slice(0, 900),
     }));
 
     if (appendUserMessage) {
@@ -268,8 +270,10 @@ export function JnAiAssistant({
 
     const streamMsgId = `ai_a_${Date.now().toString(36)}`;
     let insertedStreamBubble = false;
+    cancelledByUserRef.current = false;
     const abortController = new AbortController();
-    const timeoutId = setTimeout(() => abortController.abort(), 45_000);
+    activeAbortRef.current = abortController;
+    const timeoutId = setTimeout(() => abortController.abort(), 30_000);
 
     try {
       const token = await auth.currentUser?.getIdToken();
@@ -376,12 +380,19 @@ export function JnAiAssistant({
         setMessages((prev) => prev.filter((m) => m.id !== streamMsgId || m.text.trim().length > 0));
       }
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setErrorMsg('JN AI Assistant timed out waiting for a reply. Please tap Retry.');
+        if (cancelledByUserRef.current) {
+          setErrorMsg('Stopped waiting for a reply.');
+        } else {
+          setErrorMsg('JN AI Assistant timed out waiting for a reply. Please tap Retry.');
+        }
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Something went wrong talking to JN AI Assistant.');
       }
     } finally {
       clearTimeout(timeoutId);
+      if (activeAbortRef.current === abortController) {
+        activeAbortRef.current = null;
+      }
       setThinking(false);
     }
   };
@@ -570,9 +581,19 @@ export function JnAiAssistant({
             <div className="w-7 h-7 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
               <Sparkles className="w-3.5 h-3.5 animate-pulse" />
             </div>
-            <div className="px-4 py-3 rounded-2xl bg-white border border-slate-200 shadow-2xs flex items-center gap-2 text-xs font-semibold text-slate-600">
+            <div className="px-3.5 py-2.5 rounded-2xl bg-white border border-slate-200 shadow-2xs flex items-center gap-2.5 text-xs font-semibold text-slate-600">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-              <span>JN AI is thinking...</span>
+              <span>JN AI is replying...</span>
+              <button
+                type="button"
+                onClick={() => {
+                  cancelledByUserRef.current = true;
+                  activeAbortRef.current?.abort();
+                }}
+                className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+              >
+                Stop
+              </button>
             </div>
           </div>
         )}

@@ -86,6 +86,7 @@ import com.jnconnect.app.model.PublicProfile
 import com.jnconnect.app.ui.components.JnCard
 import com.jnconnect.app.ui.components.JnPrimaryButton
 import com.jnconnect.app.ui.components.MusicAudioPlayerBanner
+import com.jnconnect.app.ui.components.AnimatedReactionEmoji
 import com.jnconnect.app.ui.components.ReactionBadgesRow
 import com.jnconnect.app.ui.components.ReactionPickerBar
 import com.jnconnect.app.ui.components.UserAvatar
@@ -861,7 +862,7 @@ private fun PageDetailContent(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { showReactions = !showReactions }) {
                             if (!myReaction.isNullOrBlank()) {
-                                Text(myReaction, fontSize = 16.sp)
+                                AnimatedReactionEmoji(emoji = myReaction, fontSize = 16.sp)
                             } else {
                                 Icon(
                                     imageVector = Icons.Default.FavoriteBorder,

@@ -43,7 +43,7 @@ export function SponsoredAdCard({
 
   if (hidden) {
     return (
-      <div className="bg-white rounded-2xl border border-slate-200/85 px-4 py-3 flex items-center justify-between gap-3 text-xs text-slate-600">
+      <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 px-4 py-3 flex items-center justify-between gap-3 text-xs text-slate-600">
         <span>Ad hidden. Want an ad-free feed forever?</span>
         <button
           type="button"
@@ -59,7 +59,7 @@ export function SponsoredAdCard({
   return (
     <article
       ref={cardRef}
-      className="bg-white rounded-2xl border border-slate-200/90 overflow-hidden shadow-2xs"
+      className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/90 overflow-hidden shadow-2xs"
     >
       <div className="px-4 py-3.5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
@@ -213,7 +213,7 @@ export function AdSenseBannerSlot({
   if (!/^ca-pub-\d{10,20}$/.test(clientId) || !/^\d{6,16}$/.test(slotId)) return null;
 
   return (
-    <div className="bg-white rounded-2xl border border-slate-200/85 p-3 shadow-2xs overflow-hidden">
+    <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 p-3 shadow-2xs overflow-hidden">
       <p className="text-[11px] font-medium text-slate-400 mb-2">Advertisement</p>
       <ins
         className="adsbygoogle block w-full min-h-[90px]"

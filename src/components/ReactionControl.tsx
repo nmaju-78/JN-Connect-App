@@ -5,8 +5,29 @@ import type { PostReaction } from '../types';
 
 interface BurstParticle {
   id: number;
-  emoji: string;
+  emoji: PostReaction;
   dx: number;
+}
+
+function getReactionAnimClass(emoji: string): string {
+  switch (emoji) {
+    case '❤️':
+      return 'animate-jn-react-love';
+    case '😂':
+      return 'animate-jn-react-haha';
+    case '😡':
+      return 'animate-jn-react-angry';
+    case '👍':
+      return 'animate-jn-react-like';
+    case '😮':
+      return 'animate-jn-react-wow';
+    case '😢':
+      return 'animate-jn-react-sad';
+    case '🔥':
+      return 'animate-jn-react-fire';
+    default:
+      return '';
+  }
 }
 
 interface ReactionSummaryProps {
@@ -52,7 +73,7 @@ export function ReactionSummary({
                   : 'bg-slate-100 ring-1 ring-white'
               }`}
             >
-              {emoji}
+              <span className={getReactionAnimClass(emoji)}>{emoji}</span>
             </span>
           ))}
         </span>
@@ -190,7 +211,7 @@ export function ReactionControl({
           style={{ ['--jn-dx' as string]: `${p.dx}px` }}
           className="absolute left-0 -top-2 text-lg leading-none animate-jn-reaction-float select-none"
         >
-          {p.emoji}
+          <span className={getReactionAnimClass(p.emoji)}>{p.emoji}</span>
         </span>
       ))}
     </div>
@@ -201,7 +222,7 @@ export function ReactionControl({
       <div ref={containerRef} className="relative flex flex-col items-center">
         {renderBurstOverlay()}
         {trayOpen && (
-          <div className="absolute right-14 bottom-1 z-30 flex items-center gap-1 px-2 py-1.5 rounded-full bg-zinc-900/95 border border-white/15 shadow-2xl backdrop-blur-md animate-jn-tray-in">
+          <div className="absolute right-14 bottom-1 z-30 flex items-center gap-0.5 sm:gap-1 px-2 py-1.5 rounded-full bg-zinc-900/95 border border-white/15 shadow-2xl backdrop-blur-md animate-jn-tray-in">
             {POST_REACTIONS.map((emoji) => {
               const selected = userReaction === emoji;
               return (
@@ -211,11 +232,11 @@ export function ReactionControl({
                   onClick={() => handlePick(emoji)}
                   title={POST_REACTION_LABELS[emoji]}
                   aria-label={`React with ${POST_REACTION_LABELS[emoji]}`}
-                  className={`w-9 h-9 rounded-full text-lg flex items-center justify-center transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
+                  className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full text-lg flex items-center justify-center transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
                     selected ? 'bg-white/20 ring-2 ring-emerald-400' : 'hover:bg-white/10'
                   }`}
                 >
-                  {emoji}
+                  <span className={getReactionAnimClass(emoji)}>{emoji}</span>
                 </button>
               );
             })}
@@ -242,7 +263,7 @@ export function ReactionControl({
           >
             {userReaction ? (
               <span key={`emoji-${popKey}-${userReaction}`} className="text-xl leading-none animate-jn-reaction-pop">
-                {userReaction}
+                <span className={getReactionAnimClass(userReaction)}>{userReaction}</span>
               </span>
             ) : (
               <Heart className="w-5 h-5" />
@@ -274,7 +295,7 @@ export function ReactionControl({
         <div
           onMouseEnter={openTray}
           onMouseLeave={scheduleClose}
-          className="absolute bottom-full left-0 mb-1.5 z-30 flex items-center gap-1 px-2 py-1.5 rounded-full bg-white border border-slate-200 shadow-xl animate-jn-tray-in"
+          className="absolute bottom-full left-0 mb-1.5 z-30 flex items-center gap-0.5 sm:gap-1 px-2 py-1.5 rounded-full bg-white border border-slate-200 shadow-xl animate-jn-tray-in"
         >
           {POST_REACTIONS.map((emoji) => {
             const selected = userReaction === emoji;
@@ -285,11 +306,11 @@ export function ReactionControl({
                 onClick={() => handlePick(emoji)}
                 title={POST_REACTION_LABELS[emoji]}
                 aria-label={`React with ${POST_REACTION_LABELS[emoji]}`}
-                className={`w-9 h-9 rounded-full text-lg flex items-center justify-center transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
+                className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full text-lg flex items-center justify-center transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
                   selected ? 'bg-emerald-50 ring-2 ring-emerald-500' : 'hover:bg-slate-100'
                 }`}
               >
-                {emoji}
+                <span className={getReactionAnimClass(emoji)}>{emoji}</span>
               </button>
             );
           })}
@@ -315,7 +336,7 @@ export function ReactionControl({
         >
           {userReaction ? (
             <span key={`emoji-${popKey}-${userReaction}`} className="text-base leading-none animate-jn-reaction-pop">
-              {userReaction}
+              <span className={getReactionAnimClass(userReaction)}>{userReaction}</span>
             </span>
           ) : (
             <Heart key={`heart-${popKey}`} className="w-4 h-4 transition-transform active:scale-90" />

@@ -47,8 +47,8 @@ object Validation {
 
     val STORY_GRADIENTS = listOf("emerald", "slate", "sunset", "indigo", "rose")
     val STORY_REACTIONS = listOf("❤️", "🔥", "👏", "😂", "😮")
-    val POST_REACTIONS = listOf("❤️", "👍", "😂", "😮", "😢", "🔥")
-    val CHAT_REACTIONS = listOf("❤️", "👍", "😂", "😮", "😢", "🙏", "🔥")
+    val POST_REACTIONS = listOf("❤️", "👍", "😂", "😮", "😢", "😡", "🔥")
+    val CHAT_REACTIONS = listOf("❤️", "👍", "😂", "😮", "😢", "😡", "🙏", "🔥")
     val CHAT_QUICK_EMOJIS = listOf(
         "😀", "😂", "🥹", "😍", "🥳", "😎",
         "🔥", "❤️", "💚", "👏", "🙏", "🎉",

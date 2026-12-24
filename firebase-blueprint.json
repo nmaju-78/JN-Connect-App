@@ -268,7 +268,7 @@
       "properties": {
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "reaction": { "type": "string", "enum": ["❤️", "👍", "😂", "😮", "😢", "🔥"] },
+        "reaction": { "type": "string", "enum": ["❤️", "👍", "😂", "😮", "😢", "😡", "🔥"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "postId", "createdAt"]

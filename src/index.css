@@ -120,6 +120,101 @@
   animation: jn-gift-sheet-up 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* Expressive living reaction animations */
+@keyframes jn-react-love {
+  0%, 100% { transform: scale(1); }
+  14% { transform: scale(1.26); }
+  28% { transform: scale(1.02); }
+  42% { transform: scale(1.2); }
+  62% { transform: scale(1); }
+}
+
+@keyframes jn-react-haha {
+  0%, 100% { transform: translateY(0) rotate(0deg) scale(1); }
+  15% { transform: translateY(-2.5px) rotate(-14deg) scale(1.1); }
+  30% { transform: translateY(0.5px) rotate(14deg) scale(1.1); }
+  45% { transform: translateY(-2px) rotate(-10deg) scale(1.08); }
+  60% { transform: translateY(0.5px) rotate(10deg) scale(1.06); }
+  75% { transform: translateY(-1px) rotate(-4deg) scale(1.02); }
+}
+
+@keyframes jn-react-angry {
+  0%, 100% { transform: translate(0, 0) rotate(0deg) scale(1); }
+  12% { transform: translate(-1.8px, 1px) rotate(-7deg) scale(1.08); }
+  24% { transform: translate(1.8px, 1.5px) rotate(7deg) scale(1.1); }
+  36% { transform: translate(-1.8px, 1.5px) rotate(-6deg) scale(1.1); }
+  48% { transform: translate(1.8px, 1px) rotate(6deg) scale(1.08); }
+  60% { transform: translate(0, 1.8px) rotate(0deg) scale(1.04); }
+  78% { transform: translate(0, 0) rotate(0deg) scale(1); }
+}
+
+@keyframes jn-react-like {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  30% { transform: translateY(-2.5px) rotate(-12deg) scale(1.08); }
+  60% { transform: translateY(0) rotate(6deg) scale(1.03); }
+}
+
+@keyframes jn-react-wow {
+  0%, 100% { transform: scale(1) translateY(0); }
+  25% { transform: scale(1.18, 1.24) translateY(-2px); }
+  55% { transform: scale(0.98, 0.96) translateY(0.5px); }
+}
+
+@keyframes jn-react-sad {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  35% { transform: translateY(1.8px) rotate(-7deg); }
+  70% { transform: translateY(1.8px) rotate(7deg); }
+}
+
+@keyframes jn-react-fire {
+  0%, 100% { transform: scale(1, 1) rotate(-3deg); }
+  25% { transform: scale(1.06, 1.16) rotate(4deg); }
+  50% { transform: scale(0.96, 1.08) rotate(-5deg); }
+  75% { transform: scale(1.08, 1.14) rotate(3deg); }
+}
+
+.animate-jn-react-love {
+  display: inline-block;
+  transform-origin: center center;
+  animation: jn-react-love 1.05s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-jn-react-haha {
+  display: inline-block;
+  transform-origin: center center;
+  animation: jn-react-haha 1.15s ease-in-out infinite;
+}
+
+.animate-jn-react-angry {
+  display: inline-block;
+  transform-origin: center center;
+  animation: jn-react-angry 1.05s ease-in-out infinite;
+}
+
+.animate-jn-react-like {
+  display: inline-block;
+  transform-origin: left bottom;
+  animation: jn-react-like 1.35s ease-in-out infinite;
+}
+
+.animate-jn-react-wow {
+  display: inline-block;
+  transform-origin: center center;
+  animation: jn-react-wow 1.4s ease-in-out infinite;
+}
+
+.animate-jn-react-sad {
+  display: inline-block;
+  transform-origin: center center;
+  animation: jn-react-sad 1.9s ease-in-out infinite;
+}
+
+.animate-jn-react-fire {
+  display: inline-block;
+  transform-origin: center bottom;
+  animation: jn-react-fire 0.95s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-jn-gift-banner,
   .animate-jn-gift-rise,
@@ -127,7 +222,14 @@
   .animate-jn-reaction-pop,
   .animate-jn-reaction-float,
   .animate-jn-reaction-ring,
-  .animate-jn-heart-burst {
+  .animate-jn-heart-burst,
+  .animate-jn-react-love,
+  .animate-jn-react-haha,
+  .animate-jn-react-angry,
+  .animate-jn-react-like,
+  .animate-jn-react-wow,
+  .animate-jn-react-sad,
+  .animate-jn-react-fire {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }

@@ -27,11 +27,14 @@ export function useViewportVideoController({
 
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
   const containerRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const containerCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+  const videoCallbacksRef = useRef<Map<string, (el: HTMLVideoElement | null) => void>>(new Map());
   const ratiosRef = useRef<Map<string, number>>(new Map());
   const activeIdRef = useRef<string | null>(null);
   const mutedRef = useRef<boolean>(initialMuted);
   const manuallyPausedRef = useRef<Set<string>>(new Set());
   const programmaticWindowRef = useRef<Map<string, number>>(new Map());
+  const playLocksRef = useRef<Set<string>>(new Set());
   const observerRef = useRef<IntersectionObserver | null>(null);
   const rafRef = useRef<number | null>(null);
 
@@ -56,11 +59,16 @@ export function useViewportVideoController({
   }, [rootRef]);
 
   const stopVideoElement = useCallback((id: string | null, video: HTMLVideoElement) => {
+    const needsMute = !video.muted;
+    const needsPause = !video.paused;
+    if (!needsMute && !needsPause) return;
     if (id) {
-      programmaticWindowRef.current.set(id, performance.now() + 260);
+      programmaticWindowRef.current.set(id, performance.now() + 350);
     }
-    video.muted = true;
-    if (!video.paused) {
+    if (needsMute) {
+      video.muted = true;
+    }
+    if (needsPause) {
       video.pause();
     }
   }, []);
@@ -75,8 +83,8 @@ export function useViewportVideoController({
       });
       if (typeof document !== 'undefined') {
         document.querySelectorAll('video').forEach((domVideo) => {
-          if (domVideo !== keepVideo) {
-            domVideo.muted = true;
+          if (domVideo !== keepVideo && domVideo.dataset.duetCompanion !== 'true') {
+            if (!domVideo.muted) domVideo.muted = true;
             if (!domVideo.paused) {
               domVideo.pause();
             }
@@ -90,12 +98,17 @@ export function useViewportVideoController({
   const playActiveVideo = useCallback(
     async (id: string, video: HTMLVideoElement) => {
       stopAllExcept(id);
-      programmaticWindowRef.current.set(id, performance.now() + 260);
-      video.muted = mutedRef.current;
+      if (video.muted !== mutedRef.current) {
+        programmaticWindowRef.current.set(id, performance.now() + 350);
+        video.muted = mutedRef.current;
+      }
 
-      if (!video.paused) {
+      if (!video.paused || playLocksRef.current.has(id)) {
         return;
       }
+
+      playLocksRef.current.add(id);
+      programmaticWindowRef.current.set(id, performance.now() + 350);
 
       try {
         await video.play();
@@ -103,7 +116,7 @@ export function useViewportVideoController({
         // Android/iOS browsers may block unmuted play across newly scrolled elements without a fresh tap.
         // Retry muted so the visible video plays cleanly without failing silently.
         if (!video.muted && err instanceof DOMException && err.name === 'NotAllowedError') {
-          programmaticWindowRef.current.set(id, performance.now() + 260);
+          programmaticWindowRef.current.set(id, performance.now() + 350);
           video.muted = true;
           mutedRef.current = true;
           setMutedState(true);
@@ -113,6 +126,8 @@ export function useViewportVideoController({
             // Leave ready for direct user tap
           }
         }
+      } finally {
+        playLocksRef.current.delete(id);
       }
     },
     [stopAllExcept]
@@ -189,7 +204,12 @@ export function useViewportVideoController({
     if (nextActiveId && !manuallyPausedRef.current.has(nextActiveId)) {
       const targetVideo = videoRefs.current.get(nextActiveId);
       if (targetVideo) {
-        void playActiveVideo(nextActiveId, targetVideo);
+        if (targetVideo.paused) {
+          void playActiveVideo(nextActiveId, targetVideo);
+        } else if (targetVideo.muted !== mutedRef.current) {
+          programmaticWindowRef.current.set(nextActiveId, performance.now() + 350);
+          targetVideo.muted = mutedRef.current;
+        }
       }
     }
   }, [
@@ -209,6 +229,15 @@ export function useViewportVideoController({
     });
   }, [evaluateVisibility]);
 
+  const stopVideoElementRef = useRef(stopVideoElement);
+  stopVideoElementRef.current = stopVideoElement;
+  const evaluateVisibilityRef = useRef(evaluateVisibility);
+  evaluateVisibilityRef.current = evaluateVisibility;
+  const scheduleEvaluateRef = useRef(scheduleEvaluate);
+  scheduleEvaluateRef.current = scheduleEvaluate;
+  const stopAllExceptRef = useRef(stopAllExcept);
+  stopAllExceptRef.current = stopAllExcept;
+
   useEffect(() => {
     const scrollTarget: HTMLElement | Window | null = rootRef
       ? rootRef.current
@@ -216,11 +245,15 @@ export function useViewportVideoController({
       ? window
       : null;
 
+    const handleScrollOrResize = () => {
+      scheduleEvaluateRef.current();
+    };
+
     let observer: IntersectionObserver | null = null;
     if (typeof IntersectionObserver !== 'undefined') {
       observer = new IntersectionObserver(
         () => {
-          evaluateVisibility();
+          evaluateVisibilityRef.current();
         },
         {
           root: rootRef ? rootRef.current : null,
@@ -232,72 +265,86 @@ export function useViewportVideoController({
       containerRefs.current.forEach((el) => observer?.observe(el));
     }
 
-    scrollTarget?.addEventListener('scroll', scheduleEvaluate, { passive: true });
-    window.addEventListener('resize', scheduleEvaluate, { passive: true });
+    scrollTarget?.addEventListener('scroll', handleScrollOrResize, { passive: true });
+    window.addEventListener('resize', handleScrollOrResize, { passive: true });
 
     const onVisibilityChange = () => {
       if (document.hidden) {
         activeIdRef.current = null;
         setActiveId(null);
-        stopAllExcept(null);
+        stopAllExceptRef.current(null);
       } else {
-        evaluateVisibility();
+        evaluateVisibilityRef.current();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     // Evaluate immediately on mount / list change
-    scheduleEvaluate();
+    scheduleEvaluateRef.current();
 
     return () => {
       observer?.disconnect();
       observerRef.current = null;
-      scrollTarget?.removeEventListener('scroll', scheduleEvaluate);
-      window.removeEventListener('resize', scheduleEvaluate);
+      scrollTarget?.removeEventListener('scroll', handleScrollOrResize);
+      window.removeEventListener('resize', handleScrollOrResize);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
       activeIdRef.current = null;
-      stopAllExcept(null);
+      stopAllExceptRef.current(null);
     };
-  }, [itemIdsKey, rootRef, evaluateVisibility, scheduleEvaluate, stopAllExcept]);
+  }, [itemIdsKey, rootRef]);
 
-  const registerContainer = useCallback(
-    (id: string) => (el: HTMLElement | null) => {
-      const prev = containerRefs.current.get(id);
-      if (prev && prev !== el) {
-        observerRef.current?.unobserve(prev);
-      }
-      if (el) {
-        containerRefs.current.set(id, el);
-        observerRef.current?.observe(el);
-      } else {
-        containerRefs.current.delete(id);
-        ratiosRef.current.delete(id);
-      }
-    },
-    []
-  );
+  const registerContainer = useCallback((id: string) => {
+    let cb = containerCallbacksRef.current.get(id);
+    if (!cb) {
+      cb = (el: HTMLElement | null) => {
+        const prev = containerRefs.current.get(id);
+        if (prev && prev !== el) {
+          observerRef.current?.unobserve(prev);
+        }
+        if (el) {
+          containerRefs.current.set(id, el);
+          if (prev !== el) {
+            observerRef.current?.observe(el);
+          }
+        } else {
+          containerRefs.current.delete(id);
+          ratiosRef.current.delete(id);
+        }
+      };
+      containerCallbacksRef.current.set(id, cb);
+    }
+    return cb;
+  }, []);
 
-  const registerVideo = useCallback(
-    (id: string) => (el: HTMLVideoElement | null) => {
-      if (el) {
-        videoRefs.current.set(id, el);
-        if (id !== activeIdRef.current) {
-          stopVideoElement(id, el);
+  const registerVideo = useCallback((id: string) => {
+    let cb = videoCallbacksRef.current.get(id);
+    if (!cb) {
+      cb = (el: HTMLVideoElement | null) => {
+        if (el) {
+          const prev = videoRefs.current.get(id);
+          if (prev === el) return;
+          videoRefs.current.set(id, el);
+          if (id !== activeIdRef.current) {
+            stopVideoElementRef.current(id, el);
+          } else if (!manuallyPausedRef.current.has(id)) {
+            scheduleEvaluateRef.current();
+          }
+        } else {
+          const prev = videoRefs.current.get(id);
+          if (prev) {
+            stopVideoElementRef.current(id, prev);
+          }
+          videoRefs.current.delete(id);
         }
-      } else {
-        const prev = videoRefs.current.get(id);
-        if (prev) {
-          stopVideoElement(id, prev);
-        }
-        videoRefs.current.delete(id);
-      }
-    },
-    [stopVideoElement]
-  );
+      };
+      videoCallbacksRef.current.set(id, cb);
+    }
+    return cb;
+  }, []);
 
   const setMuted = useCallback((nextMuted: boolean) => {
     mutedRef.current = nextMuted;
@@ -306,7 +353,7 @@ export function useViewportVideoController({
     if (currentId) {
       const video = videoRefs.current.get(currentId);
       if (video) {
-        programmaticWindowRef.current.set(currentId, performance.now() + 260);
+        programmaticWindowRef.current.set(currentId, performance.now() + 350);
         video.muted = nextMuted;
       }
     }
@@ -369,7 +416,7 @@ export function useViewportVideoController({
       const until = programmaticWindowRef.current.get(id) ?? 0;
       if (performance.now() > until) {
         // User tapped Play directly: preserve user's sound preference on this active video
-        programmaticWindowRef.current.set(id, performance.now() + 260);
+        programmaticWindowRef.current.set(id, performance.now() + 350);
         video.muted = mutedRef.current;
       }
     },
@@ -378,6 +425,10 @@ export function useViewportVideoController({
 
   const handleVideoPause = useCallback(
     (id: string) => {
+      const video = videoRefs.current.get(id);
+      if (video && (video.ended || video.seeking)) {
+        return;
+      }
       const until = programmaticWindowRef.current.get(id) ?? 0;
       if (performance.now() <= until) {
         return;

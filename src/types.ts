@@ -121,7 +121,7 @@ export interface SupportTicket {
 
 export type MediaType = 'text' | 'photo' | 'video';
 export type PostCategory = 'Moment' | 'Reel' | 'Update';
-export type PostReaction = '❤️' | '👍' | '😂' | '😮' | '😢' | '🔥';
+export type PostReaction = '❤️' | '👍' | '😂' | '😮' | '😢' | '😡' | '🔥';
 export type MusicSource = '' | 'file' | 'online' | 'library';
 
 export interface MusicCatalogTrack {

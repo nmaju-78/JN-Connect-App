@@ -515,7 +515,7 @@ fun JnConnectRoot(
                     onClearPendingCoinRef = { viewModel.clearPendingCoinRef() }
                 )
 
-                AppTab.REELS -> Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+                AppTab.REELS -> Box(modifier = Modifier.fillMaxSize()) {
                     ReelsScreen(
                         currentUser = profile,
                         posts = state.posts,

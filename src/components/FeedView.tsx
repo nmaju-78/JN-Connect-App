@@ -403,6 +403,7 @@ export function FeedView({
     registerContainer,
     registerVideo,
     toggleMute,
+    togglePlay,
     handleVideoPlay,
     handleVideoPause,
     handleVideoVolumeChange,
@@ -578,7 +579,7 @@ export function FeedView({
     return (
       <article
         key={item.id}
-        className="bg-white rounded-2xl border border-slate-200/85 overflow-hidden shadow-2xs"
+        className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 overflow-hidden shadow-2xs"
       >
         <div className="p-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -758,14 +759,14 @@ export function FeedView({
     feedElements.push(
       <article
         key={post.id}
-        className={`bg-white rounded-2xl border overflow-visible shadow-2xs transition-all ${
+        className={`bg-white rounded-none sm:rounded-2xl border-y sm:border overflow-visible shadow-2xs transition-all ${
           isHighlighted
             ? 'border-emerald-500 ring-2 ring-emerald-500/25'
             : 'border-slate-200/85'
         }`}
       >
         {isHighlighted && (
-          <div className="px-4 py-2 bg-emerald-50 border-b border-emerald-100 rounded-t-2xl flex items-center justify-between text-xs text-emerald-800">
+          <div className="px-4 py-2 bg-emerald-50 border-b border-emerald-100 rounded-none sm:rounded-t-2xl flex items-center justify-between text-xs text-emerald-800">
             <span className="font-semibold">Shared post</span>
             {onClearHighlight && (
               <button
@@ -1145,7 +1146,7 @@ export function FeedView({
         />
 
         {post.mediaType === 'photo' && post.mediaUrl && (
-          <div className="bg-slate-100 w-full max-h-[560px] overflow-hidden">
+          <div className="bg-slate-100 w-full max-h-[680px] sm:max-h-[720px] overflow-hidden">
             {hasMediaError ? (
               <div className="py-12 px-4 text-center space-y-2">
                 <p className="text-xs text-slate-500">Photo could not be displayed.</p>
@@ -1192,7 +1193,7 @@ export function FeedView({
                   onError={() =>
                     setMediaErrorIds((prev) => ({ ...prev, [post.id]: true }))
                   }
-                  className="w-full max-h-[560px] object-contain mx-auto"
+                  className="w-full max-h-[680px] sm:max-h-[720px] object-cover mx-auto block"
                 />
                 {heartBurstId === post.id && (
                   <span
@@ -1227,9 +1228,10 @@ export function FeedView({
                     src={post.mediaUrl}
                     videoRefCallback={registerVideo(post.id)}
                     muted={activeVideoId === post.id ? videoMuted : true}
-                    controls
+                    controls={false}
                     variant="feed"
                     isMine={isMine}
+                    onTogglePlay={() => togglePlay(post.id)}
                     onToggleMute={toggleMute}
                     onPlay={() => handleVideoPlay(post.id)}
                     onPause={() => handleVideoPause(post.id)}
@@ -1243,6 +1245,7 @@ export function FeedView({
                 <div className="relative aspect-[3/4] overflow-hidden bg-zinc-950">
                   <video
                     src={post.duetMediaUrl}
+                    data-duet-companion="true"
                     muted
                     playsInline
                     loop
@@ -1268,9 +1271,10 @@ export function FeedView({
                   src={post.mediaUrl}
                   videoRefCallback={registerVideo(post.id)}
                   muted={activeVideoId === post.id ? videoMuted : true}
-                  controls
+                  controls={false}
                   variant="feed"
                   isMine={isMine}
+                  onTogglePlay={() => togglePlay(post.id)}
                   onToggleMute={toggleMute}
                   onPlay={() => handleVideoPlay(post.id)}
                   onPause={() => handleVideoPause(post.id)}
@@ -1480,64 +1484,65 @@ export function FeedView({
   }
 
   return (
-    <div className="space-y-3.5 pb-24 lg:pb-10">
-      {/* Mobile Feed Search Bar */}
-      <div className="lg:hidden relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={mobileSearch}
-          onChange={(e) => setMobileSearch(e.target.value)}
-          placeholder="Search posts, reels, or friends..."
-          className="w-full h-10 pl-10 pr-9 rounded-2xl bg-white border border-slate-200/85 text-sm text-slate-900 focus:outline-none focus:border-emerald-600 shadow-2xs"
-        />
-        {(mobileSearch || searchQuery) && (
-          <button
-            type="button"
-            onClick={() => {
-              setMobileSearch('');
-              onClearSearch?.();
-            }}
-            aria-label="Clear search"
-            className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+    <div className="space-y-2 sm:space-y-3.5 pb-24 lg:pb-10">
+      {/* Mobile Feed Search & Quick Shortcuts Strip (Flush like Facebook) */}
+      <div className="lg:hidden bg-white border-b border-slate-200/85 px-3 py-2.5 space-y-2">
+        <div className="relative">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={mobileSearch}
+            onChange={(e) => setMobileSearch(e.target.value)}
+            placeholder="Search posts, reels, or friends..."
+            className="w-full h-10 pl-10 pr-9 rounded-full bg-[#F0F2F5] border border-transparent text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-600"
+          />
+          {(mobileSearch || searchQuery) && (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileSearch('');
+                onClearSearch?.();
+              }}
+              aria-label="Clear search"
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        {onOpenTab && (
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => onOpenTab('explore')}
+              className="min-h-[40px] px-2.5 rounded-xl bg-[#F0F2F5] hover:bg-slate-200/80 flex items-center justify-center gap-1.5 text-xs font-bold text-slate-800 cursor-pointer whitespace-nowrap"
+            >
+              <Compass className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>Explore</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenTab('market')}
+              className="min-h-[40px] px-2.5 rounded-xl bg-[#F0F2F5] hover:bg-slate-200/80 flex items-center justify-center gap-1.5 text-xs font-bold text-slate-800 cursor-pointer whitespace-nowrap"
+            >
+              <ShoppingBag className="w-4 h-4 text-slate-800 shrink-0" />
+              <span>Market</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenTab('rewards')}
+              className="min-h-[40px] px-2.5 rounded-xl bg-[#F0F2F5] hover:bg-slate-200/80 flex items-center justify-center gap-1.5 text-xs font-bold text-slate-800 cursor-pointer whitespace-nowrap"
+            >
+              <Award className="w-4 h-4 text-amber-500 shrink-0" />
+              <span>Rewards</span>
+            </button>
+          </div>
         )}
       </div>
 
-      {/* Mobile Quick Shortcuts: Explore, Market, Rewards */}
-      {onOpenTab && (
-        <div className="lg:hidden grid grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={() => onOpenTab('explore')}
-            className="min-h-[44px] px-2.5 rounded-2xl bg-white border border-slate-200/85 hover:border-emerald-300 flex items-center justify-center gap-1.5 text-xs font-bold text-slate-800 shadow-2xs cursor-pointer whitespace-nowrap"
-          >
-            <Compass className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Explore</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onOpenTab('market')}
-            className="min-h-[44px] px-2.5 rounded-2xl bg-white border border-slate-200/85 hover:border-emerald-300 flex items-center justify-center gap-1.5 text-xs font-bold text-slate-800 shadow-2xs cursor-pointer whitespace-nowrap"
-          >
-            <ShoppingBag className="w-4 h-4 text-slate-800 shrink-0" />
-            <span>Market</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onOpenTab('rewards')}
-            className="min-h-[44px] px-2.5 rounded-2xl bg-white border border-slate-200/85 hover:border-amber-300 flex items-center justify-center gap-1.5 text-xs font-bold text-slate-800 shadow-2xs cursor-pointer whitespace-nowrap"
-          >
-            <Award className="w-4 h-4 text-amber-500 shrink-0" />
-            <span>Rewards</span>
-          </button>
-        </div>
-      )}
-
       {/* Composer Card */}
-      <div className="bg-white rounded-2xl border border-slate-200/85 p-3.5 sm:p-4 shadow-2xs">
+      <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 p-3.5 sm:p-4 shadow-2xs">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -1593,7 +1598,7 @@ export function FeedView({
 
       {/* Live Now Strip (when broadcasts are active) */}
       {liveNowList.length > 0 && !effectiveQuery && (
-        <div className="bg-white rounded-2xl border border-slate-200/85 p-3.5 shadow-2xs">
+        <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 p-3.5 shadow-2xs">
           <div className="flex items-center justify-between mb-2.5">
             <h2 className="font-display text-sm font-bold text-slate-900 flex items-center gap-1.5">
               <Radio className="w-4 h-4 text-rose-600" />
@@ -1647,7 +1652,7 @@ export function FeedView({
       )}
 
       {/* Feed Filter Tabs */}
-      <div className="flex items-center gap-1 p-1 bg-white border border-slate-200/85 rounded-2xl overflow-x-auto no-scrollbar shadow-2xs">
+      <div className="flex items-center gap-1 px-2 py-1.5 sm:p-1 bg-white border-y sm:border border-slate-200/85 rounded-none sm:rounded-2xl overflow-x-auto no-scrollbar shadow-2xs">
         {(
           [
             { id: 'all', label: 'For You' },
@@ -1678,7 +1683,7 @@ export function FeedView({
 
       {/* Trending Hashtags Strip */}
       {trendingHashtags.length > 0 && !effectiveQuery && (
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar px-0.5 py-0.5">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar px-3 sm:px-0.5 py-0.5">
           <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 shrink-0 pl-1">
             <Hash className="w-3.5 h-3.5 text-emerald-700" />
             Trending
@@ -1713,7 +1718,7 @@ export function FeedView({
       )}
 
       {hiddenToast && (
-        <div className="bg-slate-900 text-white rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+        <div className="bg-slate-900 text-white rounded-xl sm:rounded-2xl mx-2 sm:mx-0 px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
           <span>
             Hidden post from <strong>{hiddenToast.authorName}</strong>.
           </span>
@@ -1739,7 +1744,7 @@ export function FeedView({
 
       {/* Mobile Add Friends Strip */}
       {discoverPeople.length > 0 && !effectiveQuery && (
-        <div className="lg:hidden bg-white rounded-2xl border border-slate-200/85 p-3.5 shadow-2xs">
+        <div className="lg:hidden bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 p-3.5 shadow-2xs">
           <div className="flex items-center justify-between mb-2.5">
             <h2 className="font-display text-sm font-bold text-slate-900">Add Friends</h2>
             {onOpenFriends ? (
@@ -1809,11 +1814,11 @@ export function FeedView({
 
       {/* Feed Stream */}
       {loading ? (
-        <div className="bg-white rounded-2xl border border-slate-200/85 p-8 text-center">
+        <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 p-8 text-center">
           <p className="text-sm text-slate-500">Loading your feed...</p>
         </div>
       ) : feedElements.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-slate-200/85 p-8 text-center">
+        <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 p-8 text-center">
           <p className="font-display text-base font-bold text-slate-900">
             {effectiveQuery ? 'No matching posts found' : 'Nothing here yet'}
           </p>
@@ -1856,7 +1861,7 @@ export function FeedView({
 
       {/* Clean Monetization Footer CTA inside Feed */}
       {(onOpenAdsStudio || (onOpenPro && !isPro)) && !effectiveQuery && (
-        <div className="bg-white rounded-2xl border border-slate-200/85 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="min-w-0">
             <h3 className="font-display text-sm font-bold text-slate-900">
               {isPro ? 'Promote your post or business' : 'Grow your reach or browse ad-free'}

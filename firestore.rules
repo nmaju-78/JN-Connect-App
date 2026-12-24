@@ -215,12 +215,13 @@ service cloud.firestore {
 
     function isValidReactionCountsMap(m) {
       return m is map
-        && m.keys().hasOnly(['❤️', '👍', '😂', '😮', '😢', '🔥'])
+        && m.keys().hasOnly(['❤️', '👍', '😂', '😮', '😢', '😡', '🔥'])
         && (!('❤️' in m) || (m['❤️'] is number && m['❤️'] >= 0))
         && (!('👍' in m) || (m['👍'] is number && m['👍'] >= 0))
         && (!('😂' in m) || (m['😂'] is number && m['😂'] >= 0))
         && (!('😮' in m) || (m['😮'] is number && m['😮'] >= 0))
         && (!('😢' in m) || (m['😢'] is number && m['😢'] >= 0))
+        && (!('😡' in m) || (m['😡'] is number && m['😡'] >= 0))
         && (!('🔥' in m) || (m['🔥'] is number && m['🔥'] >= 0));
     }
 
@@ -316,7 +317,7 @@ service cloud.firestore {
         && isValidId(data.uid)
         && data.postId == postId
         && isValidId(data.postId)
-        && (!('reaction' in data) || (data.reaction is string && data.reaction in ['❤️', '👍', '😂', '😮', '😢', '🔥']))
+        && (!('reaction' in data) || (data.reaction is string && data.reaction in ['❤️', '👍', '😂', '😮', '😢', '😡', '🔥']))
         && data.createdAt is timestamp;
     }
 

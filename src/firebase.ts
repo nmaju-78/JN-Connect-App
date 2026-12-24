@@ -102,15 +102,64 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+const CONNECTION_TEST_COOLDOWN_KEY = 'jn_firestore_conn_cooldown_until';
+const CONNECTION_TEST_COOLDOWN_MS = 15 * 60 * 1000;
+
 async function testConnection() {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return;
   }
   try {
+    const rawUntil =
+      typeof sessionStorage !== 'undefined'
+        ? sessionStorage.getItem(CONNECTION_TEST_COOLDOWN_KEY)
+        : null;
+    if (rawUntil && Number(rawUntil) > Date.now()) {
+      return;
+    }
+  } catch {
+    // Ignore storage access errors in restricted iframes
+  }
+
+  try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    if (isFirestoreQuotaError(error)) {
+      try {
+        sessionStorage.setItem(
+          CONNECTION_TEST_COOLDOWN_KEY,
+          String(Date.now() + CONNECTION_TEST_COOLDOWN_MS)
+        );
+      } catch {
+        // Ignore storage access errors
+      }
+      console.warn(
+        'Cloud Firestore daily free-tier read quota is temporarily reached. Live sync resumes automatically when the quota resets at 12:00 AM PST (9:00 AM WAT).'
+      );
+      return;
+    }
+
+    const message = error instanceof Error ? error.message : String(error || '');
+    if (message.includes('the client is offline')) {
+      try {
+        sessionStorage.setItem(
+          CONNECTION_TEST_COOLDOWN_KEY,
+          String(Date.now() + CONNECTION_TEST_COOLDOWN_MS)
+        );
+      } catch {
+        // Ignore storage access errors
+      }
+      const missingConfig =
+        !firebaseConfig.projectId ||
+        !firebaseConfig.apiKey ||
+        !firebaseConfig.firestoreDatabaseId;
+      if (missingConfig) {
+        console.error('Please check your Firebase configuration.');
+      } else {
+        console.warn(
+          'Cloud Firestore did not respond within 10 seconds (temporary network issue or daily free-tier quota limit). The app will continue in offline cache mode until Firestore responds.'
+        );
+      }
     }
   }
 }

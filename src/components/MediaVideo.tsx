@@ -72,20 +72,33 @@ export function MediaVideo({
   const [skipFeedback, setSkipFeedback] = useState<string | null>(null);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const videoRefCallbackRef = useRef(videoRefCallback);
+  videoRefCallbackRef.current = videoRefCallback;
   const hydratedBlobRef = useRef<string | null>(null);
   const attemptedHydrationRef = useRef(false);
   const skipTimerRef = useRef<number | null>(null);
+  const waitingTimerRef = useRef<number | null>(null);
 
-  const attachVideoRef = useCallback(
-    (el: HTMLVideoElement | null) => {
-      localVideoRef.current = el;
-      videoRefCallback(el);
-    },
-    [videoRefCallback]
-  );
+  const clearWaitingTimer = useCallback(() => {
+    if (waitingTimerRef.current !== null) {
+      window.clearTimeout(waitingTimerRef.current);
+      waitingTimerRef.current = null;
+    }
+  }, []);
+
+  const clearLoadingState = useCallback(() => {
+    clearWaitingTimer();
+    setIsLoading(false);
+  }, [clearWaitingTimer]);
+
+  const attachVideoRef = useCallback((el: HTMLVideoElement | null) => {
+    localVideoRef.current = el;
+    videoRefCallbackRef.current(el);
+  }, []);
 
   useEffect(() => {
     attemptedHydrationRef.current = false;
+    clearWaitingTimer();
     if (hydratedBlobRef.current) {
       URL.revokeObjectURL(hydratedBlobRef.current);
       hydratedBlobRef.current = null;
@@ -96,10 +109,11 @@ export function MediaVideo({
     setCurrentTime(0);
     setDuration(0);
     setSkipFeedback(null);
-  }, [src, retryCount]);
+  }, [src, retryCount, clearWaitingTimer]);
 
   useEffect(() => {
     return () => {
+      clearWaitingTimer();
       if (skipTimerRef.current) {
         window.clearTimeout(skipTimerRef.current);
       }
@@ -108,7 +122,7 @@ export function MediaVideo({
         hydratedBlobRef.current = null;
       }
     };
-  }, []);
+  }, [clearWaitingTimer]);
 
   const playbackRate = SPEED_OPTIONS[speedIndex];
   useEffect(() => {
@@ -234,17 +248,18 @@ export function MediaVideo({
   };
 
   const isReels = variant === 'reels';
+  const isFeed = variant === 'feed';
   const containerSizeClass = isReels
     ? 'w-full h-full'
     : variant === 'profile'
     ? 'w-full min-h-[220px] max-h-[420px]'
-    : 'w-full min-h-[240px] max-h-[540px]';
+    : 'w-full min-h-[260px] max-h-[680px] sm:max-h-[720px]';
 
   const videoSizeClass = isReels
     ? 'w-full h-full object-cover cursor-pointer'
     : variant === 'profile'
     ? 'w-full max-h-[420px] object-contain mx-auto bg-black'
-    : 'w-full max-h-[540px] object-contain mx-auto bg-black';
+    : 'w-full max-h-[680px] sm:max-h-[720px] object-cover mx-auto bg-black cursor-pointer';
 
   if (errorKind) {
     return (
@@ -317,24 +332,40 @@ export function MediaVideo({
         loop
         preload="metadata"
         muted={muted}
-        onLoadStart={() => setIsLoading(true)}
+        onLoadStart={() => {
+          const vid = localVideoRef.current;
+          if (!vid || vid.readyState < 2) {
+            setIsLoading(true);
+          }
+        }}
         onLoadedMetadata={(e) => {
-          setIsLoading(false);
+          clearLoadingState();
           const vid = e.currentTarget;
           vid.playbackRate = playbackRate;
           if (Number.isFinite(vid.duration)) setDuration(vid.duration);
         }}
-        onLoadedData={() => setIsLoading(false)}
-        onCanPlay={() => setIsLoading(false)}
-        onCanPlayThrough={() => setIsLoading(false)}
-        onWaiting={() => setIsLoading(true)}
+        onLoadedData={clearLoadingState}
+        onCanPlay={clearLoadingState}
+        onCanPlayThrough={clearLoadingState}
+        onSeeked={clearLoadingState}
+        onWaiting={(e) => {
+          const vid = e.currentTarget;
+          if (vid.paused || vid.seeking || vid.readyState >= 3) return;
+          clearWaitingTimer();
+          waitingTimerRef.current = window.setTimeout(() => {
+            const current = localVideoRef.current;
+            if (current && !current.paused && !current.seeking && current.readyState < 3) {
+              setIsLoading(true);
+            }
+          }, 280);
+        }}
         onPlaying={() => {
-          setIsLoading(false);
+          clearLoadingState();
           setPlaying(true);
         }}
-        onEnded={() => setIsLoading(false)}
+        onEnded={clearLoadingState}
         onTimeUpdate={(e) => {
-          if (isLoading) setIsLoading(false);
+          clearLoadingState();
           const vid = e.currentTarget;
           setCurrentTime(vid.currentTime || 0);
           if (Number.isFinite(vid.duration) && vid.duration > 0) {
@@ -342,15 +373,20 @@ export function MediaVideo({
           }
         }}
         onPlay={() => {
+          clearLoadingState();
           setPlaying(true);
           onPlay();
         }}
         onPause={() => {
+          clearWaitingTimer();
           setPlaying(false);
           onPause();
         }}
         onVolumeChange={onVolumeChange}
-        onError={() => void diagnosePlaybackError()}
+        onError={() => {
+          clearWaitingTimer();
+          void diagnosePlaybackError();
+        }}
         onClick={toggleLocalPlay}
         className={videoSizeClass}
       >
@@ -397,7 +433,7 @@ export function MediaVideo({
       {isReels && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute inset-x-0 bottom-0 z-20 px-3 pt-4 pb-2.5 bg-gradient-to-t from-black/90 via-black/65 to-transparent space-y-2"
+          className="absolute inset-x-0 bottom-[60px] lg:bottom-0 z-20 px-3 pt-4 pb-2.5 bg-gradient-to-t from-black/90 via-black/65 to-transparent space-y-2"
         >
           <div className="flex items-center gap-2">
             <div className="relative flex-1 h-1.5 rounded-full bg-white/25 overflow-hidden">
@@ -486,8 +522,23 @@ export function MediaVideo({
         </div>
       )}
 
-      {/* Feed & Profile Enhanced Video Controls */}
-      {!isReels && (
+      {/* Facebook-Style Home Feed Video: clean edge-to-edge playback with bottom-right mute toggle only */}
+      {isFeed && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleMute();
+          }}
+          aria-label={muted ? 'Unmute video' : 'Mute video'}
+          className="absolute bottom-3 right-3 z-10 w-10 h-10 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-sm text-white flex items-center justify-center shadow-sm cursor-pointer transition-colors"
+        >
+          {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+        </button>
+      )}
+
+      {/* Profile Enhanced Video Controls */}
+      {!isReels && !isFeed && (
         <>
           <div className="absolute top-3 right-3 z-10 flex items-center gap-1.5">
             <button

@@ -180,7 +180,7 @@ export function StoriesBar({
   return (
     <>
       {/* Facebook-style Stories Horizontal Strip */}
-      <div className="bg-white rounded-2xl border border-slate-200/85 p-3 shadow-2xs">
+      <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-slate-200/85 py-3 px-3 sm:p-3 shadow-2xs">
         <div className="flex gap-2.5 overflow-x-auto no-scrollbar">
           {/* Create Story Card */}
           <button

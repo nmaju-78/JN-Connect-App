@@ -66,6 +66,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -100,7 +101,8 @@ fun VisibilityVideoPlayer(
     onToggleSound: () -> Unit,
     modifier: Modifier = Modifier,
     cropFill: Boolean = false,
-    showBottomTimeline: Boolean = true
+    showBottomTimeline: Boolean = true,
+    facebookFeedStyle: Boolean = false
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -179,7 +181,17 @@ fun VisibilityVideoPlayer(
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build()
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    1500, // minBufferMs
+                    15000, // maxBufferMs
+                    500, // bufferForPlaybackMs for fast start
+                    1200 // bufferForPlaybackAfterRebufferMs for quick recovery
+                )
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build()
             ExoPlayer.Builder(context)
+                .setLoadControl(loadControl)
                 .setAudioAttributes(audioAttrs, true)
                 .build()
                 .apply {
@@ -196,9 +208,18 @@ fun VisibilityVideoPlayer(
         } else {
             val listener = object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
-                    isBuffering = playbackState == Player.STATE_BUFFERING
+                    isBuffering = playbackState == Player.STATE_BUFFERING && !userPaused
+                    if (playbackState == Player.STATE_READY) {
+                        isBuffering = false
+                    }
                     if (exoPlayer.duration > 0L) {
                         durationMs = exoPlayer.duration
+                    }
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (isPlaying) {
+                        isBuffering = false
                     }
                 }
 
@@ -242,13 +263,26 @@ fun VisibilityVideoPlayer(
         val player = exoPlayer ?: return@LaunchedEffect
         val shouldPlay = isActive && lifecycleResumed && !userPaused
         if (shouldPlay) {
-            player.volume = if (soundOn) 1f else 0f
-            player.playWhenReady = true
-            player.play()
+            val targetVol = if (soundOn) 1f else 0f
+            if (player.volume != targetVol) {
+                player.volume = targetVol
+            }
+            if (!player.playWhenReady) {
+                player.playWhenReady = true
+            }
+            if (!player.isPlaying) {
+                player.play()
+            }
         } else {
-            player.volume = 0f
-            player.playWhenReady = false
-            player.pause()
+            if (player.volume != 0f) {
+                player.volume = 0f
+            }
+            if (player.playWhenReady) {
+                player.playWhenReady = false
+            }
+            if (player.isPlaying) {
+                player.pause()
+            }
         }
     }
 
@@ -396,7 +430,7 @@ fun VisibilityVideoPlayer(
                     .align(Alignment.Center)
                     .size(34.dp)
             )
-        } else if (!isActive || userPaused) {
+        } else if (!facebookFeedStyle && (!isActive || userPaused)) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -431,8 +465,27 @@ fun VisibilityVideoPlayer(
             }
         }
 
-        // Top-right Speed & Sound controls for Feed / Profile
-        if (playerError == null && !cropFill) {
+        // Clean Facebook-style Home Feed Sound button (bottom-right only, zero play/speed clutter)
+        if (playerError == null && facebookFeedStyle) {
+            IconButton(
+                onClick = onToggleSound,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp)
+                    .size(36.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+            ) {
+                Icon(
+                    imageVector = if (soundOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                    contentDescription = if (soundOn) "Mute video" else "Unmute video",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // Top-right Speed & Sound controls for Profile / non-feed cards
+        if (playerError == null && !cropFill && !facebookFeedStyle) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -473,7 +526,7 @@ fun VisibilityVideoPlayer(
         }
 
         // Bottom Scrubber + Transport Controls (-10s, Play/Pause, +10s, Speed)
-        if (playerError == null && showBottomTimeline) {
+        if (playerError == null && showBottomTimeline && !facebookFeedStyle) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)

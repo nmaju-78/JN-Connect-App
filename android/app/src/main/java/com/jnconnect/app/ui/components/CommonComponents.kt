@@ -6,6 +6,14 @@ import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -60,9 +68,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -265,6 +275,229 @@ fun JnPrimaryButton(
 }
 
 @Composable
+fun AnimatedReactionEmoji(
+    emoji: String,
+    fontSize: TextUnit,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "react_$emoji")
+    val animModifier = when (emoji) {
+        "❤️" -> {
+            // Heartbeat double-thump ("lub-dub")
+            val scale by transition.animateFloat(
+                initialValue = 1f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 1050
+                        1f at 0 using FastOutSlowInEasing
+                        1.26f at 150 using FastOutSlowInEasing
+                        1.02f at 290 using FastOutSlowInEasing
+                        1.2f at 440 using FastOutSlowInEasing
+                        1f at 650 using FastOutSlowInEasing
+                        1f at 1050
+                    },
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "love_scale"
+            )
+            modifier.graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+        }
+        "😂" -> {
+            // Laughing bounce & giggle tilt
+            val rot by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 0f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 1150
+                        0f at 0
+                        -14f at 170
+                        14f at 340
+                        -10f at 510
+                        10f at 680
+                        -4f at 860
+                        0f at 1150
+                    },
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "haha_rot"
+            )
+            val ty by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 0f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 1150
+                        0f at 0
+                        -5f at 170
+                        1f at 340
+                        -4f at 510
+                        1f at 680
+                        0f at 1150
+                    },
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "haha_ty"
+            )
+            val sc by transition.animateFloat(
+                initialValue = 1f,
+                targetValue = 1.1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(575, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "haha_sc"
+            )
+            modifier.graphicsLayer {
+                rotationZ = rot
+                translationY = ty
+                scaleX = sc
+                scaleY = sc
+            }
+        }
+        "😡" -> {
+            // Angry frown tense vibration + dip down
+            val tx by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 0f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 1050
+                        0f at 0 using LinearEasing
+                        -3.5f at 120 using LinearEasing
+                        3.5f at 240 using LinearEasing
+                        -3.5f at 360 using LinearEasing
+                        3.5f at 480 using LinearEasing
+                        0f at 620 using LinearEasing
+                        0f at 1050
+                    },
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "angry_tx"
+            )
+            val rot by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 0f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 1050
+                        0f at 0
+                        -7f at 120
+                        7f at 240
+                        -6f at 360
+                        6f at 480
+                        0f at 650
+                        0f at 1050
+                    },
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "angry_rot"
+            )
+            val ty by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 3f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(525, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "angry_ty"
+            )
+            modifier.graphicsLayer {
+                translationX = tx
+                translationY = ty
+                rotationZ = rot
+            }
+        }
+        "👍" -> {
+            val rot by transition.animateFloat(
+                initialValue = -10f,
+                targetValue = 8f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(680, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "like_rot"
+            )
+            modifier.graphicsLayer { rotationZ = rot }
+        }
+        "😮" -> {
+            val sc by transition.animateFloat(
+                initialValue = 0.96f,
+                targetValue = 1.18f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(700, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "wow_sc"
+            )
+            modifier.graphicsLayer {
+                scaleX = sc
+                scaleY = sc
+            }
+        }
+        "😢" -> {
+            val rot by transition.animateFloat(
+                initialValue = -6f,
+                targetValue = 6f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(950, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "sad_rot"
+            )
+            val ty by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 3f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(950, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "sad_ty"
+            )
+            modifier.graphicsLayer {
+                rotationZ = rot
+                translationY = ty
+            }
+        }
+        "🔥" -> {
+            val scY by transition.animateFloat(
+                initialValue = 0.98f,
+                targetValue = 1.16f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(480, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "fire_sy"
+            )
+            val rot by transition.animateFloat(
+                initialValue = -5f,
+                targetValue = 5f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(480, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "fire_rot"
+            )
+            modifier.graphicsLayer {
+                scaleY = scY
+                rotationZ = rot
+            }
+        }
+        else -> modifier
+    }
+
+    Text(
+        text = emoji,
+        fontSize = fontSize,
+        modifier = animModifier
+    )
+}
+
+@Composable
 fun ReactionPickerBar(
     currentReaction: String?,
     onSelectEmoji: (String) -> Unit,
@@ -277,8 +510,10 @@ fun ReactionPickerBar(
         shadowElevation = 4.dp
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Validation.POST_REACTIONS.forEach { emoji ->
@@ -291,7 +526,7 @@ fun ReactionPickerBar(
                         .clickable { onSelectEmoji(emoji) }
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Text(text = emoji, fontSize = 18.sp)
+                        AnimatedReactionEmoji(emoji = emoji, fontSize = 18.sp)
                     }
                 }
             }
@@ -329,8 +564,8 @@ fun ReactionBadgesRow(
                         color = if (darkTheme) Color.Black.copy(alpha = 0.65f) else Slate100,
                         border = BorderStroke(1.dp, if (darkTheme) Color.White.copy(alpha = 0.2f) else Color.White)
                     ) {
-                        Text(
-                            text = emoji,
+                        AnimatedReactionEmoji(
+                            emoji = emoji,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                         )

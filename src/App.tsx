@@ -837,6 +837,7 @@ function JnConnectShell() {
   };
 
   const isReels = activeTab === 'reels';
+  const isFeed = activeTab === 'feed';
   const discoverRightRail = profiles.filter((p) => p.uid !== profile.uid).slice(0, 6);
   const ownedPages = pages.filter((pg) => pg.ownerUid === profile.uid);
   const activeProfileTarget =
@@ -1097,7 +1098,7 @@ function JnConnectShell() {
 
       {(quotaExceeded || socialQuotaExceeded) && !quotaBannerDismissed && (
         <div className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs text-amber-950">
-          <div className="max-w-[1320px] mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div className="w-full max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-2">
             <p className="font-medium">
               Firebase free-tier daily read limit reached (resets at midnight Pacific). Showing
               cached data where available.
@@ -1124,10 +1125,24 @@ function JnConnectShell() {
         </div>
       )}
 
-      {/* Main Responsive Shell: Mobile single column -> Desktop 3-column Facebook-style workspace */}
-      <div className="max-w-[1320px] mx-auto lg:px-5 lg:py-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+      {/* Main Responsive Shell: Full-bleed edge-to-edge Feed/Reels like Facebook */}
+      <div
+        className={
+          isReels
+            ? 'w-full p-0'
+            : isFeed
+            ? 'w-full max-w-[1680px] mx-auto lg:px-4 lg:py-4 grid grid-cols-1 lg:grid-cols-[248px_minmax(0,680px)_268px] xl:grid-cols-[280px_minmax(0,740px)_300px] lg:justify-between gap-0 lg:gap-5'
+            : 'max-w-[1320px] mx-auto lg:px-5 lg:py-5 grid grid-cols-1 lg:grid-cols-12 gap-5'
+        }
+      >
         {/* Desktop Left Shortcut Rail */}
-        <aside className="hidden lg:flex lg:col-span-3 flex-col justify-between sticky top-[76px] h-[calc(100dvh-96px)]">
+        <aside
+          className={
+            isReels
+              ? 'hidden'
+              : `hidden lg:flex ${isFeed ? '' : 'lg:col-span-3'} flex-col justify-between sticky top-[72px] h-[calc(100dvh-88px)] overflow-y-auto no-scrollbar`
+          }
+        >
           <div className="space-y-2">
             <button
               type="button"
@@ -1248,9 +1263,13 @@ function JnConnectShell() {
 
         {/* Center Main Stage */}
         <main
-          className={`${
-            isReels ? 'lg:col-span-6 p-0' : 'lg:col-span-6 px-2.5 sm:px-4 lg:px-0 pt-3 lg:pt-0'
-          }`}
+          className={
+            isReels
+              ? 'w-full p-0'
+              : isFeed
+              ? 'w-full min-w-0 px-0 pt-0'
+              : 'lg:col-span-6 px-2.5 sm:px-4 lg:px-0 pt-3 lg:pt-0'
+          }
         >
           {activeTab === 'feed' && (
             <FeedView
@@ -1794,7 +1813,13 @@ function JnConnectShell() {
         </main>
 
         {/* Desktop Right Utility Rail (Wallet + Contacts / People You May Know) */}
-        <aside className="hidden lg:flex lg:col-span-3 flex-col gap-4 sticky top-[76px] h-fit">
+        <aside
+          className={
+            isReels
+              ? 'hidden'
+              : `hidden lg:flex ${isFeed ? '' : 'lg:col-span-3'} flex-col gap-4 sticky top-[72px] h-fit`
+          }
+        >
           <div className="bg-white rounded-2xl border border-slate-200/85 p-4 shadow-2xs">
             <div className="flex items-center justify-between mb-1.5">
               <span className="text-xs font-semibold text-slate-500">JN Naira Wallet</span>

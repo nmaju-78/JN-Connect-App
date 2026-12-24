@@ -67,7 +67,7 @@ export const STORY_GRADIENTS = [
 
 export const STORY_REACTIONS = ['❤️', '🔥', '👏', '😂', '😮'] as const;
 
-export const POST_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🔥'] as const;
+export const POST_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '😡', '🔥'] as const;
 
 export const POST_REACTION_LABELS: Record<(typeof POST_REACTIONS)[number], string> = {
   '❤️': 'Love',
@@ -75,10 +75,11 @@ export const POST_REACTION_LABELS: Record<(typeof POST_REACTIONS)[number], strin
   '😂': 'Haha',
   '😮': 'Wow',
   '😢': 'Sad',
+  '😡': 'Angry',
   '🔥': 'Fire',
 };
 
-export const CHAT_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏', '🔥'] as const;
+export const CHAT_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '😡', '🙏', '🔥'] as const;
 
 export const CHAT_QUICK_EMOJIS = [
   '❤️', '😂', '🔥', '👍', '🙌', '😍', '🥳', '😭',

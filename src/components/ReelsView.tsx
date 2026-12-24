@@ -1,8 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bookmark,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   Edit3,
   Heart,
@@ -35,7 +37,47 @@ import { ReactionControl } from './ReactionControl';
 
 type ReelFilter = 'all' | 'following' | 'trending' | 'duets';
 
-const SPEED_STEPS = [1, 1.25, 1.5, 2];
+function DuetCompanionVideo({
+  src,
+  shouldPlay,
+  authorHandle,
+}: {
+  src: string;
+  shouldPlay: boolean;
+  authorHandle?: string;
+}) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const vid = ref.current;
+    if (!vid) return;
+    if (shouldPlay) {
+      if (vid.paused) {
+        void vid.play().catch(() => undefined);
+      }
+    } else if (!vid.paused) {
+      vid.pause();
+    }
+  }, [shouldPlay]);
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-zinc-950">
+      <video
+        ref={ref}
+        src={src}
+        data-duet-companion="true"
+        muted
+        playsInline
+        loop
+        preload="metadata"
+        className="w-full h-full object-cover"
+      />
+      <span className="absolute top-24 right-3 px-2.5 py-0.5 rounded-lg bg-black/65 border border-white/15 text-white text-[10px] font-semibold backdrop-blur-sm">
+        @{authorHandle || 'creator'}
+      </span>
+    </div>
+  );
+}
 
 interface ReelsViewProps {
   currentUser: PublicProfile;
@@ -91,8 +133,6 @@ export function ReelsView({
   const [filter, setFilter] = useState<ReelFilter>('all');
   const [showcaseLikes, setShowcaseLikes] = useState<Record<string, boolean>>({});
   const [expandedCaptions, setExpandedCaptions] = useState<Record<string, boolean>>({});
-  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
-  const [progressById, setProgressById] = useState<Record<string, number>>({});
   const [editingReel, setEditingReel] = useState<Post | null>(null);
   const [menuReelId, setMenuReelId] = useState<string | null>(null);
   const [duetPickerReel, setDuetPickerReel] = useState<Post | null>(null);
@@ -103,7 +143,6 @@ export function ReelsView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const videoElementsRef = useRef<Record<string, HTMLVideoElement | null>>({});
   const lastTapRef = useRef<{ id: string; time: number }>({ id: '', time: 0 });
 
   const showToast = useCallback((msg: string) => {
@@ -163,35 +202,6 @@ export function ReelsView({
     deactivateThreshold: 0.35,
   });
 
-  const handleVideoRef = useCallback(
-    (postId: string) => (el: HTMLVideoElement | null) => {
-      videoElementsRef.current[postId] = el;
-      if (el) {
-        el.playbackRate = playbackSpeed;
-        el.ontimeupdate = () => {
-          if (el.duration && Number.isFinite(el.duration)) {
-            const pct = Math.min(100, Math.max(0, (el.currentTime / el.duration) * 100));
-            setProgressById((prev) =>
-              Math.abs((prev[postId] || 0) - pct) < 1 ? prev : { ...prev, [postId]: pct }
-            );
-          }
-        };
-      }
-      registerVideo(postId)(el);
-    },
-    [registerVideo, playbackSpeed]
-  );
-
-  const cycleSpeed = () => {
-    const idx = SPEED_STEPS.indexOf(playbackSpeed);
-    const next = SPEED_STEPS[(idx + 1) % SPEED_STEPS.length];
-    setPlaybackSpeed(next);
-    Object.values(videoElementsRef.current).forEach((el) => {
-      if (el) el.playbackRate = next;
-    });
-    showToast(`Playback speed ${next}x`);
-  };
-
   const handleReelTap = (post: Post) => {
     const now = Date.now();
     if (lastTapRef.current.id === post.id && now - lastTapRef.current.time < 280) {
@@ -246,28 +256,48 @@ export function ReelsView({
     }
   };
 
+  const scrollByReel = (direction: -1 | 1) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollBy({ top: direction * el.clientHeight, behavior: 'smooth' });
+  };
+
   const showShowcase = filter === 'all' || (videoPosts.length === 0 && filter !== 'following' && filter !== 'duets');
 
   return (
-    <div className="bg-[#050608] rounded-none sm:rounded-[28px] overflow-hidden border-0 sm:border sm:border-white/10 shadow-2xl h-[calc(100dvh-116px)] lg:h-[calc(100dvh-48px)] relative select-none">
+    <div className="bg-[#050608] rounded-none overflow-hidden border-0 h-[100dvh] lg:h-[calc(100dvh-56px)] w-full relative select-none">
       {/* Subtle Top Cinema Gradient */}
       <div className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/80 via-black/35 to-transparent z-10" />
 
+      {/* Desktop Previous / Next Reel Controls (Facebook Reels Theater) */}
+      <div className="hidden lg:flex flex-col gap-3 fixed right-6 top-1/2 -translate-y-1/2 z-30">
+        <button
+          type="button"
+          onClick={() => scrollByReel(-1)}
+          aria-label="Previous reel"
+          title="Previous reel"
+          className="w-11 h-11 rounded-full bg-white/12 hover:bg-white/24 border border-white/15 backdrop-blur-md text-white flex items-center justify-center cursor-pointer transition-colors shadow-lg"
+        >
+          <ChevronUp className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => scrollByReel(1)}
+          aria-label="Next reel"
+          title="Next reel"
+          className="w-11 h-11 rounded-full bg-white/12 hover:bg-white/24 border border-white/15 backdrop-blur-md text-white flex items-center justify-center cursor-pointer transition-colors shadow-lg"
+        >
+          <ChevronDown className="w-5 h-5" />
+        </button>
+      </div>
+
       {/* Top Navigation & Filter Bar */}
-      <div className="absolute top-3 left-3 right-3 sm:left-4 sm:right-4 z-20 space-y-2.5 pointer-events-none">
+      <div className="absolute top-[max(12px,env(safe-area-inset-top))] left-3 right-3 sm:left-5 sm:right-5 z-20 space-y-2.5 pointer-events-none">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 pointer-events-auto">
             <span className="font-display text-base font-bold tracking-tight text-white drop-shadow">
               Reels
             </span>
-            <button
-              type="button"
-              onClick={cycleSpeed}
-              aria-label="Change playback speed"
-              className="min-h-[30px] px-2.5 rounded-lg bg-white/12 hover:bg-white/20 border border-white/15 backdrop-blur-md text-[11px] font-bold font-mono-num text-white/95 cursor-pointer transition-colors"
-            >
-              {playbackSpeed}x
-            </button>
           </div>
 
           <div className="flex items-center gap-1.5 pointer-events-auto">
@@ -373,7 +403,6 @@ export function ReelsView({
           const isPaused = Boolean(pausedByUserMap[post.id]);
           const isSaved = Boolean(savedPostIds?.has(post.id));
           const isExpanded = Boolean(expandedCaptions[post.id]);
-          const progressPct = progressById[post.id] || 0;
           const sprayTotal = sprayByPost[post.id]?.totalNgn || 0;
 
           return (
@@ -381,15 +410,16 @@ export function ReelsView({
               key={post.id}
               ref={registerContainer(post.id)}
               onClick={() => handleReelTap(post)}
-              className="h-full w-full snap-start snap-always relative flex items-center justify-center bg-black overflow-hidden"
+              className="h-full w-full snap-start snap-always relative flex items-center justify-center bg-[#050608] overflow-hidden"
             >
+              <div className="relative w-full h-full lg:w-[min(calc(100vw-180px),calc((100dvh-56px)*9/16))] lg:min-w-[390px] lg:max-w-[540px] lg:h-full bg-black overflow-hidden lg:shadow-2xl">
               {post.duetOfId && post.duetMediaUrl && post.duetMode === 'duet' ? (
                 <div className="w-full h-full grid grid-cols-2 gap-0.5 bg-zinc-950">
                   <div className="relative w-full h-full overflow-hidden">
                     <MediaVideo
                       postId={post.id}
                       src={post.mediaUrl}
-                      videoRefCallback={handleVideoRef(post.id)}
+                      videoRefCallback={registerVideo(post.id)}
                       muted={activeId === post.id ? muted : true}
                       controls={false}
                       variant="reels"
@@ -403,26 +433,17 @@ export function ReelsView({
                       onVolumeChange={() => handleVideoVolumeChange(post.id)}
                     />
                   </div>
-                  <div className="relative w-full h-full overflow-hidden bg-zinc-950">
-                    <video
-                      src={post.duetMediaUrl}
-                      muted
-                      playsInline
-                      loop
-                      autoPlay={activeId === post.id && !isPaused}
-                      preload="metadata"
-                      className="w-full h-full object-cover"
-                    />
-                    <span className="absolute top-24 right-3 px-2.5 py-0.5 rounded-lg bg-black/65 border border-white/15 text-white text-[10px] font-semibold backdrop-blur-sm">
-                      @{post.duetAuthorHandle || 'creator'}
-                    </span>
-                  </div>
+                  <DuetCompanionVideo
+                    src={post.duetMediaUrl}
+                    shouldPlay={activeId === post.id && !isPaused}
+                    authorHandle={post.duetAuthorHandle}
+                  />
                 </div>
               ) : (
                 <MediaVideo
                   postId={post.id}
                   src={post.mediaUrl}
-                  videoRefCallback={handleVideoRef(post.id)}
+                  videoRefCallback={registerVideo(post.id)}
                   muted={activeId === post.id ? muted : true}
                   controls={false}
                   variant="reels"
@@ -444,15 +465,6 @@ export function ReelsView({
                   <span>
                     {post.duetMode === 'stitch' ? 'Stitched' : 'Duet'} · @{post.duetAuthorHandle || 'creator'}
                   </span>
-                </div>
-              )}
-
-              {/* Pause Indicator */}
-              {isPaused && (
-                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
-                  <div className="w-16 h-16 rounded-full bg-black/55 border border-white/20 backdrop-blur-md flex items-center justify-center text-white">
-                    <Play className="w-7 h-7 fill-current ml-0.5" />
-                  </div>
                 </div>
               )}
 
@@ -480,7 +492,7 @@ export function ReelsView({
 
               {/* Bottom Left Creator & Caption Panel */}
               <div
-                className="absolute bottom-20 lg:bottom-7 left-4 right-20 z-20 text-white space-y-2.5"
+                className="absolute bottom-[152px] lg:bottom-[88px] left-4 right-20 z-20 text-white space-y-2.5"
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="flex items-center gap-2.5">
@@ -570,7 +582,7 @@ export function ReelsView({
 
               {/* Right Vertical Action Rail (Refined Glass Hierarchy) */}
               <div
-                className="absolute bottom-20 lg:bottom-7 right-2.5 sm:right-3 z-20 flex flex-col items-center gap-3"
+                className="absolute bottom-[152px] lg:bottom-[88px] right-2.5 sm:right-3 z-20 flex flex-col items-center gap-3"
                 onClick={(e) => e.stopPropagation()}
               >
                 <ReactionControl
@@ -676,14 +688,6 @@ export function ReelsView({
                 >
                   <MoreHorizontal className="w-4.5 h-4.5" />
                 </button>
-              </div>
-
-              {/* Reel Playback Scrubber Progress Line */}
-              <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/15 z-20 pointer-events-none">
-                <div
-                  className="h-full bg-emerald-400 transition-[width] duration-150"
-                  style={{ width: `${progressPct}%` }}
-                />
               </div>
 
               {/* Slide-Up Reel Options Sheet */}
@@ -829,6 +833,7 @@ export function ReelsView({
                   </div>
                 </div>
               )}
+              </div>
             </section>
           );
         })}
@@ -840,8 +845,17 @@ export function ReelsView({
             return (
               <section
                 key={reel.id}
-                className="h-full w-full snap-start snap-always relative flex items-center justify-center bg-zinc-950"
+                className="h-full w-full snap-start snap-always relative flex items-center justify-center bg-[#050608] overflow-hidden"
               >
+                {/* Ambient blurred theater backdrop on desktop */}
+                <img
+                  src={reel.mediaUrl}
+                  alt=""
+                  aria-hidden="true"
+                  referrerPolicy="no-referrer"
+                  className="hidden lg:block absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-30 pointer-events-none"
+                />
+                <div className="relative w-full h-full lg:w-[min(calc(100vw-180px),calc((100dvh-56px)*9/16))] lg:min-w-[390px] lg:max-w-[540px] lg:h-full bg-zinc-950 overflow-hidden lg:shadow-2xl">
                 <img
                   src={reel.mediaUrl}
                   alt={reel.caption}
@@ -850,7 +864,7 @@ export function ReelsView({
                 />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 h-72 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
 
-                <div className="absolute bottom-20 lg:bottom-7 left-4 right-20 z-10 text-white space-y-2">
+                <div className="absolute bottom-[82px] lg:bottom-7 left-4 right-20 z-10 text-white space-y-2">
                   <div className="flex items-center gap-2.5">
                     <Avatar src={reel.authorAvatar} name={reel.authorName} size="sm" />
                     <div>
@@ -871,7 +885,7 @@ export function ReelsView({
                   </div>
                 </div>
 
-                <div className="absolute bottom-20 lg:bottom-7 right-3 z-10 flex flex-col items-center gap-3">
+                <div className="absolute bottom-[82px] lg:bottom-7 right-3 z-10 flex flex-col items-center gap-3">
                   <button
                     type="button"
                     onClick={() =>
@@ -919,6 +933,7 @@ export function ReelsView({
                     </div>
                     <span className="text-[10.5px] font-semibold">Create</span>
                   </button>
+                </div>
                 </div>
               </section>
             );

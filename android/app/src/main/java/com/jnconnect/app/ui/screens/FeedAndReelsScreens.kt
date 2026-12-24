@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -98,6 +99,7 @@ import com.jnconnect.app.ui.components.JnPrimaryButton
 import com.jnconnect.app.ui.components.MusicAudioPlayerBanner
 import com.jnconnect.app.ui.components.MusicPickerPanel
 import com.jnconnect.app.ui.components.MusicSelectionState
+import com.jnconnect.app.ui.components.AnimatedReactionEmoji
 import com.jnconnect.app.ui.components.ReactionBadgesRow
 import com.jnconnect.app.ui.components.ReactionPickerBar
 import com.jnconnect.app.ui.components.UserAvatar
@@ -120,6 +122,28 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+
+@Composable
+private fun FeedSectionCard(
+    modifier: Modifier = Modifier,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 14.dp,
+    verticalPadding: androidx.compose.ui.unit.Dp = 12.dp,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(0.dp),
+        color = Color.White,
+        shadowElevation = 0.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+            content = content
+        )
+    }
+}
 
 @Composable
 fun FeedScreen(
@@ -203,11 +227,11 @@ fun FeedScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(SurfaceBg),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(top = 0.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item(key = "composer_banner") {
-            JnCard {
+            FeedSectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     UserAvatar(avatarUrl = currentUser.avatarUrl, name = currentUser.displayName, size = 40.dp)
                     Spacer(modifier = Modifier.width(12.dp))
@@ -284,28 +308,37 @@ fun FeedScreen(
         }
 
         item(key = "feed_filters") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Surface(
+                color = Color.White,
+                shape = RoundedCornerShape(0.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                listOf(
-                    "all" to "All",
-                    "following" to "Following",
-                    "photos" to "Photos",
-                    "videos" to "Videos"
-                ).forEach { (id, label) ->
-                    FilterChip(
-                        selected = selectedFilter == id,
-                        onClick = { selectedFilter = id },
-                        label = { Text(label, fontSize = 12.sp) }
-                    )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        "all" to "All",
+                        "following" to "Following",
+                        "photos" to "Photos",
+                        "videos" to "Videos"
+                    ).forEach { (id, label) ->
+                        FilterChip(
+                            selected = selectedFilter == id,
+                            onClick = { selectedFilter = id },
+                            label = { Text(label, fontSize = 12.sp) }
+                        )
+                    }
                 }
             }
         }
 
         if (discoverPeople.isNotEmpty()) {
             item(key = "add_friends_strip") {
-                JnCard {
+                FeedSectionCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -399,7 +432,7 @@ fun FeedScreen(
 
         if (visiblePosts.isEmpty()) {
             item(key = "empty_feed") {
-                JnCard {
+                FeedSectionCard {
                     Text(
                         text = "No posts yet",
                         fontWeight = FontWeight.Bold,
@@ -429,9 +462,11 @@ fun FeedScreen(
                 val myReaction = postReactions[post.id]
                 var showReactions by remember(post.id) { mutableStateOf(false) }
 
-                JnCard {
+                FeedSectionCard(horizontalPadding = 0.dp, verticalPadding = 12.dp) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -507,9 +542,10 @@ fun FeedScreen(
                         val isShortStatus = post.mediaType == "text" && post.caption.length <= 140
                         Text(
                             text = post.caption,
-                            fontSize = if (isShortStatus) 17.sp else 14.sp,
-                            lineHeight = if (isShortStatus) 23.sp else 20.sp,
-                            color = Slate900
+                            fontSize = if (isShortStatus) 18.sp else 14.5.sp,
+                            lineHeight = if (isShortStatus) 24.sp else 21.sp,
+                            color = Slate900,
+                            modifier = Modifier.padding(horizontal = 14.dp)
                         )
                     }
 
@@ -519,24 +555,25 @@ fun FeedScreen(
                         AsyncImage(
                             model = photoModel,
                             contentDescription = post.caption,
-                            contentScale = ContentScale.Fit,
+                            contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 420.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .heightIn(min = 240.dp, max = 520.dp)
                                 .background(Slate100)
                                 .clickable { lightboxPost = post }
                         )
                         if (post.musicUrl.isNotBlank()) {
                             Spacer(modifier = Modifier.height(8.dp))
-                            MusicAudioPlayerBanner(
-                                musicTitle = post.musicTitle,
-                                musicArtist = post.musicArtist,
-                                musicUrl = post.musicUrl,
-                                autoPlayWhenActive = false,
-                                soundOn = soundOn,
-                                onToggleSound = onToggleSound
-                            )
+                            Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                                MusicAudioPlayerBanner(
+                                    musicTitle = post.musicTitle,
+                                    musicArtist = post.musicArtist,
+                                    musicUrl = post.musicUrl,
+                                    autoPlayWhenActive = false,
+                                    soundOn = soundOn,
+                                    onToggleSound = onToggleSound
+                                )
+                            }
                         }
                     } else if (post.mediaType == "video" && post.mediaUrl.isNotBlank()) {
                         Spacer(modifier = Modifier.height(10.dp))
@@ -545,29 +582,35 @@ fun FeedScreen(
                             isActive = activeVideoPostId == post.id,
                             soundOn = soundOn,
                             onToggleSound = onToggleSound,
+                            cropFill = true,
+                            showBottomTimeline = false,
+                            facebookFeedStyle = true,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(4f / 5f)
-                                .clip(RoundedCornerShape(16.dp))
                         )
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
-                    ReactionBadgesRow(
-                        reactionCounts = post.reactionCounts,
-                        totalLikes = post.likesCount,
-                        onClick = { showReactions = !showReactions }
-                    )
+                    Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                        ReactionBadgesRow(
+                            reactionCounts = post.reactionCounts,
+                            totalLikes = post.likesCount,
+                            onClick = { showReactions = !showReactions }
+                        )
+                    }
 
                     if (showReactions) {
                         Spacer(modifier = Modifier.height(6.dp))
-                        ReactionPickerBar(
-                            currentReaction = myReaction,
-                            onSelectEmoji = { emoji ->
-                                onToggleReaction(post, emoji)
-                                showReactions = false
-                            }
-                        )
+                        Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                            ReactionPickerBar(
+                                currentReaction = myReaction,
+                                onSelectEmoji = { emoji ->
+                                    onToggleReaction(post, emoji)
+                                    showReactions = false
+                                }
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
@@ -575,14 +618,16 @@ fun FeedScreen(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             TextButton(onClick = { showReactions = !showReactions }) {
                                 if (!myReaction.isNullOrBlank()) {
-                                    Text(myReaction, fontSize = 16.sp)
+                                    AnimatedReactionEmoji(emoji = myReaction, fontSize = 16.sp)
                                 } else {
                                     Icon(
                                         imageVector = Icons.Default.FavoriteBorder,
@@ -769,7 +814,8 @@ fun ReelsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.TopCenter),
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -944,7 +990,7 @@ fun ReelsScreen(
                                 .background(Color.Black.copy(alpha = 0.45f), CircleShape)
                         ) {
                             if (!myReaction.isNullOrBlank()) {
-                                Text(myReaction, fontSize = 20.sp)
+                                AnimatedReactionEmoji(emoji = myReaction, fontSize = 20.sp)
                             } else {
                                 Icon(
                                     imageVector = Icons.Default.FavoriteBorder,
@@ -1026,6 +1072,7 @@ fun ReelsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
+                .statusBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically

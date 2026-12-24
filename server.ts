@@ -7471,6 +7471,7 @@ async function startServer() {
     '.idea',
     'build',
     '.tmp',
+    'JN connect',
   ]);
   const ZIP_EXCLUDED_FILES = new Set([
     'keystore.properties',
@@ -7489,6 +7490,7 @@ async function startServer() {
       return false;
     }
     if (ZIP_EXCLUDED_FILES.has(name)) return true;
+    if (/^\.jn-.*\.json$/i.test(name)) return true;
     if (name.startsWith('.env') && name !== '.env.example') return true;
     if (/\.(jks|keystore|p12|log|zip|apk|aab)$/i.test(name)) return true;
     return false;

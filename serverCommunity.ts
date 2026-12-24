@@ -1883,10 +1883,8 @@ export function registerCommunityRoutes(app: Express, deps: CommunityServerDeps)
         verifiedPageName = deps.readFirestoreString(pageDoc.fields, 'name') || verifiedPageName;
         verifiedPageHandle = deps.readFirestoreString(pageDoc.fields, 'handle') || verifiedPageHandle;
       } else {
-        const knownThread = store.pageThreads.find((t) => t.pageId === pageId);
-        verifiedOwnerUid =
-          knownThread?.pageOwnerUid ||
-          (typeof body.pageOwnerUid === 'string' && SAFE_ID_REGEX.test(body.pageOwnerUid) ? body.pageOwnerUid : '');
+        const knownThread = store.pageThreads.find((t) => t.pageId === pageId && t.pageOwnerUid);
+        verifiedOwnerUid = knownThread?.pageOwnerUid || '';
       }
 
       if (requestedRole === 'page' && (!verifiedOwnerUid || verifiedOwnerUid !== authUser.uid)) {

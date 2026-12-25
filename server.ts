@@ -8435,6 +8435,9 @@ async function startServer() {
     extractFirebaseAuthHeader,
     verifyFirebaseAuth,
     stripPrototypePollution,
+    uploadDir: UPLOAD_DIR,
+    hydrateMedia: hydrateMediaFromFirestore,
+    persistMedia: persistMediaToFirestore,
   });
 
   // Return JSON 404 for unmatched /api routes instead of SPA HTML

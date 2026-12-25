@@ -1062,6 +1062,13 @@ data class JnAiMessage(
     val text: String = "",
     val imageDataUrl: String? = null,
     val hasImage: Boolean = false,
+    val mediaUrl: String? = null,
+    val mediaType: String? = null,
+    val fileName: String? = null,
+    val editedMediaUrl: String? = null,
+    val editedMediaType: String? = null,
+    val editedFileName: String? = null,
+    val editedTextPreview: String? = null,
     val createdAtMs: Long = 0L
 )
 

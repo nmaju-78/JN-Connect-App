@@ -7,12 +7,16 @@ import {
   Check,
   Copy,
   Download,
-  ImagePlus,
+  FileText,
+  Film,
   Languages,
+  Layers,
   Lightbulb,
   Loader2,
   Menu,
   MessageSquare,
+  Music,
+  Paperclip,
   PenLine,
   Pin,
   PinOff,
@@ -23,10 +27,18 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { auth } from '../firebase';
-import { compressImageToDataUrl } from '../lib/media';
+import {
+  compressImageToDataUrl,
+  isAudioFile,
+  isImageFile,
+  isVideoFile,
+  uploadAudioFile,
+  uploadVideoFile,
+} from '../lib/media';
 import type {
   JnAiLanguage,
   JnAiMessage,
@@ -99,11 +111,65 @@ const QUICK_TASKS = [
     icon: Languages,
     prompt: 'Improve the grammar and clarity (or translate) this message: ',
   },
+  {
+    id: 'draw',
+    label: 'Draw logo or picture',
+    icon: Sparkles,
+    prompt: 'Draw a clean, detailed picture or logo of: ',
+  },
+  {
+    id: 'edit_media',
+    label: 'Edit photo, video or file',
+    icon: Wand2,
+    prompt: 'Crop, blur, draw stickers/arrows, recolor, trim, animate photo, or edit an attached file.',
+  },
 ];
+
+interface AttachedAiObject {
+  kind: 'image' | 'video' | 'audio' | 'file';
+  fileName: string;
+  mimeType: string;
+  imageDataUrl?: string;
+  mediaUrl?: string;
+  documentText?: string;
+  documentDataUrl?: string;
+}
+
+const EDIT_PRESETS: Record<'image' | 'video' | 'audio' | 'file', Array<{ label: string; prompt: string }>> = {
+  image: [
+    { label: 'Draw arrow/circle', prompt: 'Draw a bold red circle and arrow pointing to the main subject in this photo.' },
+    { label: 'Add sunglasses', prompt: 'Draw cool dark sunglasses on the face in this photo.' },
+    { label: 'Crop 1:1', prompt: 'Crop this photo to a clean 1:1 square.' },
+    { label: 'Blur face/object', prompt: 'Blur any visible face or sensitive text in this photo.' },
+    { label: 'Animate to Video', prompt: 'Animate this photo into a 5-second smooth zoom-in video.' },
+    { label: 'B&W Noir', prompt: 'Convert this photo to high-contrast black and white.' },
+    { label: 'Warm Cinematic', prompt: 'Apply a warm cinematic color grade with subtle vignette.' },
+  ],
+  video: [
+    { label: 'Draw frame/badge', prompt: 'Draw a clean gold border frame and badge label onto this video.' },
+    { label: '9:16 Reel', prompt: 'Crop this video to vertical 9:16 Reel format.' },
+    { label: 'Trim first 5s', prompt: 'Trim this video to the first 5 seconds (0s to 5s).' },
+    { label: 'Speed 2x', prompt: 'Speed up this video to 2x playback speed.' },
+    { label: 'Slow-mo 0.5x', prompt: 'Make this video 0.5x slow motion.' },
+    { label: 'Mute audio', prompt: 'Remove audio and mute this video.' },
+    { label: 'Extract MP3', prompt: 'Extract the audio from this video as an MP3 file.' },
+  ],
+  audio: [
+    { label: 'Trim 0-10s', prompt: 'Trim this audio clip to the first 10 seconds.' },
+    { label: 'Speed 1.5x', prompt: 'Speed up this audio to 1.5x.' },
+    { label: 'Boost volume', prompt: 'Boost audio volume cleanly.' },
+    { label: 'Convert WAV', prompt: 'Convert this audio to WAV format.' },
+  ],
+  file: [
+    { label: 'Fix & polish', prompt: 'Fix any typos, formatting, or syntax errors and return the updated file.' },
+    { label: 'Make clean summary', prompt: 'Rewrite this file cleanly into concise bulleted notes.' },
+    { label: 'Translate Yoruba', prompt: 'Translate this file content into clear Yoruba.' },
+  ],
+};
 
 function makeTopicTitle(text: string): string {
   const cleaned = text.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return 'Photo question';
+  if (!cleaned) return 'Media question';
   return cleaned.length > 46 ? `${cleaned.slice(0, 45).trim()}…` : cleaned;
 }
 
@@ -123,6 +189,13 @@ function stripMessageForStorage(m: JnAiMessage): JnAiMessage {
     text: m.text,
     createdAtMs: m.createdAtMs,
     hasImage: Boolean(m.imageDataUrl || m.hasImage),
+    mediaUrl: m.mediaUrl,
+    mediaType: m.mediaType,
+    fileName: m.fileName,
+    editedMediaUrl: m.editedMediaUrl,
+    editedMediaType: m.editedMediaType,
+    editedFileName: m.editedFileName,
+    editedTextPreview: m.editedTextPreview,
   };
 }
 
@@ -354,12 +427,20 @@ export function JnAiAssistant({
   const [notice, setNotice] = useState<string | null>(null);
 
   const [draft, setDraft] = useState('');
-  const [attachedImage, setAttachedImage] = useState<string | null>(null);
+  const [attachedObject, setAttachedObject] = useState<AttachedAiObject | null>(null);
+  const [secondaryImage, setSecondaryImage] = useState<string | null>(null);
+  const [editMode, setEditMode] = useState(false);
   const [attaching, setAttaching] = useState(false);
+  const [attachProgress, setAttachProgress] = useState(0);
   const [thinking, setThinking] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [lastRetryPayload, setLastRetryPayload] = useState<{ text: string; image: string | null } | null>(null);
+  const [lastRetryPayload, setLastRetryPayload] = useState<{
+    text: string;
+    attached: AttachedAiObject | null;
+    secondary: string | null;
+    forceEdit: boolean;
+  } | null>(null);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -456,7 +537,9 @@ export function JnAiAssistant({
     setActiveTopicId(null);
     setMessages([]);
     setDraft('');
-    setAttachedImage(null);
+    setAttachedObject(null);
+    setSecondaryImage(null);
+    setEditMode(false);
     setErrorMsg(null);
     setLastRetryPayload(null);
     setMenuOpen(false);
@@ -468,7 +551,9 @@ export function JnAiAssistant({
     setActiveTopicId(topic.id);
     setMessages(topic.messages);
     setDraft('');
-    setAttachedImage(null);
+    setAttachedObject(null);
+    setSecondaryImage(null);
+    setEditMode(false);
     setErrorMsg(null);
     setLastRetryPayload(null);
     setMenuOpen(false);
@@ -548,25 +633,132 @@ export function JnAiAssistant({
     }
   };
 
-  const handleAttachImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAttachObject = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAttaching(true);
+    setAttachProgress(5);
+    setErrorMsg(null);
+    try {
+      if (isImageFile(file)) {
+        const compressed = await compressImageToDataUrl(file, 1280, 420000, (pct) => setAttachProgress(pct));
+        setAttachedObject({
+          kind: 'image',
+          fileName: file.name || 'photo.jpg',
+          mimeType: file.type || 'image/jpeg',
+          imageDataUrl: compressed.startsWith('data:') ? compressed : undefined,
+          mediaUrl: compressed.startsWith('/api/media/') ? compressed : undefined,
+        });
+      } else if (isVideoFile(file)) {
+        const uploadedUrl = await uploadVideoFile(file, (pct) => setAttachProgress(pct));
+        setAttachedObject({
+          kind: 'video',
+          fileName: file.name || 'video.mp4',
+          mimeType: file.type || 'video/mp4',
+          mediaUrl: uploadedUrl,
+        });
+        setEditMode(true);
+      } else if (isAudioFile(file)) {
+        const uploadedUrl = await uploadAudioFile(file, (pct) => setAttachProgress(pct));
+        setAttachedObject({
+          kind: 'audio',
+          fileName: file.name || 'audio.mp3',
+          mimeType: file.type || 'audio/mpeg',
+          mediaUrl: uploadedUrl,
+        });
+        setEditMode(true);
+      } else if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+        if (file.size > 3.8 * 1024 * 1024) {
+          throw new Error('PDF file must be under 3.8 MB.');
+        }
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => reject(new Error('Could not read the PDF file.'));
+          reader.readAsDataURL(file);
+        });
+        setAttachedObject({
+          kind: 'file',
+          fileName: file.name || 'document.pdf',
+          mimeType: 'application/pdf',
+          documentDataUrl: dataUrl,
+        });
+      } else if (
+        file.type.startsWith('text/') ||
+        /\.(txt|json|csv|md|html?|svg|xml|js|ts|tsx|py|css)$/i.test(file.name)
+      ) {
+        if (file.size > 150_000) {
+          throw new Error('Text/code document must be under 150 KB.');
+        }
+        const textContent = await file.text();
+        setAttachedObject({
+          kind: 'file',
+          fileName: file.name || 'document.txt',
+          mimeType: file.type || 'text/plain',
+          documentText: textContent.slice(0, 100_000),
+        });
+        setEditMode(true);
+      } else {
+        throw new Error('Supported objects: Photo, Video, Audio, PDF, or Text/JSON/CSV/SVG/Code files.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to attach file.');
+    } finally {
+      setAttaching(false);
+      setAttachProgress(0);
+    }
+  };
+
+  const handleAttachSecondaryImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     setAttaching(true);
     setErrorMsg(null);
     try {
-      const compressed = await compressImageToDataUrl(file, 1024, 320000);
-      setAttachedImage(compressed);
+      const compressed = await compressImageToDataUrl(file, 960, 280000);
+      setSecondaryImage(compressed);
+      setEditMode(true);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to attach image.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to attach overlay photo.');
     } finally {
       setAttaching(false);
     }
   };
 
-  const sendPrompt = async (textRaw: string, imageRaw: string | null, appendUserMessage = true) => {
+  const useOutputForNextEdit = (msg: JnAiMessage) => {
+    if (!msg.editedMediaUrl || !msg.editedMediaType) return;
+    setAttachedObject({
+      kind: msg.editedMediaType,
+      fileName: msg.editedFileName || `edited_${msg.editedMediaType}`,
+      mimeType:
+        msg.editedMediaType === 'video'
+          ? 'video/mp4'
+          : msg.editedMediaType === 'audio'
+          ? 'audio/mpeg'
+          : msg.editedMediaType === 'image'
+          ? msg.editedFileName?.toLowerCase().endsWith('.png')
+            ? 'image/png'
+            : 'image/jpeg'
+          : 'text/plain',
+      mediaUrl: msg.editedMediaType === 'file' ? undefined : msg.editedMediaUrl,
+      documentText: msg.editedMediaType === 'file' ? msg.editedTextPreview : undefined,
+    });
+    setEditMode(true);
+    inputRef.current?.focus();
+    setNotice('Loaded output for next edit');
+  };
+
+  const sendPrompt = async (
+    textRaw: string,
+    attachedRaw: AttachedAiObject | null,
+    secondaryRaw: string | null,
+    forceEdit: boolean,
+    appendUserMessage = true
+  ) => {
     const text = textRaw.trim();
-    if ((!text && !imageRaw) || thinking) return;
+    if ((!text && !attachedRaw) || thinking) return;
 
     setErrorMsg(null);
     const historyBase =
@@ -589,17 +781,21 @@ export function JnAiAssistant({
       const userMsg: JnAiMessage = {
         id: `ai_u_${Date.now().toString(36)}`,
         role: 'user',
-        text: text || 'Attached image',
-        imageDataUrl: imageRaw || undefined,
-        hasImage: Boolean(imageRaw),
+        text: text || `Attached ${attachedRaw?.fileName || attachedRaw?.kind || 'object'}`,
+        imageDataUrl: attachedRaw?.imageDataUrl,
+        hasImage: attachedRaw?.kind === 'image',
+        mediaUrl: attachedRaw?.mediaUrl,
+        mediaType: attachedRaw?.kind,
+        fileName: attachedRaw?.fileName,
         createdAtMs: Date.now(),
       };
       setMessages((prev) => [...prev, userMsg]);
       setDraft('');
-      setAttachedImage(null);
+      setAttachedObject(null);
+      setSecondaryImage(null);
     }
 
-    setLastRetryPayload({ text, image: imageRaw });
+    setLastRetryPayload({ text, attached: attachedRaw, secondary: secondaryRaw, forceEdit });
     setThinking(true);
 
     const streamMsgId = `ai_a_${Date.now().toString(36)}`;
@@ -607,7 +803,12 @@ export function JnAiAssistant({
     cancelledByUserRef.current = false;
     const abortController = new AbortController();
     activeAbortRef.current = abortController;
-    const timeoutId = setTimeout(() => abortController.abort(), 30_000);
+    const isMediaEdit = Boolean(
+      attachedRaw ||
+        forceEdit ||
+        /\b(draw|sketch|paint|illustrate|design|create|generate|make|edit|animate)\b/i.test(text)
+    );
+    const timeoutId = setTimeout(() => abortController.abort(), isMediaEdit ? 180_000 : 35_000);
 
     try {
       const token = await auth.currentUser?.getIdToken();
@@ -626,11 +827,20 @@ export function JnAiAssistant({
         body: JSON.stringify({
           message: text,
           history: historyForApi,
-          imageDataUrl: imageRaw || undefined,
+          imageDataUrl: attachedRaw?.imageDataUrl,
+          mediaUrl: attachedRaw?.mediaUrl,
+          mediaType: attachedRaw?.kind,
+          secondaryImageDataUrl: secondaryRaw?.startsWith('data:') ? secondaryRaw : undefined,
+          secondaryMediaUrl: secondaryRaw?.startsWith('/api/media/') ? secondaryRaw : undefined,
+          documentText: attachedRaw?.documentText,
+          documentDataUrl: attachedRaw?.documentDataUrl,
+          fileName: attachedRaw?.fileName,
+          mimeType: attachedRaw?.mimeType,
+          editMode: forceEdit,
           userName: currentUser.displayName,
           style: settings.responseStyle,
           language: settings.language,
-          stream: true,
+          stream: !isMediaEdit,
         }),
       });
 
@@ -640,13 +850,26 @@ export function JnAiAssistant({
           ok?: boolean;
           reply?: string;
           error?: string;
+          editedMediaUrl?: string;
+          editedMediaType?: 'image' | 'video' | 'audio' | 'file';
+          editedFileName?: string;
+          editedTextPreview?: string;
         };
-        if (!res.ok || !data.ok || !data.reply) {
+        if (!res.ok || !data.ok || (!data.reply && !data.editedMediaUrl)) {
           throw new Error(data.error || 'JN AI Assistant could not reply right now.');
         }
         setMessages((prev) => [
           ...prev,
-          { id: streamMsgId, role: 'assistant', text: data.reply!, createdAtMs: Date.now() },
+          {
+            id: streamMsgId,
+            role: 'assistant',
+            text: data.reply || 'Done!',
+            editedMediaUrl: data.editedMediaUrl,
+            editedMediaType: data.editedMediaType,
+            editedFileName: data.editedFileName,
+            editedTextPreview: data.editedTextPreview,
+            createdAtMs: Date.now(),
+          },
         ]);
         setLastRetryPayload(null);
         return;
@@ -735,13 +958,13 @@ export function JnAiAssistant({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void sendPrompt(draft, attachedImage, true);
+    void sendPrompt(draft, attachedObject, secondaryImage, editMode, true);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      void sendPrompt(draft, attachedImage, true);
+      void sendPrompt(draft, attachedObject, secondaryImage, editMode, true);
     }
   };
 
@@ -1242,14 +1465,32 @@ export function JnAiAssistant({
                       : 'bg-white text-slate-800 border border-slate-200/85'
                   }`}
                 >
-                  {m.imageDataUrl && (
+                  {(m.imageDataUrl || (m.mediaUrl && m.mediaType === 'image')) && (
                     <img
-                      src={m.imageDataUrl}
+                      src={m.imageDataUrl || m.mediaUrl}
                       alt="Attached"
                       className="max-h-48 rounded-xl mb-2 object-cover"
                     />
                   )}
-                  {!m.imageDataUrl && m.hasImage && (
+                  {m.mediaUrl && m.mediaType === 'video' && (
+                    <video
+                      src={m.mediaUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="max-h-56 w-full rounded-xl mb-2 bg-black"
+                    />
+                  )}
+                  {m.mediaUrl && m.mediaType === 'audio' && (
+                    <audio src={m.mediaUrl} controls className="w-full mb-2" />
+                  )}
+                  {!m.mediaUrl && m.fileName && m.mediaType === 'file' && (
+                    <div className={`mb-2 px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${isUser ? 'bg-emerald-700/70 text-white' : 'bg-slate-100 text-slate-700'}`}>
+                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{m.fileName}</span>
+                    </div>
+                  )}
+                  {!m.imageDataUrl && !m.mediaUrl && m.hasImage && (
                     <p className={`text-[11px] mb-1 ${isUser ? 'text-emerald-100' : 'text-slate-400'}`}>
                       [Image attached]
                     </p>
@@ -1258,6 +1499,60 @@ export function JnAiAssistant({
                     <p className="whitespace-pre-wrap break-words leading-relaxed">{m.text}</p>
                   ) : (
                     <div className="space-y-1 text-sm break-words">{formatAiText(m.text)}</div>
+                  )}
+                  {!isUser && m.editedMediaUrl && (
+                    <div className="mt-2.5 space-y-2">
+                      {m.editedMediaType === 'image' && (
+                        <img
+                          src={m.editedMediaUrl}
+                          alt="Edited result"
+                          className="max-h-64 w-full rounded-xl object-contain bg-slate-100 border border-slate-200"
+                        />
+                      )}
+                      {m.editedMediaType === 'video' && (
+                        <video
+                          src={m.editedMediaUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="max-h-72 w-full rounded-xl bg-black border border-slate-200"
+                        />
+                      )}
+                      {m.editedMediaType === 'audio' && (
+                        <audio src={m.editedMediaUrl} controls className="w-full" />
+                      )}
+                      {m.editedMediaType === 'file' && (
+                        <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                            <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
+                            <span className="truncate">{m.editedFileName || 'Edited document'}</span>
+                          </div>
+                          {m.editedTextPreview && (
+                            <pre className="p-2 rounded-lg bg-slate-900 text-emerald-200 text-[11px] font-mono max-h-40 overflow-auto whitespace-pre-wrap">
+                              {m.editedTextPreview}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <a
+                          href={`${m.editedMediaUrl}${m.editedMediaUrl.includes('?') ? '&' : '?'}download=1`}
+                          download={m.editedFileName || true}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => useOutputForNextEdit(m)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-semibold cursor-pointer transition-colors"
+                        >
+                          <Wand2 className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Edit again</span>
+                        </button>
+                      </div>
+                    </div>
                   )}
                   {!isUser && (
                     <div className="mt-2 pt-1.5 border-t border-slate-100 flex items-center justify-end">
@@ -1293,7 +1588,15 @@ export function JnAiAssistant({
             </div>
             <div className="px-3.5 py-2.5 rounded-2xl bg-white border border-slate-200 shadow-2xs flex items-center gap-2.5 text-xs font-semibold text-slate-600">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-              <span>JN AI is replying...</span>
+              <span>
+                {editMode ||
+                lastRetryPayload?.attached ||
+                /\b(draw|sketch|paint|illustrate|design|create|generate|animate)\b/i.test(
+                  lastRetryPayload?.text || ''
+                )
+                  ? 'JN AI is creating or editing your media...'
+                  : 'JN AI is replying...'}
+              </span>
               <button
                 type="button"
                 onClick={() => {
@@ -1314,7 +1617,15 @@ export function JnAiAssistant({
             {lastRetryPayload && (
               <button
                 type="button"
-                onClick={() => void sendPrompt(lastRetryPayload.text, lastRetryPayload.image, false)}
+                onClick={() =>
+                  void sendPrompt(
+                    lastRetryPayload.text,
+                    lastRetryPayload.attached,
+                    lastRetryPayload.secondary,
+                    lastRetryPayload.forceEdit,
+                    false
+                  )
+                }
                 className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 font-semibold hover:bg-rose-100 cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -1332,33 +1643,120 @@ export function JnAiAssistant({
         onSubmit={handleSubmit}
         className="p-3 bg-white border-t border-slate-200 space-y-2 shrink-0 pb-safe"
       >
-        {attachedImage && (
-          <div className="relative inline-block">
-            <img
-              src={attachedImage}
-              alt="Ready to send"
-              className="h-16 w-16 rounded-xl object-cover border border-slate-200"
-            />
-            <button
-              type="button"
-              onClick={() => setAttachedImage(null)}
-              aria-label="Remove image"
-              className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-slate-900 text-white flex items-center justify-center cursor-pointer"
-            >
-              <X className="w-3 h-3" />
-            </button>
+        {attaching && (
+          <div className="flex items-center gap-2 text-xs text-emerald-700 font-semibold">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>Uploading object... {attachProgress > 0 ? `${attachProgress}%` : ''}</span>
           </div>
         )}
+
+        {attachedObject && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative inline-flex items-center gap-2 p-1.5 pr-7 rounded-xl bg-slate-100 border border-slate-200">
+                {attachedObject.kind === 'image' && (attachedObject.imageDataUrl || attachedObject.mediaUrl) ? (
+                  <img
+                    src={attachedObject.imageDataUrl || attachedObject.mediaUrl}
+                    alt={attachedObject.fileName}
+                    className="h-12 w-12 rounded-lg object-cover"
+                  />
+                ) : attachedObject.kind === 'video' ? (
+                  <div className="h-12 w-12 rounded-lg bg-slate-900 text-white flex items-center justify-center">
+                    <Film className="w-5 h-5 text-emerald-400" />
+                  </div>
+                ) : attachedObject.kind === 'audio' ? (
+                  <div className="h-12 w-12 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center">
+                    <Music className="w-5 h-5" />
+                  </div>
+                ) : (
+                  <div className="h-12 w-12 rounded-lg bg-slate-200 text-slate-700 flex items-center justify-center">
+                    <FileText className="w-5 h-5" />
+                  </div>
+                )}
+                <div className="min-w-0 max-w-[160px]">
+                  <p className="text-xs font-bold text-slate-900 truncate">{attachedObject.fileName}</p>
+                  <p className="text-[10px] font-semibold uppercase text-slate-500">{attachedObject.kind}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachedObject(null);
+                    setSecondaryImage(null);
+                    setEditMode(false);
+                  }}
+                  aria-label="Remove attached object"
+                  className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-900 text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+
+              {(attachedObject.kind === 'image' || attachedObject.kind === 'video') && (
+                secondaryImage ? (
+                  <div className="relative inline-flex items-center gap-1.5 p-1.5 pr-6 rounded-xl bg-emerald-50 border border-emerald-200">
+                    <img src={secondaryImage} alt="Overlay" className="h-10 w-10 rounded-lg object-cover" />
+                    <span className="text-[11px] font-semibold text-emerald-800">Overlay image</span>
+                    <button
+                      type="button"
+                      onClick={() => setSecondaryImage(null)}
+                      aria-label="Remove overlay image"
+                      className="absolute top-1 right-1 w-4 h-4 rounded-full bg-slate-900 text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer">
+                    <Layers className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>+ Overlay photo/logo</span>
+                    <input type="file" accept="image/*" onChange={handleAttachSecondaryImage} className="sr-only" />
+                  </label>
+                )
+              )}
+
+              <button
+                type="button"
+                onClick={() => setEditMode((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
+                  editMode
+                    ? 'bg-emerald-600 border-emerald-600 text-white'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                <span>{editMode ? 'Edit Object: ON' : 'Edit Object'}</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {EDIT_PRESETS[attachedObject.kind].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    setEditMode(true);
+                    setDraft(preset.prompt);
+                    inputRef.current?.focus();
+                  }}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] font-semibold cursor-pointer"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="flex items-end gap-2">
           <label
-            title="Attach photo"
+            title="Attach photo, video, audio, or document"
             className="min-h-[44px] min-w-[44px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
           >
-            {attaching ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImagePlus className="w-4 h-4" />}
+            {attaching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Paperclip className="w-4 h-4" />}
             <input
               type="file"
-              accept="image/*"
-              onChange={handleAttachImage}
+              accept="image/*,video/*,audio/*,.pdf,.txt,.json,.csv,.md,.html,.svg"
+              onChange={handleAttachObject}
               className="sr-only"
             />
           </label>
@@ -1368,12 +1766,16 @@ export function JnAiAssistant({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask JN AI anything..."
+            placeholder={
+              attachedObject
+                ? `Tell JN AI how to edit or analyze this ${attachedObject.kind}...`
+                : 'Ask JN AI or attach photo/video/file to edit...'
+            }
             className="flex-1 max-h-28 min-h-[44px] px-4 py-2.5 rounded-2xl bg-slate-100 focus:bg-white border border-transparent focus:border-emerald-600 focus:outline-none text-sm text-slate-900 resize-none"
           />
           <button
             type="submit"
-            disabled={thinking || (!draft.trim() && !attachedImage)}
+            disabled={thinking || attaching || (!draft.trim() && !attachedObject)}
             aria-label="Send to JN AI"
             className="min-h-[44px] min-w-[44px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center disabled:opacity-50 cursor-pointer shrink-0 transition-colors"
           >

@@ -978,6 +978,13 @@ export interface JnAiMessage {
   text: string;
   imageDataUrl?: string;
   hasImage?: boolean;
+  mediaUrl?: string;
+  mediaType?: 'image' | 'video' | 'audio' | 'file';
+  fileName?: string;
+  editedMediaUrl?: string;
+  editedMediaType?: 'image' | 'video' | 'audio' | 'file';
+  editedFileName?: string;
+  editedTextPreview?: string;
   createdAtMs: number;
 }
 

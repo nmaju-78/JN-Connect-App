@@ -2057,16 +2057,32 @@ class ApiClient(
 
     // --- JN AI Assistant (/api/ai/assistant with SSE streaming) ---
 
+    data class JnAiAssistantResult(
+        val reply: String,
+        val editedMediaUrl: String? = null,
+        val editedMediaType: String? = null,
+        val editedFileName: String? = null,
+        val editedTextPreview: String? = null
+    )
+
     suspend fun streamJnAiAssistant(
         idToken: String,
         message: String,
         history: List<JnAiMessage>,
         imageDataUrl: String? = null,
+        mediaUrl: String? = null,
+        mediaType: String? = null,
+        secondaryImageDataUrl: String? = null,
+        documentText: String? = null,
+        documentDataUrl: String? = null,
+        fileName: String? = null,
+        mimeType: String? = null,
+        editMode: Boolean = false,
         userName: String = "",
         style: String = "concise",
         language: String = "english",
         onDelta: (String) -> Unit
-    ): String = withContext(Dispatchers.IO) {
+    ): JnAiAssistantResult = withContext(Dispatchers.IO) {
         val historyArr = JSONArray()
         history.takeLast(6).forEach { turn ->
             val role = if (turn.role == "assistant") "assistant" else "user"
@@ -2080,14 +2096,32 @@ class ApiClient(
                 )
             }
         }
+        val wantsDrawOrEditText = Regex(
+            "\\b(draw|sketch|paint|illustrate|design|create|generate|make|edit|animate)\\b|\\b(picture|image|logo|poster|sticker|cartoon|video)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(message)
+        val isLongMediaOp = editMode ||
+            wantsDrawOrEditText ||
+            !mediaUrl.isNullOrBlank() ||
+            !imageDataUrl.isNullOrBlank() ||
+            !documentText.isNullOrBlank() ||
+            !documentDataUrl.isNullOrBlank()
         val body = JSONObject().apply {
             put("message", message.trim().take(4000))
             put("history", historyArr)
             if (!imageDataUrl.isNullOrBlank()) put("imageDataUrl", imageDataUrl)
+            if (!mediaUrl.isNullOrBlank()) put("mediaUrl", mediaUrl)
+            if (!mediaType.isNullOrBlank()) put("mediaType", mediaType)
+            if (!secondaryImageDataUrl.isNullOrBlank()) put("secondaryImageDataUrl", secondaryImageDataUrl)
+            if (!documentText.isNullOrBlank()) put("documentText", documentText)
+            if (!documentDataUrl.isNullOrBlank()) put("documentDataUrl", documentDataUrl)
+            if (!fileName.isNullOrBlank()) put("fileName", fileName)
+            if (!mimeType.isNullOrBlank()) put("mimeType", mimeType)
+            put("editMode", editMode)
             if (userName.isNotBlank()) put("userName", userName.take(60))
             put("style", style)
             put("language", language)
-            put("stream", true)
+            put("stream", !isLongMediaOp)
         }
 
         val req = Request.Builder()
@@ -2099,9 +2133,9 @@ class ApiClient(
             .build()
 
         val aiClient = client.newBuilder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(if (isLongMediaOp) 180L else 35L, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 
         val resp = try {
@@ -2123,12 +2157,21 @@ class ApiClient(
                         json.optString("error").ifBlank { "JN AI Assistant could not reply right now." }
                     )
                 }
-                val reply = json.optString("reply", "").trim()
-                if (reply.isBlank()) {
+                val editedUrl = json.optString("editedMediaUrl", "").ifBlank { null }
+                val reply = json.optString("reply", "").trim().ifBlank {
+                    if (editedUrl != null) "Your edited media is ready!" else ""
+                }
+                if (reply.isBlank() && editedUrl == null) {
                     throw IllegalStateException("JN AI Assistant returned an empty response. Please try again.")
                 }
                 onDelta(reply)
-                return@withContext reply
+                return@withContext JnAiAssistantResult(
+                    reply = reply,
+                    editedMediaUrl = editedUrl,
+                    editedMediaType = json.optString("editedMediaType", "").ifBlank { null },
+                    editedFileName = json.optString("editedFileName", "").ifBlank { null },
+                    editedTextPreview = json.optString("editedTextPreview", "").ifBlank { null }
+                )
             }
 
             val source = r.body?.source()
@@ -2160,7 +2203,7 @@ class ApiClient(
             if (finalText.isBlank()) {
                 throw IllegalStateException("JN AI Assistant returned an empty response. Please rephrase and try again.")
             }
-            finalText
+            JnAiAssistantResult(reply = finalText)
         }
     }
 }

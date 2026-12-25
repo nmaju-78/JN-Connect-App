@@ -3,12 +3,17 @@ package com.jnconnect.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +39,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Calculate
@@ -41,10 +47,16 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -77,6 +89,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,6 +98,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.jnconnect.app.data.JnRepository
+import com.jnconnect.app.data.ServerConfig
 import com.jnconnect.app.model.JnAiMessage
 import com.jnconnect.app.model.JnAiSettings
 import com.jnconnect.app.model.JnAiTopic
@@ -101,6 +115,8 @@ import com.jnconnect.app.ui.theme.Slate500
 import com.jnconnect.app.ui.theme.Slate700
 import com.jnconnect.app.ui.theme.Slate900
 import com.jnconnect.app.ui.theme.SurfaceBg
+import com.jnconnect.app.ui.video.VisibilityVideoPlayer
+import com.jnconnect.app.util.Validation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -128,13 +144,57 @@ private data class AiQuickTask(
     val prompt: String
 )
 
+private data class AttachedAiObject(
+    val kind: String,
+    val fileName: String,
+    val mimeType: String,
+    val imageDataUrl: String? = null,
+    val mediaUrl: String? = null,
+    val documentText: String? = null,
+    val documentDataUrl: String? = null
+)
+
 private val AI_QUICK_TASKS = listOf(
     AiQuickTask("solve", "Solve a problem", Icons.Default.Lightbulb, "Help me solve this problem step by step: "),
     AiQuickTask("caption", "Write a post caption", Icons.Default.Edit, "Write 3 engaging social media captions with hashtags for: "),
     AiQuickTask("business", "Reply to a customer", Icons.Default.WorkOutline, "Write a polite, professional customer reply for my business page about: "),
     AiQuickTask("math", "Math & study help", Icons.Default.Calculate, "Explain and solve this clearly step by step: "),
-    AiQuickTask("translate", "Translate or polish", Icons.Default.Translate, "Improve the grammar and clarity (or translate) this message: ")
+    AiQuickTask("translate", "Translate or polish", Icons.Default.Translate, "Improve the grammar and clarity (or translate) this message: "),
+    AiQuickTask("draw", "Draw logo or picture", Icons.Default.AutoAwesome, "Draw a clean, detailed picture or logo of: "),
+    AiQuickTask("edit_media", "Edit photo, video or file", Icons.Default.Edit, "Crop, blur, draw stickers/arrows, recolor, speed up, trim, animate photo, or edit an attached file.")
 )
+
+private fun editPresetsForKind(kind: String): List<Pair<String, String>> = when (kind) {
+    "image" -> listOf(
+        "Draw arrow/circle" to "Draw a bold red circle and arrow pointing to the main subject in this photo.",
+        "Add sunglasses" to "Draw cool dark sunglasses on the face in this photo.",
+        "Crop 1:1" to "Crop this photo to a clean 1:1 square.",
+        "Blur face/object" to "Blur any visible face or sensitive text in this photo.",
+        "Animate to Video" to "Animate this photo into a 5-second smooth zoom-in video.",
+        "B&W Noir" to "Convert this photo to high-contrast black and white.",
+        "Warm Cinematic" to "Apply a warm cinematic color grade with subtle vignette."
+    )
+    "video" -> listOf(
+        "Draw frame/badge" to "Draw a clean gold border frame and badge label onto this video.",
+        "9:16 Reel" to "Crop this video to vertical 9:16 Reel format.",
+        "Trim first 5s" to "Trim this video to the first 5 seconds (0s to 5s).",
+        "Speed 2x" to "Speed up this video to 2x playback speed.",
+        "Slow-mo 0.5x" to "Make this video 0.5x slow motion.",
+        "Mute audio" to "Remove audio and mute this video.",
+        "Extract MP3" to "Extract the audio from this video as an MP3 file."
+    )
+    "audio" -> listOf(
+        "Trim 0-10s" to "Trim this audio clip to the first 10 seconds.",
+        "Speed 1.5x" to "Speed up this audio to 1.5x.",
+        "Boost volume" to "Boost audio volume cleanly.",
+        "Convert WAV" to "Convert this audio to WAV format."
+    )
+    else -> listOf(
+        "Fix & polish" to "Fix any typos, formatting, or syntax errors and return the updated file.",
+        "Make clean notes" to "Rewrite this file cleanly into concise bulleted notes.",
+        "Translate Yoruba" to "Translate this file content into clear Yoruba."
+    )
+}
 
 private val AI_STYLE_OPTIONS = listOf(
     Triple("concise", "Quick & Short", "Fastest replies, crisp bullets"),
@@ -153,8 +213,16 @@ private val AI_LANGUAGE_OPTIONS = listOf(
 
 private fun makeAiTopicTitle(text: String): String {
     val clean = text.replace(Regex("\\s+"), " ").trim()
-    if (clean.isEmpty()) return "Photo question"
+    if (clean.isEmpty()) return "Media question"
     return if (clean.length > 46) "${clean.take(45).trim()}…" else clean
+}
+
+private fun queryDisplayName(context: Context, uri: Uri, fallback: String): String {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+        }
+    }.getOrNull() ?: fallback
 }
 
 private fun formatAiShortTime(ts: Long): String {
@@ -225,6 +293,13 @@ private fun parseAiMessagesArray(arr: JSONArray): List<JnAiMessage> {
                 role = if (obj.optString("role") == "assistant") "assistant" else "user",
                 text = text,
                 hasImage = obj.optBoolean("hasImage", false),
+                mediaUrl = obj.optString("mediaUrl", "").ifBlank { null },
+                mediaType = obj.optString("mediaType", "").ifBlank { null },
+                fileName = obj.optString("fileName", "").ifBlank { null },
+                editedMediaUrl = obj.optString("editedMediaUrl", "").ifBlank { null },
+                editedMediaType = obj.optString("editedMediaType", "").ifBlank { null },
+                editedFileName = obj.optString("editedFileName", "").ifBlank { null },
+                editedTextPreview = obj.optString("editedTextPreview", "").ifBlank { null },
                 createdAtMs = obj.optLong("createdAtMs", 0L)
             )
         )
@@ -292,6 +367,13 @@ private fun saveAiTopics(context: Context, uid: String, topics: List<JnAiTopic>)
                         put("role", m.role)
                         put("text", m.text)
                         put("hasImage", m.hasImage || !m.imageDataUrl.isNullOrBlank())
+                        if (!m.mediaUrl.isNullOrBlank()) put("mediaUrl", m.mediaUrl)
+                        if (!m.mediaType.isNullOrBlank()) put("mediaType", m.mediaType)
+                        if (!m.fileName.isNullOrBlank()) put("fileName", m.fileName)
+                        if (!m.editedMediaUrl.isNullOrBlank()) put("editedMediaUrl", m.editedMediaUrl)
+                        if (!m.editedMediaType.isNullOrBlank()) put("editedMediaType", m.editedMediaType)
+                        if (!m.editedFileName.isNullOrBlank()) put("editedFileName", m.editedFileName)
+                        if (!m.editedTextPreview.isNullOrBlank()) put("editedTextPreview", m.editedTextPreview)
                         put("createdAtMs", m.createdAtMs)
                     }
                 )
@@ -374,25 +456,129 @@ fun JnAiAssistantContent(
     var notice by remember { mutableStateOf<String?>(null) }
 
     var draft by remember { mutableStateOf("") }
-    var attachedImage by remember { mutableStateOf<String?>(null) }
+    var attachedObject by remember { mutableStateOf<AttachedAiObject?>(null) }
+    var secondaryImage by remember { mutableStateOf<String?>(null) }
+    var editMode by remember { mutableStateOf(false) }
     var attaching by remember { mutableStateOf(false) }
     var thinking by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var copiedId by remember { mutableStateOf<String?>(null) }
-    var lastRetry by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var playingAiVideoId by remember { mutableStateOf<String?>(null) }
+    var videoSoundOn by remember { mutableStateOf(true) }
+    var lastRetry by remember { mutableStateOf<Triple<String, AttachedAiObject?, Boolean>?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
 
-    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             attaching = true
             errorMsg = null
             scope.launch {
                 runCatching {
-                    repository.api.compressImageUriToDataUrl(context, uri, 1024, 320_000)
-                }.onSuccess { dataUrl ->
-                    attachedImage = dataUrl
+                    val mime = context.contentResolver.getType(uri).orEmpty().lowercase(Locale.US)
+                    val name = queryDisplayName(context, uri, if (mime.startsWith("video/")) "video.mp4" else "photo.jpg")
+                    if (mime.startsWith("video/")) {
+                        val uploaded = repository.uploadChatMedia(context, uri, "video") { }
+                        editMode = true
+                        AttachedAiObject(
+                            kind = "video",
+                            fileName = name,
+                            mimeType = mime.ifBlank { "video/mp4" },
+                            mediaUrl = uploaded
+                        )
+                    } else {
+                        val dataUrl = repository.api.compressImageUriToDataUrl(context, uri, 1280, 420_000)
+                        AttachedAiObject(
+                            kind = "image",
+                            fileName = name,
+                            mimeType = mime.ifBlank { "image/jpeg" },
+                            imageDataUrl = dataUrl
+                        )
+                    }
+                }.onSuccess { obj ->
+                    attachedObject = obj
                 }.onFailure { err ->
-                    errorMsg = err.message ?: "Unable to attach image."
+                    errorMsg = err.message ?: "Unable to attach media."
+                }
+                attaching = false
+            }
+        }
+    }
+
+    val overlayPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            attaching = true
+            errorMsg = null
+            scope.launch {
+                runCatching {
+                    repository.api.compressImageUriToDataUrl(context, uri, 960, 280_000)
+                }.onSuccess { dataUrl ->
+                    secondaryImage = dataUrl
+                    editMode = true
+                }.onFailure { err ->
+                    errorMsg = err.message ?: "Unable to attach overlay photo."
+                }
+                attaching = false
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            attaching = true
+            errorMsg = null
+            scope.launch {
+                runCatching {
+                    val mime = context.contentResolver.getType(uri).orEmpty().lowercase(Locale.US)
+                    val name = queryDisplayName(context, uri, "file")
+                    val lowerName = name.lowercase(Locale.US)
+                    when {
+                        mime.startsWith("image/") -> {
+                            val dataUrl = repository.api.compressImageUriToDataUrl(context, uri, 1280, 420_000)
+                            AttachedAiObject(kind = "image", fileName = name, mimeType = mime, imageDataUrl = dataUrl)
+                        }
+                        mime.startsWith("video/") -> {
+                            val uploaded = repository.uploadChatMedia(context, uri, "video") { }
+                            editMode = true
+                            AttachedAiObject(kind = "video", fileName = name, mimeType = mime, mediaUrl = uploaded)
+                        }
+                        mime.startsWith("audio/") || lowerName.endsWith(".mp3") || lowerName.endsWith(".wav") || lowerName.endsWith(".m4a") -> {
+                            val uploaded = repository.uploadChatMedia(context, uri, "audio") { }
+                            editMode = true
+                            AttachedAiObject(kind = "audio", fileName = name, mimeType = mime.ifBlank { "audio/mpeg" }, mediaUrl = uploaded)
+                        }
+                        mime == "application/pdf" || lowerName.endsWith(".pdf") -> {
+                            val bytes = withContext(Dispatchers.IO) {
+                                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            } ?: throw IllegalStateException("Could not read PDF.")
+                            if (bytes.size > 3_800_000) throw IllegalStateException("PDF must be under 3.8 MB.")
+                            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                            AttachedAiObject(
+                                kind = "file",
+                                fileName = name,
+                                mimeType = "application/pdf",
+                                documentDataUrl = "data:application/pdf;base64,$b64"
+                            )
+                        }
+                        else -> {
+                            val bytes = withContext(Dispatchers.IO) {
+                                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            } ?: throw IllegalStateException("Could not read selected file.")
+                            if (bytes.size > 150_000) throw IllegalStateException("Text/document file must be under 150 KB.")
+                            editMode = true
+                            AttachedAiObject(
+                                kind = "file",
+                                fileName = name,
+                                mimeType = mime.ifBlank { "text/plain" },
+                                documentText = bytes.toString(Charsets.UTF_8).take(100_000)
+                            )
+                        }
+                    }
+                }.onSuccess { obj ->
+                    attachedObject = obj
+                }.onFailure { err ->
+                    errorMsg = err.message ?: "Unable to attach file."
                 }
                 attaching = false
             }
@@ -460,7 +646,9 @@ fun JnAiAssistantContent(
         activeTopicId = null
         messages = emptyList()
         draft = ""
-        attachedImage = null
+        attachedObject = null
+        secondaryImage = null
+        editMode = false
         errorMsg = null
         lastRetry = null
         menuOpen = false
@@ -471,7 +659,9 @@ fun JnAiAssistantContent(
         activeTopicId = topic.id
         messages = topic.messages
         draft = ""
-        attachedImage = null
+        attachedObject = null
+        secondaryImage = null
+        editMode = false
         errorMsg = null
         lastRetry = null
         menuOpen = false
@@ -506,9 +696,15 @@ fun JnAiAssistantContent(
         notice = "Topic saved"
     }
 
-    fun sendPrompt(textRaw: String, imageRaw: String?, appendUserMsg: Boolean) {
+    fun sendPrompt(
+        textRaw: String,
+        attachedRaw: AttachedAiObject?,
+        secondaryRaw: String?,
+        forceEdit: Boolean,
+        appendUserMsg: Boolean
+    ) {
         val text = textRaw.trim()
-        if ((text.isEmpty() && imageRaw.isNullOrBlank()) || thinking) return
+        if ((text.isEmpty() && attachedRaw == null) || thinking) return
 
         errorMsg = null
         val historyBase = if (!appendUserMsg && messages.isNotEmpty() && messages.last().role == "user") {
@@ -526,29 +722,45 @@ fun JnAiAssistantContent(
             val userMsg = JnAiMessage(
                 id = "ai_u_${System.currentTimeMillis()}",
                 role = "user",
-                text = text.ifBlank { "Attached image" },
-                imageDataUrl = imageRaw,
-                hasImage = !imageRaw.isNullOrBlank(),
+                text = text.ifBlank { "Attached ${attachedRaw?.fileName ?: attachedRaw?.kind ?: "object"}" },
+                imageDataUrl = attachedRaw?.imageDataUrl,
+                hasImage = attachedRaw?.kind == "image",
+                mediaUrl = attachedRaw?.mediaUrl,
+                mediaType = attachedRaw?.kind,
+                fileName = attachedRaw?.fileName,
                 createdAtMs = System.currentTimeMillis()
             )
             messages = messages + userMsg
             draft = ""
-            attachedImage = null
+            attachedObject = null
+            secondaryImage = null
         }
 
-        lastRetry = text to imageRaw
+        lastRetry = Triple(text, attachedRaw, forceEdit)
         thinking = true
         val streamId = "ai_a_${System.currentTimeMillis()}"
         var insertedBubble = false
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val isMediaOp = attachedRaw != null ||
+            forceEdit ||
+            Regex("\\b(draw|sketch|paint|illustrate|design|create|generate|make|edit|animate)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(text)
 
         val job = scope.launch {
             try {
-                val finalReply = withTimeout(32_000L) {
+                val result = withTimeout(if (isMediaOp) 185_000L else 36_000L) {
                     repository.streamJnAiAssistant(
                         message = text,
                         history = historyForApi,
-                        imageDataUrl = imageRaw,
+                        imageDataUrl = attachedRaw?.imageDataUrl,
+                        mediaUrl = attachedRaw?.mediaUrl,
+                        mediaType = attachedRaw?.kind,
+                        secondaryImageDataUrl = secondaryRaw,
+                        documentText = attachedRaw?.documentText,
+                        documentDataUrl = attachedRaw?.documentDataUrl,
+                        fileName = attachedRaw?.fileName,
+                        mimeType = attachedRaw?.mimeType,
+                        editMode = forceEdit,
                         userName = currentUser.displayName,
                         style = settings.responseStyle,
                         language = settings.language,
@@ -578,12 +790,24 @@ fun JnAiAssistantContent(
                         messages = messages + JnAiMessage(
                             id = streamId,
                             role = "assistant",
-                            text = finalReply,
+                            text = result.reply,
+                            editedMediaUrl = result.editedMediaUrl,
+                            editedMediaType = result.editedMediaType,
+                            editedFileName = result.editedFileName,
+                            editedTextPreview = result.editedTextPreview,
                             createdAtMs = System.currentTimeMillis()
                         )
                     } else {
                         messages = messages.map { m ->
-                            if (m.id == streamId) m.copy(text = finalReply) else m
+                            if (m.id == streamId) {
+                                m.copy(
+                                    text = result.reply,
+                                    editedMediaUrl = result.editedMediaUrl,
+                                    editedMediaType = result.editedMediaType,
+                                    editedFileName = result.editedFileName,
+                                    editedTextPreview = result.editedTextPreview
+                                )
+                            } else m
                         }
                     }
                     lastRetry = null
@@ -820,8 +1044,9 @@ fun JnAiAssistantContent(
                                 modifier = Modifier.widthIn(max = 285.dp)
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                                    val imgModel = rememberImageModel(m.imageDataUrl.orEmpty())
-                                    if (!m.imageDataUrl.isNullOrBlank() && imgModel != null) {
+                                    val userImgSrc = m.imageDataUrl ?: m.mediaUrl?.takeIf { m.mediaType == "image" }
+                                    val imgModel = rememberImageModel(userImgSrc.orEmpty())
+                                    if (!userImgSrc.isNullOrBlank() && imgModel != null) {
                                         AsyncImage(
                                             model = imgModel,
                                             contentDescription = "Attached photo",
@@ -831,6 +1056,54 @@ fun JnAiAssistantContent(
                                                 .height(150.dp)
                                                 .clip(RoundedCornerShape(10.dp))
                                         )
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                    } else if (!m.mediaUrl.isNullOrBlank() && m.mediaType == "video") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(175.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color.Black)
+                                                .clickable {
+                                                    playingAiVideoId = if (playingAiVideoId == m.id) null else m.id
+                                                }
+                                        ) {
+                                            VisibilityVideoPlayer(
+                                                mediaUrl = m.mediaUrl,
+                                                isActive = playingAiVideoId == m.id,
+                                                soundOn = videoSoundOn,
+                                                onToggleSound = { videoSoundOn = !videoSoundOn },
+                                                modifier = Modifier.fillMaxSize(),
+                                                cropFill = false,
+                                                showBottomTimeline = true
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                    } else if (!m.mediaUrl.isNullOrBlank() || !m.fileName.isNullOrBlank()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (isUser) Color.White.copy(alpha = 0.16f) else Slate100)
+                                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (m.mediaType == "audio") Icons.Default.MusicNote else Icons.Default.Description,
+                                                contentDescription = null,
+                                                tint = if (isUser) Color.White else Emerald700,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = m.fileName ?: "Attached ${m.mediaType ?: "object"}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isUser) Color.White else Slate900,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                         Spacer(modifier = Modifier.height(6.dp))
                                     } else if (m.hasImage) {
                                         Text(
@@ -845,6 +1118,185 @@ fun JnAiAssistantContent(
                                         lineHeight = 19.sp,
                                         color = if (isUser) Color.White else Slate900
                                     )
+
+                                    if (!isUser && !m.editedMediaUrl.isNullOrBlank()) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        when (m.editedMediaType) {
+                                            "image" -> {
+                                                val editedModel = rememberImageModel(m.editedMediaUrl)
+                                                if (editedModel != null) {
+                                                    AsyncImage(
+                                                        model = editedModel,
+                                                        contentDescription = "Edited photo",
+                                                        contentScale = ContentScale.Fit,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(185.dp)
+                                                            .clip(RoundedCornerShape(10.dp))
+                                                            .background(Slate100)
+                                                    )
+                                                }
+                                            }
+                                            "video" -> {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(200.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(Color.Black)
+                                                        .clickable {
+                                                            playingAiVideoId = if (playingAiVideoId == m.id) null else m.id
+                                                        }
+                                                ) {
+                                                    VisibilityVideoPlayer(
+                                                        mediaUrl = m.editedMediaUrl,
+                                                        isActive = playingAiVideoId == m.id,
+                                                        soundOn = videoSoundOn,
+                                                        onToggleSound = { videoSoundOn = !videoSoundOn },
+                                                        modifier = Modifier.fillMaxSize(),
+                                                        cropFill = false,
+                                                        showBottomTimeline = true
+                                                    )
+                                                }
+                                            }
+                                            else -> {
+                                                Surface(
+                                                    color = SurfaceBg,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    border = BorderStroke(1.dp, Slate200)
+                                                ) {
+                                                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                                            Icon(
+                                                                imageVector = if (m.editedMediaType == "audio") Icons.Default.MusicNote else Icons.Default.Description,
+                                                                contentDescription = null,
+                                                                tint = Emerald700,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                            Spacer(modifier = Modifier.width(6.dp))
+                                                            Text(
+                                                                text = m.editedFileName ?: "Edited output",
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = Slate900,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                        if (!m.editedTextPreview.isNullOrBlank()) {
+                                                            Text(
+                                                                text = m.editedTextPreview.take(400),
+                                                                fontSize = 11.sp,
+                                                                fontFamily = FontFamily.Monospace,
+                                                                color = Slate700,
+                                                                maxLines = 6,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Surface(
+                                                color = Emerald600,
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier.clickable {
+                                                    val targetUrl = m.editedMediaUrl
+                                                    val kind = m.editedMediaType ?: "file"
+                                                    if (kind == "image" || kind == "video") {
+                                                        notice = "Saving to gallery..."
+                                                        scope.launch {
+                                                            val (_, msg) = repository.downloadMediaToGallery(
+                                                                context = context,
+                                                                mediaUrl = targetUrl,
+                                                                filenameBase = "jn-ai-${System.currentTimeMillis()}",
+                                                                isVideo = kind == "video"
+                                                            )
+                                                            notice = msg
+                                                        }
+                                                    } else {
+                                                        val full = Validation.resolveMediaUrl(targetUrl, ServerConfig.getApiBaseUrl())
+                                                        val dl = "$full${if (full.contains("?")) "&" else "?"}download=1"
+                                                        runCatching {
+                                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(dl)))
+                                                        }.onFailure {
+                                                            notice = "Unable to open download link"
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(Icons.Default.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text(
+                                                        text = if (m.editedMediaType == "image" || m.editedMediaType == "video") "Save" else "Download",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color.White
+                                                    )
+                                                }
+                                            }
+                                            Surface(
+                                                color = Slate100,
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier.clickable {
+                                                    val type = m.editedMediaType ?: "file"
+                                                    attachedObject = AttachedAiObject(
+                                                        kind = type,
+                                                        fileName = m.editedFileName ?: "edited_$type",
+                                                        mimeType = when (type) {
+                                                            "video" -> "video/mp4"
+                                                            "audio" -> "audio/mpeg"
+                                                            "image" -> "image/jpeg"
+                                                            else -> "text/plain"
+                                                        },
+                                                        mediaUrl = if (type == "file") null else m.editedMediaUrl,
+                                                        documentText = if (type == "file") m.editedTextPreview else null
+                                                    )
+                                                    editMode = true
+                                                    notice = "Loaded for next edit"
+                                                }
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Emerald700, modifier = Modifier.size(13.dp))
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Edit again", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Slate900)
+                                                }
+                                            }
+                                            if (m.editedMediaType == "video" || m.editedMediaType == "audio") {
+                                                Surface(
+                                                    color = Slate100,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    modifier = Modifier.clickable {
+                                                        if (m.editedMediaType == "video") {
+                                                            playingAiVideoId = if (playingAiVideoId == m.id) null else m.id
+                                                        } else {
+                                                            val full = Validation.resolveMediaUrl(m.editedMediaUrl, ServerConfig.getApiBaseUrl())
+                                                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full))) }
+                                                        }
+                                                    }
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Slate700, modifier = Modifier.size(13.dp))
+                                                        Spacer(modifier = Modifier.width(2.dp))
+                                                        Text("Play", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Slate700)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     if (!isUser) {
                                         Spacer(modifier = Modifier.height(6.dp))
                                         HorizontalDivider(color = Slate100)
@@ -912,7 +1364,16 @@ fun JnAiAssistantContent(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("JN AI is replying...", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Slate700)
+                                    val isCreatingOrEditing = editMode ||
+                                        lastRetry?.second != null ||
+                                        Regex("\\b(draw|sketch|paint|illustrate|design|create|generate|animate)\\b", RegexOption.IGNORE_CASE)
+                                            .containsMatchIn(lastRetry?.first.orEmpty())
+                                    Text(
+                                        text = if (isCreatingOrEditing) "JN AI is creating or editing..." else "JN AI is replying...",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Slate700
+                                    )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Surface(
                                         color = Slate100,
@@ -958,7 +1419,9 @@ fun JnAiAssistantContent(
                                 )
                                 val retryData = lastRetry
                                 if (retryData != null) {
-                                    TextButton(onClick = { sendPrompt(retryData.first, retryData.second, false) }) {
+                                    TextButton(onClick = {
+                                        sendPrompt(retryData.first, retryData.second, secondaryImage, retryData.third, false)
+                                    }) {
                                         Icon(Icons.Default.Refresh, contentDescription = null, tint = Rose600, modifier = Modifier.size(14.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text("Retry", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Rose600)
@@ -1492,69 +1955,230 @@ fun JnAiAssistantContent(
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (!attachedImage.isNullOrBlank()) {
-                    val thumbModel = rememberImageModel(attachedImage.orEmpty())
-                    Box(modifier = Modifier.size(60.dp)) {
-                        if (thumbModel != null) {
-                            AsyncImage(
-                                model = thumbModel,
-                                contentDescription = "Selected photo",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(RoundedCornerShape(10.dp))
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(20.dp)
-                                .clip(CircleShape)
-                                .background(Slate900)
-                                .clickable { attachedImage = null },
-                            contentAlignment = Alignment.Center
+                val activeObj = attachedObject
+                if (activeObj != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            color = Slate100,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, Slate200)
                         ) {
-                            Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color.White, modifier = Modifier.size(12.dp))
+                            Row(
+                                modifier = Modifier.padding(start = 6.dp, top = 5.dp, bottom = 5.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (activeObj.kind == "image" && (!activeObj.imageDataUrl.isNullOrBlank() || !activeObj.mediaUrl.isNullOrBlank())) {
+                                    val thumbModel = rememberImageModel((activeObj.imageDataUrl ?: activeObj.mediaUrl).orEmpty())
+                                    if (thumbModel != null) {
+                                        AsyncImage(
+                                            model = thumbModel,
+                                            contentDescription = "Selected photo",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Emerald50),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = when (activeObj.kind) {
+                                                "video" -> Icons.Default.Movie
+                                                "audio" -> Icons.Default.MusicNote
+                                                else -> Icons.Default.Description
+                                            },
+                                            contentDescription = null,
+                                            tint = Emerald700,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column(modifier = Modifier.widthIn(max = 110.dp)) {
+                                    Text(
+                                        text = activeObj.fileName,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Slate900,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = activeObj.kind.uppercase(Locale.US),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Slate500
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Remove",
+                                    tint = Slate700,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable {
+                                            attachedObject = null
+                                            secondaryImage = null
+                                            editMode = false
+                                        }
+                                )
+                            }
+                        }
+
+                        if (activeObj.kind == "image" || activeObj.kind == "video") {
+                            Surface(
+                                color = if (!secondaryImage.isNullOrBlank()) Emerald50 else Slate100,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (!secondaryImage.isNullOrBlank()) Emerald600 else Slate200),
+                                modifier = Modifier.clickable(enabled = !attaching) {
+                                    if (!secondaryImage.isNullOrBlank()) {
+                                        secondaryImage = null
+                                    } else {
+                                        overlayPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                    }
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Layers, contentDescription = null, tint = Emerald700, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (!secondaryImage.isNullOrBlank()) "Overlay x" else "+Overlay",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Slate900
+                                    )
+                                }
+                            }
+                        }
+
+                        Surface(
+                            color = if (editMode) Emerald600 else Color.White,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, if (editMode) Emerald600 else Slate200),
+                            modifier = Modifier.clickable { editMode = !editMode }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = if (editMode) Color.White else Emerald700,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (editMode) "Edit ON" else "Edit",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (editMode) Color.White else Slate900
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        editPresetsForKind(activeObj.kind).forEach { (label, prompt) ->
+                            Surface(
+                                color = Emerald50,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, Emerald600.copy(alpha = 0.25f)),
+                                modifier = Modifier.clickable {
+                                    editMode = true
+                                    draft = prompt
+                                }
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Emerald700,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     }
                 }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Surface(
                         color = Slate100,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(42.dp)
                             .clickable(enabled = !attaching) {
-                                photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                             }
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             if (attaching) {
                                 CircularProgressIndicator(color = Emerald600, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                             } else {
-                                Icon(Icons.Default.Image, contentDescription = "Attach photo", tint = Slate700, modifier = Modifier.size(20.dp))
+                                Icon(Icons.Default.Image, contentDescription = "Attach photo or video", tint = Slate700, modifier = Modifier.size(19.dp))
                             }
+                        }
+                    }
+                    Surface(
+                        color = Slate100,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clickable(enabled = !attaching) {
+                                filePicker.launch(arrayOf("audio/*", "application/pdf", "text/*", "application/json", "image/svg+xml"))
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.AttachFile, contentDescription = "Attach audio or document", tint = Slate700, modifier = Modifier.size(19.dp))
                         }
                     }
                     OutlinedTextField(
                         value = draft,
                         onValueChange = { draft = it.take(4000) },
-                        placeholder = { Text("Ask JN AI anything...", fontSize = 13.sp) },
+                        placeholder = {
+                            Text(
+                                text = if (attachedObject != null) "How should AI edit this ${attachedObject?.kind}?" else "Ask AI or attach photo/video/file...",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         maxLines = 3,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(14.dp)
                     )
-                    val canSend = !thinking && (draft.isNotBlank() || !attachedImage.isNullOrBlank())
+                    val canSend = !thinking && !attaching && (draft.isNotBlank() || attachedObject != null)
                     Surface(
                         color = if (canSend) Emerald600 else Slate200,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
-                            .size(44.dp)
-                            .clickable(enabled = canSend) { sendPrompt(draft, attachedImage, true) }
+                            .size(42.dp)
+                            .clickable(enabled = canSend) {
+                                sendPrompt(draft, attachedObject, secondaryImage, editMode, true)
+                            }
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             if (thinking) {
@@ -1564,7 +2188,7 @@ fun JnAiAssistantContent(
                                     Icons.AutoMirrored.Filled.Send,
                                     contentDescription = "Send",
                                     tint = if (canSend) Color.White else Slate500,
-                                    modifier = Modifier.size(19.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
